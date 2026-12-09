@@ -34,7 +34,7 @@ Model: [Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB](https://huggingface.co/Mia-AiLab/Qwen
 ### Build & Run on AMD RX 7900 XTX (ROCm)
 
 ```bash
-# 1. Download tested model (EXL3 mcg 4/8bpw + built-in MTP)
+# 1. Download dedicated Qwen4-35B-A3B EXL3 model (4.24 bpw mcg + built-in MTP)
 hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB \
   --local-dir ./models/Qwen4-35B-A3B-EXL3-24GB
 

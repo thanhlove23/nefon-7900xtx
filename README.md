@@ -8,7 +8,7 @@ Native **AMD ROCm / HIP (`gfx1100`, RDNA3)** port and kernel optimization of `ne
 
 ## RX 7900 XTX (24 GB, ROCm 10.1 / Clang 24) Highlights & Benchmarks
 
-- **Tested Model**: [Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB) (`4.24 bpw` avg, `mcg` codebook: 8-bpw attn/`lm_head`/shared, 4-bpw routed MoE, 3-bpw `--mtp`)
+- **Dedicated Model (`Qwen4-35B-A3B EXL3` only)**: [Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB) (`4.24 bpw` avg, `mcg` codebook: 8-bpw attn/`lm_head`/shared, 4-bpw routed MoE, 3-bpw `--mtp`)
 - **RDNA3 Native Optimizations**:
   - Direct LDS → `16×16×16` WMMA prefill GEMM (**2.28×** speedup: `960 → 2,185–2,199 tok/s` cold uncached prefill)
   - `v_dot2_f32_f16` (`fdot2`) for `M=1` decode & `M<=4` speculative verify + compile-time `M_MODE`/`M_LE_4` templates
