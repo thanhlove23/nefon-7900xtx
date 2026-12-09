@@ -146,6 +146,7 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--draft-k <1..5>` | `5` | Max speculative draft length when `--dfly2` is enabled |
 | `--photon <path.hfp>` | *(off)* | Optional long-context prefill adapter (`.hfp`) |
 | `--photon-mode-b` | *(off)* | Enable compressed KV compaction mode when `--photon` is loaded |
+| `--photon-threshold <tok>` | `16384` | Uncached token threshold to trigger PHOTON compression |
 | `--mtp` | *(off)* | Enable built-in checkpoint MTP layer for speculative decoding |
 | `--lm-head-lora <dir>` | *(off)* | Optional PEFT LoRA targeting `lm_head` (`adapter_model.safetensors`) |
 | `--cap-max-tokens <tok>` | `131072` | Server upper clamp for request `max_tokens` |

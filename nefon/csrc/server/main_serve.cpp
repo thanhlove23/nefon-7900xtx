@@ -38,6 +38,7 @@ int main(int argc, char** argv) {
         else if (a == "--draft-k") ecfg.dfly2_draft_k = std::stoi(next());
         else if (a == "--photon") { ecfg.load_photon = true; ecfg.photon_path = next(); }
         else if (a == "--photon-mode-b") ecfg.photon_mode_b = true;
+        else if (a == "--photon-threshold") ecfg.photon_threshold = std::max(2048, std::stoi(next()));
         else if (a == "--vram-kv-cap") ecfg.vram_kv_cap_override = std::stoi(next());
         else if (a == "--vram-arena-mib") ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next()));
         else if (a == "--max-context") scfg.max_context_override = std::stoi(next());
@@ -46,7 +47,7 @@ int main(int argc, char** argv) {
             std::printf("Usage: hyperfold-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
                         "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                         "[--no-prefix-ring] [--tier2-kv] [--mtp] [--lm-head-lora <dir>] "
-                        "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] [--photon-mode-b] "
+                        "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] [--photon-mode-b] [--photon-threshold 16384] "
                         "[--vram-kv-cap <tok>] [--max-context <tok>] [--cap-max-tokens <tok>]\n");
             return 0;
         }

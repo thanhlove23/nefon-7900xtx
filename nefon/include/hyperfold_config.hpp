@@ -113,7 +113,7 @@ struct EngineRuntimeConfig {
     int vram_kv_cap_override = 0;        // Optional artificial VRAM KV cap (tokens) for Tier-2 spillover testing
     bool strict_hugepages = false;       // Prefer MAP_HUGETLB (2MB HugePages); auto-fallback to THP if unreserved
     int max_prefill_chunk = 1024;
-    int photon_threshold = 8192;         // Exact 1x if N <= 4096, PHOTON if N >= 8192
+    int photon_threshold = 16384;        // Exact 1x if uncached < 16384, PHOTON if >= 16384 (override via --photon-threshold)
 };
 
 } // namespace hf
