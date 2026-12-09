@@ -13,12 +13,13 @@
 namespace hf {
 
 struct Exl3Linear {
-    const uint16_t* trellis = nullptr; // [K/16, N/16, 16 * bits] uint16 (mul1 codebook, cb=2)
+    const uint16_t* trellis = nullptr; // [K/16, N/16, 16 * bits] uint16
     const half* suh = nullptr;         // [K] fp16 input Hadamard sign/scale
     const half* svh = nullptr;         // [N] fp16 output Hadamard sign/scale
     int in_features = 0;
     int out_features = 0;
-    int bits = 4;                      // 4 (routed MoE / MTP) or 6 (GDN / QSA / shared / lm_head)
+    int bits = 4;                      // 4 (routed MoE / MTP) or 6/8 (GDN / QSA / shared / lm_head)
+    bool is_mcg = false;               // false = mul1 (cb=2), true = mcg (cb=1)
 };
 
 struct GatedResidualWeights {
@@ -37,6 +38,7 @@ struct PLEWeights {
     const float* norm_conv_p1 = nullptr;  // [8192] fp32 pre-added (raw + 1.0)
     const half* conv1d = nullptr;         // [8192, 4] fp16
     const half* head_bias = nullptr;      // [16, 128] fp16 (from ngram_embedding.safetensors)
+    int ple_format = 0;                   // 0 = EXL3-4bpw (66B), 1 = BF16 (256B), 2 = Q8 (132B)
 };
 
 struct GDNWeights {
@@ -82,11 +84,14 @@ struct MoEWeights {
     const uint16_t* up_trellis = nullptr;     // [256, 128, 32, 64]
     const half* up_suh = nullptr;             // [256, 2048]
     const half* up_svh = nullptr;             // [256, 512]
-    const uint16_t* down_trellis = nullptr;   // [256, 32, 128, 64]
+    const uint16_t* down_trellis = nullptr;   // [256, 32, 128, 64] (or 48 for 3bpw)
     const half* down_suh = nullptr;           // [256, 512]
     const half* down_svh = nullptr;           // [256, 2048]
+    bool is_mcg = false;                      // false = mul1 (cb=2), true = mcg (cb=1)
+    int  routed_bits = 4;                     // 4 (backbone) or 3 (MTP 3bpw)
+    size_t routed_trellis_stride = EXPERT_TRELLIS_U16_STRIDE;
 
-    static constexpr size_t EXPERT_TRELLIS_U16_STRIDE = 128ULL * 32ULL * 64ULL; // 262,144 u16
+    static constexpr size_t EXPERT_TRELLIS_U16_STRIDE = 128ULL * 32ULL * 64ULL; // 262,144 u16 (4bpw)
 };
 
 struct LayerWeights {
@@ -103,9 +108,11 @@ struct MTPWeights {
     bool loaded = false;
     const float* pre_fc_norm_hidden_p1 = nullptr; // [8192] fp32 (+1.0)
     const float* pre_fc_norm_embed_p1 = nullptr;  // [2048] fp32 (+1.0)
-    Exl3Linear fc_hidden;                         // 2048 -> 2048 (4 bpw)
-    Exl3Linear fc_embedding;                      // 2048 -> 2048 (4 bpw)
-    LayerWeights layer0;                          // QSA + MoE (4 bpw)
+    Exl3Linear fc_hidden;                         // 2048 -> 2048 (4 bpw EXL3, if quantized)
+    Exl3Linear fc_embedding;                      // 2048 -> 2048 (4 bpw EXL3, if quantized)
+    const half* fc_hidden_f16 = nullptr;          // [2048, 2048] fp16 (if unquantized BF16/FP16)
+    const half* fc_embedding_f16 = nullptr;       // [2048, 2048] fp16 (if unquantized BF16/FP16)
+    LayerWeights layer0;                          // QSA + MoE (4 or 3 bpw)
     GatedResidualWeights final_mixer;
 };
 
@@ -116,6 +123,8 @@ struct Qwen4ModelWeights {
     Exl3Linear lm_head; // 2048 -> 248320 (6 bpw)
     MTPWeights mtp;
     size_t total_gpu_weight_bytes = 0;
+    bool is_mcg = false;
+    bool ple_is_bf16 = false;
 
     // Load entire text-only backbone into `arena` + Engram/Embed into `host_dma` (zero repacking).
     void load(const std::string& model_dir,

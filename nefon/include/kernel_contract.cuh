@@ -339,5 +339,20 @@ void launch_mtp_single_step(
     cublasHandle_t cublas,
     cudaStream_t stream
 );
+void launch_mtp_single_step_gpu_tok(
+    const float* d_in_streams,
+    const __nv_bfloat16* d_embed_mapped,
+    const int64_t* d_token_id_ptr,
+    int mtp_pos,
+    const Qwen4ModelWeights& weights,
+    QsaPagedKvCache& mtp_kv,
+    float* d_out_streams,
+    float* d_out_logits,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    const int32_t* d_mtp_pos_ptr = nullptr,
+    bool force_sparse_graph = false
+);
 
 } // namespace hf

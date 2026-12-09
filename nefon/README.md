@@ -1,8 +1,54 @@
-# Nefon (`nefon-serve`)
+# Nefon (`nefon-serve`) — AMD ROCm / RX 7900 XTX (`gfx1100`) Fork
 
-Standalone C++20 / CUDA inference server for **Qwen4-35B-A3B EXL3 4.0bpw** on a single 24 GB+ NVIDIA GPU (zero Python at runtime).
+Standalone C++20 / CUDA & **ROCm HIP** inference server for **Qwen4-35B-A3B EXL3** on a single 24 GB+ GPU (zero Python at runtime).
 
-Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE APIs directly from a single binary.
+This fork (`nefon-7900xtx`) adds native **AMD ROCm / RDNA3 (`gfx1100`)** support and optimizations on top of [catonooka/nefon](https://github.com/catonooka/nefon), while keeping upstream CUDA builds intact.
+
+Exposes both **OpenAI-compatible** (`/v1/chat/completions`, including `usage.prompt_tokens_details.cached_tokens`) and native **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE APIs directly from a single binary.
+
+## AMD ROCm / RX 7900 XTX (`gfx1100`) Highlights
+
+- **Non-invasive HIP compatibility layer** (`include/hip_compat/`) — Wave32 64-bit warp-sync wrappers, RDNA3 `__builtin_amdgcn_sudot4` (`__dp4a`), hipBLAS FP32 compute mapping, and `-DNEFON_USE_HIP=ON` CMake support.
+- **Native RDNA3 `16×16×16` WMMA Prefill GEMM** — Direct LDS → `wmma_f32_16x16x16_f16` across all prefill kernels (**2.28×** prefill speedup: `960 → 2,185 tok/s` cold, `~10,000 tok/s` on Prefix Ring cache hit).
+- **RDNA3 `v_dot2_f32_f16` Decode + Verify `M <= 4` + Vectorized 8-bpw** — Native `fdot2` for `M=1` and `M<=4` speculative verify, compile-time `M_MODE`/`M_LE_4` template specialization, and 64-bit coalesced `uint2` + `__shfl_sync` 8-bpw tile loads (`lm_head` reaches **791 GB/s = 82.4%** of 7900 XTX HBM peak).
+- **Full MTP Speculative Decoding (`--mtp`) + `hipGraph`** — Fused `fdot2` FC GEMV, zero-copy GPU embedding lookup, single-launch `hipGraph` capture for the entire MTP draft loop, and 7900 XTX-calibrated `AdaptiveSpecController`.
+- **Extended EXL3 Model Support** — `mcg` (`cb=1`) codebook alongside `mul1`, 8-bpw & 3-bpw kernels, load-time EXL3→FP16 reconstruction for HC/PLE projections, and `tokenizer.json` BPE fallback.
+- **On-the-fly Q8 PLE Quantization** — Quantizes the 38.15 GiB BF16 PLE n-gram table to INT8 (`19.67 GiB`, saving **18.5 GiB** host RAM in <5s at load time) so the 24 GiB Prefix Ring prompt cache runs comfortably on 64–96 GiB hosts.
+
+### RX 7900 XTX (24 GB, ROCm 10.1 / Clang 24) Benchmarks
+
+Model: [Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB) (`--mtp --vram-arena-mib 21504`, 219,392 max context, 24 GiB Prefix Ring ON, Q8 PLE):
+
+| Workload | Metric | Result |
+| :--- | :--- | ---: |
+| Prefill (cold, 42K ctx) | Prompt throughput | **2,185 – 2,199 tok/s** |
+| Prefill (Prefix Ring hit, 7.8K) | Prompt throughput | **9,989 tok/s** (785 ms) |
+| Decode — Code (LRU Cache, `T=0`) | Generation speed | **152.2 tok/s** (`avg_acc=1.46`) |
+| Decode — Code (Fibonacci, `T=0`) | Generation speed | **139.8 tok/s** (`avg_acc=1.32`) |
+| Decode — Korean 5-line summary | Generation speed | **122.8 tok/s** (`avg_acc=0.88`) |
+| Decode — Long context (45K ctx) | Generation speed | **105.3 tok/s** |
+
+### Build & Run on AMD RX 7900 XTX (ROCm)
+
+```bash
+# 1. Download tested model (EXL3 mcg 4/8bpw + built-in MTP)
+hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB \
+  --local-dir ./models/Qwen4-35B-A3B-EXL3-24GB
+
+# 2. Build (gfx1100 default when NEFON_USE_HIP=ON)
+ROCM_PATH=/opt/rocm cmake -B build -DCMAKE_BUILD_TYPE=Release -DNEFON_USE_HIP=ON -DNEFON_HIP_ARCH=gfx1100
+cmake --build build --target nefon-serve -j$(nproc)
+
+# 3. Run with built-in MTP speculative decoding + 24 GiB Prefix Ring
+./build/nefon-serve \
+  --model ./models/Qwen4-35B-A3B-EXL3-24GB \
+  --model-id Qwen4-35B-A3B-EXL3-24GB \
+  --mtp \
+  --vram-arena-mib 21504 \
+  --host 127.0.0.1 --port 8902
+```
+
+---
 
 ## Where to Get the Models
 

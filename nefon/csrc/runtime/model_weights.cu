@@ -1,5 +1,7 @@
 #include "model_weights.cuh"
+#include "kernel_contract.cuh"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -89,6 +91,7 @@ Exl3Linear load_exl3_linear(const SafetensorsLoader& loader, StaticGpuArena& are
         throw std::runtime_error("Unexpected EXL3 trellis shape for " + tkey);
     }
     w.bits = static_cast<int>(tinfo.shape[2] / 16);
+    w.is_mcg = loader.has_tensor(prefix + ".mcg");
 
     uint16_t* d_trellis = arena.alloc_typed<uint16_t>(tinfo.nbytes / 2, tkey.c_str());
     loader.copy_to_gpu(tkey, d_trellis, tinfo.nbytes, stream);
@@ -99,13 +102,95 @@ Exl3Linear load_exl3_linear(const SafetensorsLoader& loader, StaticGpuArena& are
     return w;
 }
 
+__global__ void fill_identity_chunk_f16_kernel(half* eye, int k0, int chunk, int in_f) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(chunk) * in_f;
+    if (idx >= total) return;
+    int r = static_cast<int>(idx / in_f);
+    int c = static_cast<int>(idx - static_cast<size_t>(r) * in_f);
+    eye[idx] = (c == k0 + r) ? __float2half(1.0f) : __float2half(0.0f);
+}
+
+__global__ void transpose_chunk_to_out_in_f16_kernel(
+    const half* __restrict__ y_chunk, // [chunk, out_f]
+    half* __restrict__ w_out_in,      // [out_f, in_f]
+    int k0, int chunk, int in_f, int out_f
+) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(chunk) * out_f;
+    if (idx >= total) return;
+    int r = static_cast<int>(idx / out_f);
+    int n = static_cast<int>(idx - static_cast<size_t>(r) * out_f);
+    w_out_in[static_cast<size_t>(n) * in_f + (k0 + r)] = y_chunk[idx];
+}
+
+// Load a linear weight as FP16 [out_f, in_f]; if stored as EXL3 (.trellis), reconstruct once on GPU.
+const half* load_f16_or_exl3(const SafetensorsLoader& loader, StaticGpuArena& arena,
+                             const std::string& prefix, int in_f, int out_f, cudaStream_t stream) {
+    if (loader.has_tensor(prefix + ".weight")) {
+        return load_f16(loader, arena, prefix + ".weight", 0.0f, stream);
+    }
+    const std::string tkey = prefix + ".trellis";
+    const auto& tinfo = loader.get_info(tkey);
+    if (tinfo.shape.size() != 3 || tinfo.shape[0] != in_f / 16 || tinfo.shape[1] != out_f / 16) {
+        throw std::runtime_error("Unexpected EXL3 trellis shape for " + tkey);
+    }
+    Exl3Linear w{};
+    w.in_features  = in_f;
+    w.out_features = out_f;
+    w.bits         = static_cast<int>(tinfo.shape[2] / 16);
+    w.is_mcg       = loader.has_tensor(prefix + ".mcg");
+
+    uint16_t* d_trellis = nullptr;
+    half *d_suh = nullptr, *d_svh = nullptr, *d_eye = nullptr, *d_y = nullptr;
+    void* d_scratch = nullptr;
+    constexpr int CHUNK = 256;
+    const int max_chunk = std::min(CHUNK, in_f);
+
+    HF_CUDA_CHECK(cudaMalloc(&d_trellis, tinfo.nbytes));
+    HF_CUDA_CHECK(cudaMalloc(&d_suh, static_cast<size_t>(in_f) * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_svh, static_cast<size_t>(out_f) * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_eye, static_cast<size_t>(max_chunk) * in_f * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_y,   static_cast<size_t>(max_chunk) * out_f * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_scratch, 64ULL << 20));
+
+    loader.copy_to_gpu(tkey, d_trellis, tinfo.nbytes, stream);
+    loader.copy_to_gpu(prefix + ".suh", d_suh, static_cast<size_t>(in_f) * sizeof(half), stream);
+    loader.copy_to_gpu(prefix + ".svh", d_svh, static_cast<size_t>(out_f) * sizeof(half), stream);
+    w.trellis = d_trellis;
+    w.suh = d_suh;
+    w.svh = d_svh;
+
+    half* d_dst = arena.alloc_typed<half>(static_cast<size_t>(out_f) * in_f, (prefix + ".dequant_f16").c_str());
+    for (int k0 = 0; k0 < in_f; k0 += CHUNK) {
+        int ch = std::min(CHUNK, in_f - k0);
+        size_t eye_n = static_cast<size_t>(ch) * in_f;
+        fill_identity_chunk_f16_kernel<<<(eye_n + 255) / 256, 256, 0, stream>>>(d_eye, k0, ch, in_f);
+        launch_exl3_linear_prefill(d_eye, d_scratch, w, nullptr, d_y, ch, stream);
+        size_t y_n = static_cast<size_t>(ch) * out_f;
+        transpose_chunk_to_out_in_f16_kernel<<<(y_n + 255) / 256, 256, 0, stream>>>(
+            d_y, d_dst, k0, ch, in_f, out_f);
+    }
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    HF_CUDA_CHECK(cudaFree(d_scratch));
+    HF_CUDA_CHECK(cudaFree(d_y));
+    HF_CUDA_CHECK(cudaFree(d_eye));
+    HF_CUDA_CHECK(cudaFree(d_svh));
+    HF_CUDA_CHECK(cudaFree(d_suh));
+    HF_CUDA_CHECK(cudaFree(d_trellis));
+    return d_dst;
+}
+
 GatedResidualWeights load_gated_residual(const SafetensorsLoader& loader, StaticGpuArena& arena,
                                          const std::string& prefix, bool has_inject, cudaStream_t stream) {
     GatedResidualWeights gr{};
     gr.has_inject = has_inject;
     gr.hc_norm_plus1 = load_f16(loader, arena, prefix + ".hc_norm.weight", 1.0f, stream);
-    gr.down = load_f16(loader, arena, prefix + ".input_mix_weight_down.weight", 0.0f, stream);
-    gr.up   = load_f16(loader, arena, prefix + ".input_mix_weight_up.weight", 0.0f, stream);
+    gr.down = load_f16_or_exl3(loader, arena, prefix + ".input_mix_weight_down",
+                               ModelConfig::HC_FLAT_DIM, ModelConfig::HC_RANK, stream);
+    gr.up   = load_f16_or_exl3(loader, arena, prefix + ".input_mix_weight_up",
+                               ModelConfig::HC_RANK, ModelConfig::HC_FLAT_DIM, stream);
     if (has_inject) {
         gr.inject = load_f16(loader, arena, prefix + ".block_inject_weight.weight", 0.0f, stream);
     }
@@ -124,9 +209,13 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
                                        ModelConfig::SHARED_INTERMEDIATE, ModelConfig::HIDDEN_SIZE, stream);
 
     constexpr int E = ModelConfig::NUM_EXPERTS;
-    constexpr size_t TS = MoEWeights::EXPERT_TRELLIS_U16_STRIDE; // 262,144 u16 = 512 KiB
     constexpr size_t H  = ModelConfig::HIDDEN_SIZE;              // 2048
     constexpr size_t I  = ModelConfig::MOE_INTERMEDIATE;         // 512
+
+    const auto& exp0_info = loader.get_info(prefix + ".experts.0.gate_proj.trellis");
+    moe.routed_bits = static_cast<int>(exp0_info.shape[2] / 16); // 4 (backbone) or 3 (MTP)
+    const size_t TS = 128ULL * 32ULL * static_cast<size_t>(16 * moe.routed_bits);
+    moe.routed_trellis_stride = TS;
 
     uint16_t* g_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.gate.trellis");
     half* g_su     = arena.alloc_typed<half>(E * H, "moe.gate.suh");
@@ -167,6 +256,7 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
     moe.gate_trellis = g_tr; moe.gate_suh = g_su; moe.gate_svh = g_sv;
     moe.up_trellis   = u_tr; moe.up_suh   = u_su; moe.up_svh   = u_sv;
     moe.down_trellis = d_tr; moe.down_suh = d_su; moe.down_svh = d_sv;
+    moe.is_mcg       = loader.has_tensor(prefix + ".experts.0.gate_proj.mcg");
 }
 
 void load_qsa_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
@@ -209,30 +299,47 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
 
     const size_t start_off = arena.used();
 
-    // 1. Host DRAM HugePages: embed_tokens (BF16) + 128 EXL3-4bpw ngram shards + metadata
+    // 1. Host DRAM HugePages: embed_tokens (BF16) + 128 ngram shards (EXL3-4bpw or on-the-fly Q8 from BF16) + metadata
+    is_mcg = loader.has_tensor("lm_head.mcg");
+    const std::string ple_emb_pfx = "model.language_model.layers.1.ple.ple_embedding.";
+    const std::string ng_pfx      = ple_emb_pfx + "ngram_embedding.";
+    ple_is_bf16 = loader.has_tensor(ng_pfx + "shard_0.weight");
+    const int ple_fmt = ple_is_bf16 ? 2 : 0; // On-the-fly Q8 (19.67 GiB) when source shards are BF16!
+    host_dma.ensure_ngram_table(ple_fmt);
+
     loader.copy_to_host("model.language_model.embed_tokens.weight",
                         host_dma.embed_table_ptr(),
                         static_cast<size_t>(ModelConfig::VOCAB_SIZE) * ModelConfig::HIDDEN_SIZE * 2);
 
-    const std::string ng_pfx = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
     int64_t offs[ModelConfig::PLE_NUM_HEADS]{};
     int64_t szs[ModelConfig::PLE_NUM_HEADS]{};
     int64_t mults[ModelConfig::PLE_NGRAM_SIZE]{};
-    loader.copy_to_host(ng_pfx + "head_offsets", offs, sizeof(offs));
-    loader.copy_to_host(ng_pfx + "head_vocab_sizes", szs, sizeof(szs));
-    loader.copy_to_host(ng_pfx + "layer_multipliers", mults, sizeof(mults));
+    if (loader.has_tensor(ng_pfx + "head_offsets")) {
+        loader.copy_to_host(ng_pfx + "head_offsets", offs, sizeof(offs));
+        loader.copy_to_host(ng_pfx + "head_vocab_sizes", szs, sizeof(szs));
+        loader.copy_to_host(ng_pfx + "layer_multipliers", mults, sizeof(mults));
+    } else {
+        loader.copy_to_host(ple_emb_pfx + "ngram_heads_offsets", offs, sizeof(offs));
+        loader.copy_to_host(ple_emb_pfx + "ngram_heads_vocab_sizes", szs, sizeof(szs));
+        loader.copy_to_host(ple_emb_pfx + "layer_multipliers", mults, sizeof(mults));
+    }
     host_dma.set_ngram_metadata(offs, szs, mults);
-    loader.load_ngram_shards_to_host(host_dma.ngram_table_ptr(), host_dma.ngram_table_bytes());
+    loader.load_ngram_shards_to_host(host_dma.ngram_table_ptr(), host_dma.ngram_table_bytes(), ple_fmt);
 
     // 2. GPU PLE weights (layers.1.ple)
     const std::string ple_pfx = "model.language_model.layers.1.ple";
-    ple.key_proj      = load_f16(loader, arena, ple_pfx + ".key_proj.weight", 0.0f, stream);
-    ple.value_proj    = load_f16(loader, arena, ple_pfx + ".value_proj.weight", 0.0f, stream);
+    ple.ple_format    = ple_fmt;
+    ple.key_proj      = load_f16_or_exl3(loader, arena, ple_pfx + ".key_proj",
+                                         ModelConfig::PLE_EMBED_DIM, ModelConfig::HC_FLAT_DIM, stream);
+    ple.value_proj    = load_f16_or_exl3(loader, arena, ple_pfx + ".value_proj",
+                                         ModelConfig::PLE_EMBED_DIM, ModelConfig::HIDDEN_SIZE, stream);
     ple.norm_key_p1   = load_norm_f32(loader, arena, ple_pfx + ".norm_key.weight", 1.0f, stream);
     ple.norm_query_p1 = load_norm_f32(loader, arena, ple_pfx + ".norm_query.weight", 1.0f, stream);
     ple.norm_conv_p1  = load_norm_f32(loader, arena, ple_pfx + ".norm_conv.weight", 1.0f, stream);
     ple.conv1d        = load_f16(loader, arena, ple_pfx + ".conv1d.weight", 0.0f, stream);
-    ple.head_bias     = load_f16(loader, arena, ng_pfx + "head_bias", 0.0f, stream);
+    ple.head_bias     = (!ple_is_bf16 && loader.has_tensor(ng_pfx + "head_bias"))
+                      ? load_f16(loader, arena, ng_pfx + "head_bias", 0.0f, stream)
+                      : nullptr;
 
     // 3. 40 Backbone Layers (30x GDN + 10x QSA + 40x MoE + 80x GatedResidual)
     for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
@@ -256,13 +363,18 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
     final_mixer = load_gated_residual(loader, arena, "model.language_model.hyper_connection_mixer", false, stream);
     lm_head = load_exl3_linear(loader, arena, "lm_head", ModelConfig::HIDDEN_SIZE, ModelConfig::VOCAB_SIZE, stream);
 
-    // 5. Optional Milestone 2 built-in MTP shard (432.2 MiB)
+    // 5. Optional Milestone 2 built-in MTP shard (432.2 MiB or 355 MiB 3bpw)
     mtp.loaded = false;
-    if (load_mtp && loader.has_tensor("mtp.fc_hidden.trellis")) {
+    if (load_mtp && (loader.has_tensor("mtp.fc_hidden.trellis") || loader.has_tensor("mtp.fc_hidden.weight"))) {
         mtp.pre_fc_norm_hidden_p1 = load_norm_f32(loader, arena, "mtp.pre_fc_norm_hidden.weight", 1.0f, stream);
         mtp.pre_fc_norm_embed_p1  = load_norm_f32(loader, arena, "mtp.pre_fc_norm_embedding.weight", 1.0f, stream);
-        mtp.fc_hidden    = load_exl3_linear(loader, arena, "mtp.fc_hidden", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
-        mtp.fc_embedding = load_exl3_linear(loader, arena, "mtp.fc_embedding", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
+        if (loader.has_tensor("mtp.fc_hidden.weight")) {
+            mtp.fc_hidden_f16    = load_f16(loader, arena, "mtp.fc_hidden.weight", 0.0f, stream);
+            mtp.fc_embedding_f16 = load_f16(loader, arena, "mtp.fc_embedding.weight", 0.0f, stream);
+        } else {
+            mtp.fc_hidden    = load_exl3_linear(loader, arena, "mtp.fc_hidden", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
+            mtp.fc_embedding = load_exl3_linear(loader, arena, "mtp.fc_embedding", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
+        }
         mtp.layer0.layer_idx = 0;
         mtp.layer0.is_qsa = true;
         mtp.layer0.attn_hc = load_gated_residual(loader, arena, "mtp.layers.0.attn_hyper_connection", true, stream);

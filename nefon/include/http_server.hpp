@@ -51,6 +51,16 @@ private:
     std::atomic<uint64_t> err_count_{0};
     std::atomic<bool> busy_{false};
     void* svr_ptr_ = nullptr;
+
+    // Cumulative telemetry for the bar widget; /health reads these from another thread.
+    // Rates are stored x100 as integers (no atomic<double>); widget divides by 100.
+    std::atomic<uint64_t> tel_done_{0}, tel_out_tokens_{0}, tel_decode_us_{0}, tel_prefill_us_{0},
+        tel_prompt_read_{0}, tel_accepted_{0}, tel_spec_steps_{0}, tel_m1_steps_{0};
+    std::atomic<uint64_t> tel_last_dec_x100_{0}, tel_last_pre_x100_{0}, tel_last_acc_x100_{0};
+
+    void record_telemetry(size_t prompt_tokens, size_t restored, size_t out_tokens,
+                          double prefill_ms, double decode_ms,
+                          int spec_steps, int accepted, int m1_steps);
 };
 
 } // namespace hf

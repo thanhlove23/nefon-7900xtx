@@ -46,8 +46,9 @@ public:
     void copy_to_gpu(const std::string& name, void* d_dst, size_t expected_bytes = 0,
                      cudaStream_t stream = nullptr) const;
 
-    // Load all 128 ngram_embedding trellis shards contiguously into HugePage host slab.
-    void load_ngram_shards_to_host(int16_t* dst_base, size_t dst_bytes) const;
+    // Load all 128 ngram_embedding shards into HugePage host slab:
+    //   ple_format: 0 = EXL3-4bpw (.trellis), 1 = BF16 (.weight), 2 = on-the-fly Q8 from BF16 (.weight)
+    void load_ngram_shards_to_host(int16_t* dst_base, size_t dst_bytes, int ple_format = 0) const;
 
 private:
     struct MappedFile {

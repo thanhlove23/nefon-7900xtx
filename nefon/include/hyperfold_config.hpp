@@ -73,6 +73,12 @@ struct ModelConfig {
     static constexpr int64_t PLE_TOTAL_ROWS    = PLE_NGRAM_SHARDS * PLE_SHARD_ROWS;          // 160,003,584
     static constexpr int PLE_ROW_WORDS         = 33; // 1 scale word + 32 trellis words (4 bpw * 128 / 16)
     static constexpr int PLE_ROW_BYTES         = PLE_ROW_WORDS * 2;                          // 66 B
+    static constexpr int PLE_Q8_ROW_WORDS      = 66; // 1 fp16 scale + 1 pad + 128 int8 (64 u16) = 132 B (4B aligned)
+    static constexpr int PLE_Q8_ROW_BYTES      = PLE_Q8_ROW_WORDS * 2;                       // 132 B
+    static constexpr int PLE_BF16_ROW_WORDS    = PLE_HEAD_DIM;                               // 128 bf16 words
+    static constexpr int PLE_BF16_ROW_BYTES    = PLE_BF16_ROW_WORDS * 2;                     // 256 B
+    static constexpr int PLE_MAX_ROW_WORDS     = PLE_BF16_ROW_WORDS;                         // 128 words
+    static constexpr int PLE_MAX_ROW_BYTES     = PLE_BF16_ROW_BYTES;                         // 256 B
 
     static constexpr float RMS_NORM_EPS        = 1e-6f;
     static constexpr int KV_PAGE_SIZE          = 256;

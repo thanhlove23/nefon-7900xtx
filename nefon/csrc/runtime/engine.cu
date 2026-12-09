@@ -456,7 +456,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     ScratchBumpAllocator sb(scratch_base_, scratch_bytes_);
 
     d_embed_stage_   = sb.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MC) * ModelConfig::HIDDEN_SIZE);
-    d_ngram_rows_    = sb.alloc_typed<int16_t>(static_cast<size_t>(MC) * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS);
+    d_ngram_rows_    = sb.alloc_typed<int16_t>(static_cast<size_t>(MC) * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_MAX_ROW_WORDS);
     d_ngram_inv_     = sb.alloc_typed<int32_t>(static_cast<size_t>(MC) * ModelConfig::PLE_NUM_HEADS);
     d_ngram_heads_   = sb.alloc_typed<int32_t>(static_cast<size_t>(MC) * ModelConfig::PLE_NUM_HEADS);
     d_streams_       = sb.alloc_typed<float>(static_cast<size_t>(MC) * ModelConfig::HC_FLAT_DIM);
@@ -477,6 +477,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     d_spec_acc_      = sb.alloc_typed<int32_t>(1);
     d_dfly_probs_sub_= sb.alloc_typed<float>(6ULL * 65536ULL);
     d_dfly_pkt_      = sb.alloc_typed<DFly2RuntimePacket>(1);
+    d_mtp_pkt_       = sb.alloc_typed<MtpDraftPacket>(1);
     d_m1_packet_     = sb.alloc_typed<M1InputPacket>(1);
     d_m1_seq16_      = sb.alloc_typed<int32_t>(ModelConfig::PLE_NUM_HEADS);
     d_ver_pkt_       = sb.alloc_typed<VerifyInputPacket>(1);
@@ -489,6 +490,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
 
     // Allocate 16-slot pinned host packet ring + DFly2 & Verify runtime packets
     HF_CUDA_CHECK(cudaHostAlloc(&h_dfly_pkt_, sizeof(DFly2RuntimePacket), cudaHostAllocDefault));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_mtp_pkt_, sizeof(MtpDraftPacket), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_ver_pkt_, sizeof(VerifyInputPacket), cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_m1_packet_, M1_PKT_RING * sizeof(M1InputPacket), cudaHostAllocDefault));
     for (int i = 0; i < M1_PKT_RING; ++i) {
@@ -538,6 +540,12 @@ void HyperFoldEngine::destroy_m1_graphs() {
         if (graph_dfly2_exec_[k]) {
             cudaGraphExecDestroy(graph_dfly2_exec_[k]);
             graph_dfly2_exec_[k] = nullptr;
+        }
+        for (int sp = 0; sp < 2; ++sp) {
+            if (graph_mtp_exec_[k][sp]) {
+                cudaGraphExecDestroy(graph_mtp_exec_[k][sp]);
+                graph_mtp_exec_[k][sp] = nullptr;
+            }
         }
     }
     for (int s = 0; s < 2; ++s) {
@@ -716,6 +724,7 @@ void HyperFoldEngine::release() {
         if (ev_m1_dma_[i]) { cudaEventDestroy(ev_m1_dma_[i]); ev_m1_dma_[i] = nullptr; }
     }
     if (h_dfly_pkt_) { cudaFreeHost(h_dfly_pkt_); h_dfly_pkt_ = nullptr; }
+    if (h_mtp_pkt_) { cudaFreeHost(h_mtp_pkt_); h_mtp_pkt_ = nullptr; }
     if (h_ver_pkt_) { cudaFreeHost(h_ver_pkt_); h_ver_pkt_ = nullptr; }
     if (h_m1_packet_) { cudaFreeHost(h_m1_packet_); h_m1_packet_ = nullptr; }
     if (cublas_) { cublasDestroy(cublas_); cublas_ = nullptr; }
@@ -2063,7 +2072,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
             host_dma_.pack_m1_token_host(
                 hist + i,
                 h_ver_pkt_->embed + static_cast<size_t>(i) * ModelConfig::HIDDEN_SIZE,
-                h_ver_pkt_->ngram_rows + static_cast<size_t>(i) * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS);
+                h_ver_pkt_->ngram_rows + static_cast<size_t>(i) * ModelConfig::PLE_NUM_HEADS * host_dma_.ple_row_words());
         }
         h_ver_pkt_->past_len = past_len;
 
@@ -2197,45 +2206,76 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     }
     draft_k = std::max(1, std::min(draft_k, DualSlotRecurrentState::MAX_VERIFY_TOK - 1));
 
-    // 1. Draft K tokens autoregressively with built-in MTP head (greedy draft for M2 validation!)
+    // 1. Draft K tokens autoregressively on GPU via static CUDA/HIP Graph (1x 40B H2D + 1x GraphLaunch!)
     int64_t verify_tokens[DualSlotRecurrentState::MAX_VERIFY_TOK] = {};
     verify_tokens[0] = pending_token;
 
     const int mtp_base_pos = mtp_kv_.seq_len;
-    const float* cur_streams = d_prev_streams_;
-    float* next_streams = d_mtp_streams_a_;
-    float* alt_streams  = d_mtp_streams_b_;
-    int64_t cur_tok = pending_token;
-
     SamplingParams draft_greedy{};
     draft_greedy.temperature = 0.0f;
 
-    for (int k = 0; k < draft_k; ++k) {
-        launch_mtp_single_step(
-            cur_streams, cur_tok, mtp_base_pos + k,
-            weights_, host_dma_, mtp_kv_,
-            next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_);
-        launch_sample_single_248k(d_mtp_logits_, draft_greedy, step_counter * 16 + k,
-                                  d_work_scratch_, d_argmax_out_, stream_compute_);
-        int64_t d_tok = 0;
-        HF_CUDA_CHECK(cudaMemcpyAsync(&d_tok, d_argmax_out_, sizeof(int64_t), cudaMemcpyDeviceToHost, stream_compute_));
-        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
-        verify_tokens[k + 1] = d_tok;
-        cur_tok = d_tok;
-        cur_streams = next_streams;
-        std::swap(next_streams, alt_streams);
+    if (use_m1_cuda_graph_ && draft_k <= 5 && (mtp_base_pos + draft_k) <= mtp_kv_.max_tokens) {
+        const int is_sparse = ((mtp_base_pos + draft_k - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
+        if (graph_mtp_exec_[draft_k][is_sparse] == nullptr) {
+            cudaGraph_t g = nullptr;
+            HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
+            const float* cur_streams = d_prev_streams_;
+            float* next_streams = d_mtp_streams_a_;
+            float* alt_streams  = d_mtp_streams_b_;
+            for (int k = 0; k < draft_k; ++k) {
+                const int64_t* tok_ptr = (k == 0) ? &d_mtp_pkt_->pending_token : (d_spec_draft_ + k);
+                launch_mtp_single_step_gpu_tok(
+                    cur_streams, d_embed_mapped_, tok_ptr, /*mtp_pos=*/0,
+                    weights_, mtp_kv_,
+                    next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_,
+                    &d_mtp_pkt_->pos[k], is_sparse != 0);
+                launch_sample_single_248k(d_mtp_logits_, draft_greedy, static_cast<uint64_t>(k),
+                                          d_work_scratch_, d_spec_draft_ + k + 1, stream_compute_);
+                cur_streams = next_streams;
+                std::swap(next_streams, alt_streams);
+            }
+            HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &g));
+            HF_CUDA_CHECK(cudaGraphInstantiate(&graph_mtp_exec_[draft_k][is_sparse], g, nullptr, nullptr, 0));
+            HF_CUDA_CHECK(cudaGraphDestroy(g));
+        }
+
+        h_mtp_pkt_->pending_token = pending_token;
+        for (int k = 0; k < draft_k; ++k) {
+            h_mtp_pkt_->pos[k] = mtp_base_pos + k;
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_mtp_pkt_, h_mtp_pkt_, sizeof(MtpDraftPacket),
+                                      cudaMemcpyHostToDevice, stream_compute_));
+        HF_CUDA_CHECK(cudaGraphLaunch(graph_mtp_exec_[draft_k][is_sparse], stream_compute_));
+    } else {
+        const float* cur_streams = d_prev_streams_;
+        float* next_streams = d_mtp_streams_a_;
+        float* alt_streams  = d_mtp_streams_b_;
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_spec_draft_, &pending_token, sizeof(int64_t),
+                                      cudaMemcpyHostToDevice, stream_compute_));
+        for (int k = 0; k < draft_k; ++k) {
+            launch_mtp_single_step_gpu_tok(
+                cur_streams, d_embed_mapped_, d_spec_draft_ + k, mtp_base_pos + k,
+                weights_, mtp_kv_,
+                next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_);
+            launch_sample_single_248k(d_mtp_logits_, draft_greedy, step_counter * 16 + k,
+                                      d_work_scratch_, d_spec_draft_ + k + 1, stream_compute_);
+            cur_streams = next_streams;
+            std::swap(next_streams, alt_streams);
+        }
     }
+    // Single D2H copy + sync for all draft_k tokens at once
+    HF_CUDA_CHECK(cudaMemcpyAsync(verify_tokens + 1, d_spec_draft_ + 1,
+                                  static_cast<size_t>(draft_k) * sizeof(int64_t),
+                                  cudaMemcpyDeviceToHost, stream_compute_));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
 
     // 2. Parallel target verification on M = draft_k + 1 tokens!
     const int M = draft_k + 1;
     forward_verify_speculative(verify_tokens, M);
 
-    // 3. Exact full-248K speculative verification on GPU
-    HF_CUDA_CHECK(cudaMemcpyAsync(d_spec_draft_, verify_tokens + 1,
-                                  static_cast<size_t>(draft_k) * sizeof(int64_t),
-                                  cudaMemcpyHostToDevice, stream_compute_));
+    // 3. Exact full-248K speculative verification on GPU (d_spec_draft_ + 1 already on GPU!)
     launch_speculative_verify_248k(
-        d_logits_, d_spec_draft_,
+        d_logits_, d_spec_draft_ + 1,
         /*draft_probs_full=*/nullptr, /*draft_probs_sub=*/nullptr, /*sub_to_full=*/nullptr, 0,
         draft_k, params, step_counter, d_work_scratch_,
         d_spec_acc_, d_spec_emitted_, stream_compute_);

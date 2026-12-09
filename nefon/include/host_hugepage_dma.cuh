@@ -36,7 +36,16 @@ public:
 
     void init(int device_id, int max_batch_tokens, bool strict_hugepages,
               bool alloc_prefix_ring, bool alloc_tier2_cold_kv);
+    void ensure_ngram_table(int ple_format); // 0 = EXL3-4bpw, 1 = BF16, 2 = Q8
     void release();
+
+    int  ple_format() const { return ple_format_; }
+    int  ple_row_words() const {
+        if (ple_format_ == 2) return ModelConfig::PLE_Q8_ROW_WORDS;
+        if (ple_format_ == 1) return ModelConfig::PLE_BF16_ROW_WORDS;
+        return ModelConfig::PLE_ROW_WORDS;
+    }
+    size_t ple_row_bytes() const { return static_cast<size_t>(ple_row_words()) * 2; }
 
     // Populate metadata copied from ngram_embedding.safetensors
     void set_ngram_metadata(const int64_t head_offsets[ModelConfig::PLE_NUM_HEADS],
@@ -120,6 +129,8 @@ public:
 private:
     int device_id_ = 0;
     int max_tokens_ = 512;
+    bool strict_hugepages_ = false;
+    int  ple_format_ = 0;
 
     HugePageRegion ngram_region_;
     HugePageRegion embed_region_;

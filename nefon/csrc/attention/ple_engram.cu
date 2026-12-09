@@ -55,6 +55,37 @@ void ngram_dequant_mul1_kernel(
     unique_out[static_cast<size_t>(u) * 128 + i] = __float2half(val);
 }
 
+__global__ __launch_bounds__(128)
+void ngram_bf16_to_f16_kernel(
+    const int16_t* __restrict__ bf16_rows, // [U, 128] bf16
+    half* __restrict__ unique_out,         // [U, 128] fp16
+    int num_unique
+) {
+    const int u = blockIdx.x;
+    if (u >= num_unique) return;
+    const int i = threadIdx.x;
+    const __nv_bfloat16* row = reinterpret_cast<const __nv_bfloat16*>(
+        bf16_rows + static_cast<size_t>(u) * ModelConfig::PLE_BF16_ROW_WORDS);
+    unique_out[static_cast<size_t>(u) * 128 + i] = __float2half(__bfloat162float(row[i]));
+}
+
+__global__ __launch_bounds__(128)
+void ngram_q8_to_f16_kernel(
+    const int16_t* __restrict__ q8_rows, // [U, 66] int16 (word0=fp16 scale, word1=pad, bytes 4..131=int8[128])
+    half* __restrict__ unique_out,       // [U, 128] fp16
+    int num_unique
+) {
+    const int u = blockIdx.x;
+    if (u >= num_unique) return;
+    const int i = threadIdx.x;
+    const uint8_t* row_u8 = reinterpret_cast<const uint8_t*>(
+        q8_rows + static_cast<size_t>(u) * ModelConfig::PLE_Q8_ROW_WORDS);
+    const uint16_t sc_u16 = *reinterpret_cast<const uint16_t*>(row_u8);
+    const float sc = __half2float(__ushort_as_half(sc_u16));
+    const int8_t q = reinterpret_cast<const int8_t*>(row_u8 + 4)[i];
+    unique_out[static_cast<size_t>(u) * 128 + i] = __float2half(static_cast<float>(q) * sc);
+}
+
 // Gather unique decoded rows -> contiguous emb [M, 2048] fp16 via inverse map [M, 16]
 __global__ __launch_bounds__(256)
 void ngram_gather_emb_kernel(
@@ -434,8 +465,16 @@ void launch_ple_engram_forward(
     auto* normed_conv = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM);
 
     // 1. Dequant unique EXL3-4bpw ngram rings & gather into emb [M, 2048]
-    ngram_dequant_mul1_kernel<<<num_unique, 128, 0, stream>>>(
-        d_ngram_rows, d_ngram_heads, ple.head_bias, unique_f16, num_unique);
+    if (ple.ple_format == 2) {
+        ngram_q8_to_f16_kernel<<<num_unique, 128, 0, stream>>>(
+            d_ngram_rows, unique_f16, num_unique);
+    } else if (ple.ple_format == 1 || ple.head_bias == nullptr) {
+        ngram_bf16_to_f16_kernel<<<num_unique, 128, 0, stream>>>(
+            d_ngram_rows, unique_f16, num_unique);
+    } else {
+        ngram_dequant_mul1_kernel<<<num_unique, 128, 0, stream>>>(
+            d_ngram_rows, d_ngram_heads, ple.head_bias, unique_f16, num_unique);
+    }
     int emb_n = M * ModelConfig::PLE_EMBED_DIM;
     ngram_gather_emb_kernel<<<(emb_n + 255) / 256, 256, 0, stream>>>(
         unique_f16, d_ngram_inv, emb_f16, M);

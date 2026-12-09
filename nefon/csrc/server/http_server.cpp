@@ -336,18 +336,27 @@ struct AdaptiveSpecController {
     int   total_m1_steps = 0;
     int   total_accepted = 0;
 
-    void init(bool has_dfly2, int cfg_k, float temperature, int prompt_len = 0) {
-        enabled  = has_dfly2;
-        max_k    = std::max(1, std::min(cfg_k, 5));
-        use_spec = has_dfly2;
+    void init(bool has_spec, int cfg_k, float temperature, int prompt_len = 0, bool is_mtp = false) {
+        enabled  = has_spec;
+        max_k    = std::max(1, std::min(cfg_k, is_mtp ? 3 : 5));
+        use_spec = has_spec;
         const bool sparse = (prompt_len >= 2048);
-        m1_ms_per_tok = sparse ? 6.36f : 5.82f;
-        k2_base_ms    = sparse ? 10.55f : 9.00f;
-        k3_base_ms    = sparse ? 11.65f : 9.60f;
-        k5_base_ms    = sparse ? 14.35f : 11.40f;
-        // Start at empirically optimal K for RTX 3090:
-        //   - Prose / high-temp (T >= 0.45): K=2 (instant 180-267 tok/s on VN & EN Prose, scales up to 3/5!)
-        //   - Coding / JSON / greedy (T < 0.45): K=3 (instant 201-274 tok/s, scales up to K=5 on high accept!)
+        if (is_mtp) {
+            // Calibrated for RX 7900 XTX + built-in MTP (248K lm_head per draft step, Verify M<=4 fdot2):
+            // Prevents premature M=1 fallback from RTX 3090's hardcoded 5.82ms baseline!
+            m1_ms_per_tok = sparse ? 11.2f : 10.2f;
+            k2_base_ms    = sparse ? 16.5f : 14.5f;
+            k3_base_ms    = sparse ? 19.5f : 17.5f;
+            k5_base_ms    = sparse ? 26.0f : 23.5f;
+        } else {
+            m1_ms_per_tok = sparse ? 6.36f : 5.82f;
+            k2_base_ms    = sparse ? 10.55f : 9.00f;
+            k3_base_ms    = sparse ? 11.65f : 9.60f;
+            k5_base_ms    = sparse ? 14.35f : 11.40f;
+        }
+        // Start at empirically optimal K:
+        //   - Prose / high-temp (T >= 0.45): K=2
+        //   - Coding / JSON / greedy (T < 0.45): K=3
         cur_k       = (temperature >= 0.45f) ? std::min(max_k, 2) : std::min(max_k, 3);
         ema_acc     = (cur_k >= 3) ? 1.4f : 0.9f;
         ema_step_ms = (cur_k >= 3) ? k3_base_ms : k2_base_ms;
@@ -364,8 +373,8 @@ struct AdaptiveSpecController {
         ++total_spec_steps;
         total_accepted += accepted;
         // Track E[step_ms] and E[emitted] SEPARATELY (avoids Jensen's inequality bias E[ms/n] >> E[ms]/E[n]!)
-        // Ignore one-time CUDA Graph capture spikes (> 25 ms) so they never falsely trigger M=1 fallback.
-        if (step_ms < 25.0) {
+        // Ignore one-time CUDA/HIP Graph capture spikes (> 45 ms) so they never falsely trigger M=1 fallback.
+        if (step_ms < 45.0) {
             ema_step_ms = 0.78f * ema_step_ms + 0.22f * static_cast<float>(step_ms);
         }
         ema_acc     = 0.78f * ema_acc     + 0.22f * static_cast<float>(accepted);
@@ -505,6 +514,25 @@ int64_t OpenAiHttpServer::sample_token_from_logits(
     return static_cast<int64_t>(cand[keep - 1].second);
 }
 
+void OpenAiHttpServer::record_telemetry(size_t prompt_tokens, size_t restored, size_t out_tokens,
+                                        double prefill_ms, double decode_ms,
+                                        int spec_steps, int accepted, int m1_steps) {
+    const size_t read = prompt_tokens > restored ? prompt_tokens - restored : 0;
+    const double dec_tps = (out_tokens > 1 && decode_ms > 0.0) ? ((out_tokens - 1) * 1000.0 / decode_ms) : 0.0;
+    const double pre_tps = prefill_ms > 0.001 ? read * 1000.0 / prefill_ms : 0.0;
+    tel_out_tokens_   += out_tokens;
+    tel_decode_us_    += static_cast<uint64_t>(decode_ms * 1000.0);
+    tel_prefill_us_   += static_cast<uint64_t>(prefill_ms * 1000.0);
+    tel_prompt_read_  += read;
+    tel_accepted_     += static_cast<uint64_t>(accepted);
+    tel_spec_steps_   += static_cast<uint64_t>(spec_steps);
+    tel_m1_steps_     += static_cast<uint64_t>(m1_steps);
+    tel_last_dec_x100_ = static_cast<uint64_t>(dec_tps * 100.0);
+    tel_last_pre_x100_ = static_cast<uint64_t>(pre_tps * 100.0);
+    tel_last_acc_x100_ = spec_steps > 0 ? static_cast<uint64_t>(100.0 * accepted / spec_steps) : 0;
+    ++tel_done_;
+}
+
 void OpenAiHttpServer::stop() {
     if (svr_ptr_) {
         static_cast<httplib::Server*>(svr_ptr_)->stop();
@@ -545,11 +573,25 @@ void OpenAiHttpServer::run() {
             {"seq_len", engine_.seq_len()},
             {"dfly2_enabled", engine_.has_dfly2()},
             {"dfly2_vram_mib", engine_.vram_dfly2_mib()},
+            {"mtp_enabled", engine_.has_mtp()},
             {"photon_enabled", engine_.has_photon()},
             {"photon_vram_mib", engine_.vram_photon_mib()},
             {"tier2_kv_enabled", engine_.has_tier2_kv()},
             {"total_context_capacity", engine_.total_context_capacity()},
-            {"prefix_ring_enabled", engine_.prefix_ring().enabled()}
+            {"prefix_ring_enabled", engine_.prefix_ring().enabled()},
+            {"telemetry", {
+                {"done", tel_done_.load()},
+                {"out_tokens", tel_out_tokens_.load()},
+                {"decode_ms", static_cast<double>(tel_decode_us_.load()) / 1000.0},
+                {"prefill_ms", static_cast<double>(tel_prefill_us_.load()) / 1000.0},
+                {"prompt_read_tokens", tel_prompt_read_.load()},
+                {"accepted", tel_accepted_.load()},
+                {"spec_steps", tel_spec_steps_.load()},
+                {"m1_steps", tel_m1_steps_.load()},
+                {"last_dec_tps", tel_last_dec_x100_.load() / 100.0},
+                {"last_prefill_tps", tel_last_pre_x100_.load() / 100.0},
+                {"last_acc_per_step", tel_last_acc_x100_.load() / 100.0}
+            }}
         };
         res.set_content(j.dump(), "application/json");
     });
@@ -720,7 +762,7 @@ void OpenAiHttpServer::run() {
                 // Self-tuning DFly2 adaptive controller: active across ALL temperatures (Prose, Vietnamese,
                 // <think> reasoning, Coding, JSON) with dynamic K ladder (5 <-> 3 <-> 2 <-> M=1 CUDA Graph)!
                 AdaptiveSpecController spec;
-                spec.init(engine_.has_dfly2(), engine_.dfly2_draft_k(), sp.temperature, static_cast<int>(prompt_ids.size()));
+                spec.init(engine_.has_spec_drafter(), engine_.spec_draft_k(), sp.temperature, static_cast<int>(prompt_ids.size()), engine_.has_mtp() && !engine_.has_dfly2());
                 while (cont) {
                     if (engine_.seq_len() + 1 > max_ctx) {
                         finish_reason = "length";
@@ -730,7 +772,9 @@ void OpenAiHttpServer::run() {
                     const bool can_spec = spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, max_ctx - engine_.seq_len() - 1);
-                        auto r = engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++);
+                        auto r = engine_.has_dfly2()
+                            ? engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++)
+                            : engine_.decode_step_speculative_mtp(pending, k_req, sp, step_ctr++);
                         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                         for (int j = 0; j < r.num_emitted && cont; ++j) {
                             cont = emit_token(r.emitted_tokens[j]);
@@ -761,6 +805,8 @@ void OpenAiHttpServer::run() {
                 double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
                 double decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
                 double dec_tps    = (out_tokens > 1 && decode_ms > 0.0) ? ((out_tokens - 1) * 1000.0 / decode_ms) : 0.0;
+                record_telemetry(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
+                                 spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps);
 
                 std::string clean_content;
                 nlohmann::json tool_calls;
@@ -784,7 +830,8 @@ void OpenAiHttpServer::run() {
                     {"usage", {
                         {"prompt_tokens", prompt_ids.size()},
                         {"completion_tokens", out_tokens},
-                        {"total_tokens", prompt_ids.size() + out_tokens}
+                        {"total_tokens", prompt_ids.size() + out_tokens},
+                        {"prompt_tokens_details", {{"cached_tokens", restored}}}
                     }},
                     {"timings", {
                         {"prompt_ms", prefill_ms},
@@ -926,7 +973,7 @@ void OpenAiHttpServer::run() {
                     int64_t pending = first_id;
 
                     AdaptiveSpecController spec;
-                    spec.init(engine_.has_dfly2(), engine_.dfly2_draft_k(), sp.temperature, static_cast<int>(pids.size()));
+                    spec.init(engine_.has_spec_drafter(), engine_.spec_draft_k(), sp.temperature, static_cast<int>(pids.size()), engine_.has_mtp() && !engine_.has_dfly2());
                     while (cont && sink.is_writable()) {
                         if (engine_.seq_len() + 1 > max_ctx) {
                             finish_reason = "length";
@@ -936,7 +983,9 @@ void OpenAiHttpServer::run() {
                         const bool can_spec = spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, max_ctx - engine_.seq_len() - 1);
-                            auto r = engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++);
+                            auto r = engine_.has_dfly2()
+                                ? engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++)
+                                : engine_.decode_step_speculative_mtp(pending, k_req, sp, step_ctr++);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             for (int j = 0; j < r.num_emitted && cont; ++j) {
                                 cont = emit_sse_tok(r.emitted_tokens[j]);
@@ -983,6 +1032,8 @@ void OpenAiHttpServer::run() {
                     double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
                     double decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
                     double dec_tps    = (out_tokens > 1 && decode_ms > 0.0) ? ((out_tokens - 1) * 1000.0 / decode_ms) : 0.0;
+                    record_telemetry(pids.size(), restored, out_tokens, prefill_ms, decode_ms,
+                                     spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps);
 
                     write_sse({
                         {"id", req_id}, {"object", "chat.completion.chunk"},
@@ -991,7 +1042,8 @@ void OpenAiHttpServer::run() {
                         {"usage", {
                             {"prompt_tokens", pids.size()},
                             {"completion_tokens", out_tokens},
-                            {"total_tokens", pids.size() + out_tokens}
+                            {"total_tokens", pids.size() + out_tokens},
+                            {"prompt_tokens_details", {{"cached_tokens", restored}}}
                         }},
                         {"timings", {
                             {"prompt_ms", prefill_ms},
@@ -1177,14 +1229,16 @@ void OpenAiHttpServer::run() {
                 int64_t pending = first_id;
 
                 AdaptiveSpecController spec;
-                spec.init(engine_.has_dfly2(), engine_.dfly2_draft_k(), sp.temperature, static_cast<int>(prompt_ids.size()));
+                spec.init(engine_.has_spec_drafter(), engine_.spec_draft_k(), sp.temperature, static_cast<int>(prompt_ids.size()), engine_.has_mtp() && !engine_.has_dfly2());
                 while (cont) {
                     if (engine_.seq_len() + 1 > max_ctx) { stop_reason = "max_tokens"; break; }
                     auto ts0 = std::chrono::steady_clock::now();
                     const bool can_spec = spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, max_ctx - engine_.seq_len() - 1);
-                        auto r = engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++);
+                        auto r = engine_.has_dfly2()
+                            ? engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++)
+                            : engine_.decode_step_speculative_mtp(pending, k_req, sp, step_ctr++);
                         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                         for (int j = 0; j < r.num_emitted && cont; ++j) cont = emit_token(r.emitted_tokens[j]);
                         pending = r.emitted_tokens[r.num_emitted - 1];
@@ -1452,14 +1506,16 @@ void OpenAiHttpServer::run() {
                     int64_t pending = first_id;
 
                     AdaptiveSpecController spec;
-                    spec.init(engine_.has_dfly2(), engine_.dfly2_draft_k(), sp.temperature, static_cast<int>(pids.size()));
+                    spec.init(engine_.has_spec_drafter(), engine_.spec_draft_k(), sp.temperature, static_cast<int>(pids.size()), engine_.has_mtp() && !engine_.has_dfly2());
                     while (cont && sink.is_writable()) {
                         if (engine_.seq_len() + 1 > max_ctx) { stop_reason = "max_tokens"; break; }
                         auto ts0 = std::chrono::steady_clock::now();
                         const bool can_spec = spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, max_ctx - engine_.seq_len() - 1);
-                            auto r = engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++);
+                            auto r = engine_.has_dfly2()
+                                ? engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++)
+                                : engine_.decode_step_speculative_mtp(pending, k_req, sp, step_ctr++);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             for (int j = 0; j < r.num_emitted && cont; ++j) cont = emit_sse_tok(r.emitted_tokens[j]);
                             flush_ev();

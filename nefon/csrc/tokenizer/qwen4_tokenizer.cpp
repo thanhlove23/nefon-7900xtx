@@ -62,6 +62,56 @@ static std::string base64_decode(std::string_view in) {
     return out;
 }
 
+// Reverse of HuggingFace ByteLevel (GPT-2) bytes_to_unicode mapping
+static std::string gpt2_unicode_to_bytes(std::string_view s) {
+    static int u2b[512];
+    static bool init = false;
+    if (!init) {
+        for (int i = 0; i < 512; ++i) u2b[i] = -1;
+        int n = 0;
+        for (int b = 0; b < 256; ++b) {
+            bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+            if (direct) {
+                u2b[b] = b;
+            } else {
+                u2b[256 + n] = b;
+                ++n;
+            }
+        }
+        init = true;
+    }
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        uint32_t cp = 0;
+        if (c < 0x80) {
+            cp = c;
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = ((c & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = ((c & 0x0Fu) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6)
+               | (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
+            i += 3;
+        } else {
+            out.push_back(static_cast<char>(c));
+            i += 1;
+            continue;
+        }
+        if (cp < 512 && u2b[cp] >= 0) {
+            out.push_back(static_cast<char>(u2b[cp]));
+        } else {
+            // Non-byte-level codepoint: keep UTF-8 bytes as-is
+            out.append(s.data() + (i - (cp < 0x80 ? 1 : (cp < 0x800 ? 2 : 3))),
+                       cp < 0x80 ? 1 : (cp < 0x800 ? 2 : 3));
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 Qwen4Tokenizer::~Qwen4Tokenizer() {
@@ -94,34 +144,52 @@ void Qwen4Tokenizer::load(const std::string& model_dir) {
     }
     pcre2_jit_compile(regex_, PCRE2_JIT_COMPLETE);
 
-    // 2. Load tiktoken.model (248,044 base BPE ranks)
-    std::string tk_path = model_dir + "/tiktoken.model";
-    std::ifstream tkf(tk_path);
-    if (!tkf) {
-        throw std::runtime_error("Qwen4Tokenizer: cannot open " + tk_path);
-    }
-
+    // 2. Load tiktoken.model (or fallback to HuggingFace tokenizer.json)
     decoder_.resize(vocab_size_);
     is_special_.assign(vocab_size_, false);
     encoder_.reserve(vocab_size_ * 2);
 
-    std::string line;
     int max_id = 0;
     int base_count = 0;
-    while (std::getline(tkf, line)) {
-        if (line.empty()) continue;
-        size_t sp = line.find(' ');
-        if (sp == std::string::npos) continue;
-        std::string raw = base64_decode(std::string_view(line.data(), sp));
-        int32_t rank = std::stoi(line.substr(sp + 1));
-        if (rank >= static_cast<int32_t>(decoder_.size())) {
-            decoder_.resize(rank + 1);
-            is_special_.resize(rank + 1, false);
+    std::string tk_path = model_dir + "/tiktoken.model";
+    std::ifstream tkf(tk_path);
+    if (tkf) {
+        std::string line;
+        while (std::getline(tkf, line)) {
+            if (line.empty()) continue;
+            size_t sp = line.find(' ');
+            if (sp == std::string::npos) continue;
+            std::string raw = base64_decode(std::string_view(line.data(), sp));
+            int32_t rank = std::stoi(line.substr(sp + 1));
+            if (rank >= static_cast<int32_t>(decoder_.size())) {
+                decoder_.resize(rank + 1);
+                is_special_.resize(rank + 1, false);
+            }
+            encoder_[raw] = rank;
+            decoder_[rank] = std::move(raw);
+            if (rank > max_id) max_id = rank;
+            ++base_count;
         }
-        encoder_[raw] = rank;
-        decoder_[rank] = std::move(raw);
-        if (rank > max_id) max_id = rank;
-        ++base_count;
+    } else {
+        std::string tj_path = model_dir + "/tokenizer.json";
+        std::ifstream tjf(tj_path);
+        if (!tjf) {
+            throw std::runtime_error("Qwen4Tokenizer: cannot open " + tk_path + " or " + tj_path);
+        }
+        auto tj = nlohmann::json::parse(tjf);
+        const auto& vocab = tj.at("model").at("vocab");
+        for (auto it = vocab.begin(); it != vocab.end(); ++it) {
+            int32_t rank = it.value().get<int32_t>();
+            std::string raw = gpt2_unicode_to_bytes(it.key());
+            if (rank >= static_cast<int32_t>(decoder_.size())) {
+                decoder_.resize(rank + 1);
+                is_special_.resize(rank + 1, false);
+            }
+            encoder_[raw] = rank;
+            decoder_[rank] = std::move(raw);
+            if (rank > max_id) max_id = rank;
+            ++base_count;
+        }
     }
 
     // 3. Load special tokens from tokenizer_config.json
@@ -402,6 +470,56 @@ std::string Utf8StreamDecoder::push(std::string_view bytes) {
 std::string Utf8StreamDecoder::flush() {
     std::string out = std::move(pending_);
     pending_.clear();
+    return out;
+}
+
+// Reverse of HuggingFace ByteLevel (GPT-2) bytes_to_unicode mapping
+static std::string gpt2_unicode_to_bytes(std::string_view s) {
+    static int u2b[512];
+    static bool init = false;
+    if (!init) {
+        for (int i = 0; i < 512; ++i) u2b[i] = -1;
+        int n = 0;
+        for (int b = 0; b < 256; ++b) {
+            bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+            if (direct) {
+                u2b[b] = b;
+            } else {
+                u2b[256 + n] = b;
+                ++n;
+            }
+        }
+        init = true;
+    }
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        uint32_t cp = 0;
+        if (c < 0x80) {
+            cp = c;
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = ((c & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = ((c & 0x0Fu) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6)
+               | (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
+            i += 3;
+        } else {
+            out.push_back(static_cast<char>(c));
+            i += 1;
+            continue;
+        }
+        if (cp < 512 && u2b[cp] >= 0) {
+            out.push_back(static_cast<char>(u2b[cp]));
+        } else {
+            // Non-byte-level codepoint: keep UTF-8 bytes as-is
+            out.append(s.data() + (i - (cp < 0x80 ? 1 : (cp < 0x800 ? 2 : 3))),
+                       cp < 0x80 ? 1 : (cp < 0x800 ? 2 : 3));
+        }
+    }
     return out;
 }
 

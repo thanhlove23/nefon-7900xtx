@@ -70,6 +70,7 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
     release();
     device_id_ = device_id;
     max_tokens_ = max_batch_tokens;
+    strict_hugepages_ = strict_hugepages;
     HF_CUDA_CHECK(cudaSetDevice(device_id_));
 
     int low_prio = 0, high_prio = 0;
@@ -77,11 +78,9 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
     HF_CUDA_CHECK(cudaStreamCreateWithPriority(&stream_dma_, cudaStreamNonBlocking, high_prio));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&event_dma_ready_, cudaEventDisableTiming));
 
-    // 1. 10.07 GiB EXL3-4bpw ngram_embedding table (160,003,584 x 66 B = 10,560,236,544 B)
-    const size_t ngram_bytes = static_cast<size_t>(ModelConfig::PLE_TOTAL_ROWS) * ModelConfig::PLE_ROW_BYTES;
-    ngram_region_ = alloc_hugepage(ngram_bytes, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
+    // 1. ngram_region_ is allocated in ensure_ngram_table(ple_is_bf16) once model format is detected
 
-    // 2. 0.95 GiB lossless BF16 embed_tokens (248,320 x 2,048 x 2 B)
+    // 2. 0.95 GiB lossless BF16 embed_tokens (248,320 x 2,048 x 2 B) — zero-copy mapped to GPU
     const size_t embed_bytes = static_cast<size_t>(ModelConfig::VOCAB_SIZE) * ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16);
     embed_region_ = alloc_hugepage(embed_bytes, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
 
@@ -95,13 +94,13 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
         tier2_kv_region_ = alloc_hugepage(20ULL << 30, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
     }
 
-    // Pinned host staging buffers for low-latency DMA bursts
+    // Pinned host staging buffers for low-latency DMA bursts (sized for up to 256B BF16 PLE rows)
     const size_t max_rows = static_cast<size_t>(max_tokens_) * ModelConfig::PLE_NUM_HEADS;
     HF_CUDA_CHECK(cudaHostAlloc(&h_embed_stage_,
                                 static_cast<size_t>(max_tokens_) * ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16),
                                 cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_ngram_stage_,
-                                max_rows * ModelConfig::PLE_ROW_BYTES,
+                                max_rows * ModelConfig::PLE_MAX_ROW_BYTES,
                                 cudaHostAllocDefault));
     HF_CUDA_CHECK(cudaHostAlloc(&h_ngram_inv_stage_,
                                 max_rows * sizeof(int32_t),
@@ -112,12 +111,26 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
     h_uids_scratch_.resize(max_rows);
 
     std::fprintf(stderr,
-                 "[HostDMA] Pinned 2MB HugePages ready: ngram=%.2f GiB (%s), embed=%.2f GiB (%s), "
+                 "[HostDMA] Pinned 2MB HugePages ready: embed=%.2f GiB (%s), "
                  "prefix_ring=%.1f GiB, tier2_kv=%.1f GiB\n",
-                 double(ngram_region_.bytes) / double(1ULL << 30), ngram_region_.is_hugetlb ? "hugetlb" : "thp",
                  double(embed_region_.bytes) / double(1ULL << 30), embed_region_.is_hugetlb ? "hugetlb" : "thp",
                  double(prefix_ring_region_.bytes) / double(1ULL << 30),
                  double(tier2_kv_region_.bytes) / double(1ULL << 30));
+}
+
+void HostHugePageDma::ensure_ngram_table(int ple_format) {
+    ple_format_ = ple_format;
+    const size_t row_bytes = ple_row_bytes();
+    const size_t ngram_bytes = static_cast<size_t>(ModelConfig::PLE_TOTAL_ROWS) * row_bytes;
+    if (ngram_region_.ptr != nullptr && ngram_region_.bytes >= ngram_bytes) return;
+    free_hugepage(ngram_region_);
+    // Host-CPU gathered into pinned h_ngram_stage_, so no need to pin 10-38 GiB in GPU GTT/TTM
+    ngram_region_ = alloc_hugepage(ngram_bytes, /*read_only=*/false, strict_hugepages_, /*register_cuda=*/false);
+    const char* fmt_name = (ple_format_ == 2) ? "Q8" : ((ple_format_ == 1) ? "BF16" : "EXL3-4bpw");
+    std::fprintf(stderr, "[HostDMA] Allocated %s ngram table: %.2f GiB (%s)\n",
+                 fmt_name,
+                 double(ngram_region_.bytes) / double(1ULL << 30),
+                 ngram_region_.is_hugetlb ? "hugetlb" : "thp");
 }
 
 void HostHugePageDma::release() {
@@ -273,18 +286,20 @@ int HostHugePageDma::prefetch_tokens_async(
         h_uids_scratch_.data(), h_ngram_inv_stage_, h_ngram_heads_stage_);
 
     const int16_t* tbl = ngram_table_ptr();
+    const size_t rw = static_cast<size_t>(ple_row_words());
+    const size_t rb = ple_row_bytes();
     for (int u = 0; u < num_unique; ++u) {
         int64_t row_id = h_uids_scratch_[static_cast<size_t>(u)];
         if (row_id < 0 || row_id >= ModelConfig::PLE_TOTAL_ROWS) row_id = 0;
-        std::memcpy(h_ngram_stage_ + static_cast<size_t>(u) * ModelConfig::PLE_ROW_WORDS,
-                    tbl + static_cast<size_t>(row_id) * ModelConfig::PLE_ROW_WORDS,
-                    ModelConfig::PLE_ROW_BYTES);
+        std::memcpy(h_ngram_stage_ + static_cast<size_t>(u) * rw,
+                    tbl + static_cast<size_t>(row_id) * rw,
+                    rb);
     }
 
     // 3. Burst async PCIe Gen4 DMA on high-priority stream_dma_
     HF_CUDA_CHECK(cudaMemcpyAsync(
         d_ngram_rows_dst, h_ngram_stage_,
-        static_cast<size_t>(num_unique) * ModelConfig::PLE_ROW_BYTES,
+        static_cast<size_t>(num_unique) * rb,
         cudaMemcpyHostToDevice, stream_dma_));
     HF_CUDA_CHECK(cudaMemcpyAsync(
         d_ngram_inv_dst, h_ngram_inv_stage_,
@@ -389,17 +404,19 @@ int HostHugePageDma::prefetch_spans_async(
     const int num_unique = u + 1;
 
     const int16_t* tbl = ngram_table_ptr();
+    const size_t rw = static_cast<size_t>(ple_row_words());
+    const size_t rb = ple_row_bytes();
     for (int i = 0; i < num_unique; ++i) {
         int64_t row_id = h_uids_scratch_[static_cast<size_t>(i)];
         if (row_id < 0 || row_id >= ModelConfig::PLE_TOTAL_ROWS) row_id = 0;
-        std::memcpy(h_ngram_stage_ + static_cast<size_t>(i) * ModelConfig::PLE_ROW_WORDS,
-                    tbl + static_cast<size_t>(row_id) * ModelConfig::PLE_ROW_WORDS,
-                    ModelConfig::PLE_ROW_BYTES);
+        std::memcpy(h_ngram_stage_ + static_cast<size_t>(i) * rw,
+                    tbl + static_cast<size_t>(row_id) * rw,
+                    rb);
     }
 
     HF_CUDA_CHECK(cudaMemcpyAsync(
         d_ngram_rows_dst, h_ngram_stage_,
-        static_cast<size_t>(num_unique) * ModelConfig::PLE_ROW_BYTES,
+        static_cast<size_t>(num_unique) * rb,
         cudaMemcpyHostToDevice, stream_dma_));
     HF_CUDA_CHECK(cudaMemcpyAsync(
         d_ngram_inv_dst, h_ngram_inv_stage_,
@@ -436,12 +453,14 @@ bool HostHugePageDma::pack_m1_token_host(
     compute_ngram_hashes_cpu(hist3, /*ctx_len=*/2, /*seq_len=*/1, uids, inv, heads);
 
     const int16_t* tbl = ngram_table_ptr();
+    const size_t rw = static_cast<size_t>(ple_row_words());
+    const size_t rb = ple_row_bytes();
     for (int h = 0; h < ModelConfig::PLE_NUM_HEADS; ++h) {
         int64_t row_id = uids[h];
         if (row_id < 0 || row_id >= ModelConfig::PLE_TOTAL_ROWS) row_id = 0;
-        std::memcpy(dst_ngram_rows + static_cast<size_t>(h) * ModelConfig::PLE_ROW_WORDS,
-                    tbl + static_cast<size_t>(row_id) * ModelConfig::PLE_ROW_WORDS,
-                    ModelConfig::PLE_ROW_BYTES);
+        std::memcpy(dst_ngram_rows + static_cast<size_t>(h) * rw,
+                    tbl + static_cast<size_t>(row_id) * rw,
+                    rb);
     }
     return true;
 }

@@ -134,6 +134,9 @@ public:
     );
 
     bool has_dfly2() const { return dfly2_.loaded; }
+    bool has_mtp() const { return weights_.mtp.loaded; }
+    bool has_spec_drafter() const { return dfly2_.loaded || weights_.mtp.loaded; }
+    int  spec_draft_k() const { return dfly2_.loaded ? cfg_.dfly2_draft_k : std::min(cfg_.dfly2_draft_k, 3); }
     int  dfly2_draft_k() const { return cfg_.dfly2_draft_k; }
     size_t vram_dfly2_mib() const { return dfly2_.total_vram_bytes >> 20; }
     bool has_photon() const { return photon_.loaded; }
@@ -222,13 +225,20 @@ private:
     DFly2RuntimePacket* h_dfly_pkt_ = nullptr; // pinned host packet
     DFly2RuntimePacket* d_dfly_pkt_ = nullptr; // GPU packet
     cudaGraphExec_t graph_dfly2_exec_[6] = {}; // cached static CUDA Graph per draft_k in [1..5]
+    struct alignas(64) MtpDraftPacket {
+        int64_t pending_token;
+        int32_t pos[8];
+    };
+    MtpDraftPacket* h_mtp_pkt_ = nullptr;      // pinned host packet for MTP draft graph
+    MtpDraftPacket* d_mtp_pkt_ = nullptr;      // GPU packet for MTP draft graph
+    cudaGraphExec_t graph_mtp_exec_[6][2] = {}; // cached static CUDA/HIP Graph per [draft_k in 1..5][is_sparse]
     void*          d_work_scratch_  = nullptr; // remaining ~385 MiB scratch
     size_t         work_scratch_bytes_ = 0;
 
     // Single-packet M=1 Static CUDA Graph subsystem (1 H2D 5KB DMA + 1 cudaGraphLaunch per token!)
     struct alignas(256) M1InputPacket {
         __nv_bfloat16 embed[ModelConfig::HIDDEN_SIZE];
-        int16_t       ngram_rows[ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS];
+        int16_t       ngram_rows[ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_MAX_ROW_WORDS];
         int32_t       past_len;
         int32_t       _pad[15];
     };
@@ -243,7 +253,7 @@ private:
     // Static CUDA Graph for M=2..8 Speculative Target Verify (eliminates ~1,000 eager kernel launches!)
     struct alignas(256) VerifyInputPacket {
         __nv_bfloat16 embed[8 * ModelConfig::HIDDEN_SIZE];
-        int16_t       ngram_rows[8 * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS];
+        int16_t       ngram_rows[8 * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_MAX_ROW_WORDS];
         int32_t       past_len;
         int32_t       _pad[15];
     };
