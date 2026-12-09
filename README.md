@@ -1,6 +1,51 @@
-# Nefon
+# Nefon — AMD RX 7900 XTX (`gfx1100`) / ROCm Fork
 
-*(Formerly `Dspine-senorita`)*
+*(Fork of [catonooka/nefon](https://github.com/catonooka/nefon), originally `Dspine-senorita`)*
+
+Native **AMD ROCm / HIP (`gfx1100`, RDNA3)** port and kernel optimization of `nefon-serve` for running **Qwen4-35B-A3B EXL3** on a single **24 GB RX 7900 XTX** — zero Python at runtime, 219K context, 24 GiB Prefix Ring prompt cache, and MTP speculative decoding.
+
+## RX 7900 XTX (24 GB, ROCm 10.1 / Clang 24) Highlights & Benchmarks
+
+- **Tested Model**: [Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB) (`mcg` codebook, 4/8/3-bpw, built-in `--mtp`)
+- **RDNA3 Native Optimizations**:
+  - Direct LDS → `16×16×16` WMMA prefill GEMM (**2.28×** speedup: `960 → 2,185 tok/s` cold, `~10,000 tok/s` cache hit)
+  - `v_dot2_f32_f16` (`fdot2`) for `M=1` decode & `M<=4` speculative verify + compile-time `M_MODE`/`M_LE_4` templates
+  - 64-bit coalesced `uint2` + `__shfl_sync` 8-bpw tile loads (`lm_head` **791 GB/s = 82.4%** of 7900 XTX peak HBM)
+  - Full MTP draft loop `hipGraph` capture + fused `fdot2` FC GEMV + 7900 XTX-calibrated `AdaptiveSpecController`
+  - On-the-fly **Q8 PLE** quantization (`38.15 GiB → 19.67 GiB` host RAM, saving **18.5 GiB** in <5s)
+  - OpenAI-standard `usage.prompt_tokens_details.cached_tokens` + `tokenizer.json` BPE fallback
+
+| Workload (`--mtp --vram-arena-mib 21504`, 219K ctx) | Result |
+| :--- | ---: |
+| Prefill (cold, 42K ctx) | **2,185 – 2,199 tok/s** |
+| Prefill (24 GiB Prefix Ring hit, 7.8K) | **9,989 tok/s** (785 ms) |
+| Decode — Code (LRU Cache, `T=0`) | **152.2 tok/s** (`avg_acc=1.46`) |
+| Decode — Code (Fibonacci, `T=0`) | **139.8 tok/s** (`avg_acc=1.32`) |
+| Decode — Korean 5-line summary | **122.8 tok/s** (`avg_acc=0.88`) |
+| Decode — Long context (45K ctx) | **105.3 tok/s** |
+
+### Quick Start (AMD RX 7900 XTX / ROCm)
+
+```bash
+cd nefon
+hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB --local-dir ./models/Qwen4-35B-A3B-EXL3-24GB
+
+ROCM_PATH=/opt/rocm cmake -B build -DCMAKE_BUILD_TYPE=Release -DNEFON_USE_HIP=ON -DNEFON_HIP_ARCH=gfx1100
+cmake --build build --target nefon-serve -j$(nproc)
+
+./build/nefon-serve \
+  --model ./models/Qwen4-35B-A3B-EXL3-24GB \
+  --model-id Qwen4-35B-A3B-EXL3-24GB \
+  --mtp \
+  --vram-arena-mib 21504 \
+  --host 127.0.0.1 --port 8902
+```
+
+Full ROCm & CUDA build/CLI details are in [nefon/README.md](nefon/README.md).
+
+---
+
+## Upstream Nefon Overview
 
 By **catonooka**: [X / Twitter](https://x.com/catonooka) -
 [GitHub](https://github.com/catonooka) -
