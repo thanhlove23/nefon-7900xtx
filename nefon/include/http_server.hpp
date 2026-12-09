@@ -15,7 +15,7 @@ struct ServerConfig {
     int port = 8902;
     std::string model_id = "qwen4-35b-a3b-heretic-exl3-4bpw";
     int default_max_tokens = 4096;
-    int cap_max_tokens = 32768;
+    int cap_max_tokens = 131072;
     int max_context_override = 0; // 0 = use engine_.total_context_capacity()
 };
 

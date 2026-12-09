@@ -135,6 +135,7 @@ public:
 
     bool has_dfly2() const { return dfly2_.loaded; }
     bool has_mtp() const { return weights_.mtp.loaded; }
+    bool has_lm_head_lora() const { return weights_.lm_head_lora.loaded; }
     bool has_spec_drafter() const { return dfly2_.loaded || weights_.mtp.loaded; }
     int  spec_draft_k() const { return dfly2_.loaded ? cfg_.dfly2_draft_k : std::min(cfg_.dfly2_draft_k, 3); }
     int  dfly2_draft_k() const { return cfg_.dfly2_draft_k; }

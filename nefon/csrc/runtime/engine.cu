@@ -424,6 +424,9 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
 
     // 3. Load frozen EXL3 weights directly into Arena Partition 1 (zero repacking)
     weights_.load(model_dir, arena_, host_dma_, cfg_.load_mtp, stream_compute_);
+    if (!cfg_.lm_head_lora_path.empty()) {
+        weights_.load_lm_head_lora(cfg_.lm_head_lora_path, arena_, stream_compute_);
+    }
 
     // 3b. Load Milestone 3 DFly2 Cross-QSA Drafter (~130.5 MiB <= 148 MiB, 0 B separate KV!)
     if (cfg_.load_dfly2 && !cfg_.dfly2_path.empty()) {
@@ -630,6 +633,9 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
                                   static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM * sizeof(float),
                                   cudaMemcpyDeviceToDevice, stream_compute_));
     launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, M, stream_compute_);
+    if (weights_.lm_head_lora.loaded) {
+        launch_lm_head_lora_add(d_mixed_, weights_.lm_head_lora, d_logits_, d_work_scratch_, M, stream_compute_);
+    }
 
     HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
     HF_CUDA_CHECK(cudaGraphInstantiate(&graph_ver_exec_[slot][M][is_sparse], graph, nullptr, nullptr, 0));
@@ -709,6 +715,9 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
                                   ModelConfig::HIDDEN_SIZE * sizeof(half),
                                   cudaMemcpyDeviceToDevice, stream_compute_));
     launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, 1, stream_compute_);
+    if (weights_.lm_head_lora.loaded) {
+        launch_lm_head_lora_add(d_mixed_, weights_.lm_head_lora, d_logits_, d_work_scratch_, 1, stream_compute_);
+    }
     launch_fast_argmax_vocab(d_logits_, d_work_scratch_, d_argmax_out_, ModelConfig::VOCAB_SIZE, stream_compute_);
 
     HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
@@ -957,6 +966,9 @@ const float* HyperFoldEngine::forward_tokens(
                                           ModelConfig::HIDDEN_SIZE * sizeof(half),
                                           cudaMemcpyDeviceToDevice, stream_compute_));
             launch_exl3_linear(last_hidden, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, 1, stream_compute_);
+            if (weights_.lm_head_lora.loaded) {
+                launch_lm_head_lora_add(last_hidden, weights_.lm_head_lora, d_logits_, d_work_scratch_, 1, stream_compute_);
+            }
             last_logits_ptr = d_logits_;
         } else if (pend_y != nullptr) {
             launch_gated_residual_apply(d_streams_, pend_y, pend_post, chunk, stream_compute_);
@@ -2163,6 +2175,9 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
 
     // Project ALL M verify positions through 6-bpw lm_head -> d_logits_ [M, 248320]!
     launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, M, stream_compute_);
+    if (weights_.lm_head_lora.loaded) {
+        launch_lm_head_lora_add(d_mixed_, weights_.lm_head_lora, d_logits_, d_work_scratch_, M, stream_compute_);
+    }
     return d_logits_;
 }
 

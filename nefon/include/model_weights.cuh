@@ -116,11 +116,20 @@ struct MTPWeights {
     GatedResidualWeights final_mixer;
 };
 
+struct LmHeadLoRA {
+    bool  loaded       = false;
+    int   rank         = 0;
+    float scale        = 1.0f;   // lora_alpha / r
+    half* lora_a_f16   = nullptr; // [rank, 2048] row-major FP16
+    half* lora_b_t_f16 = nullptr; // [rank, 248320] transposed FP16 for coalesced loads
+};
+
 struct Qwen4ModelWeights {
     PLEWeights ple;
     LayerWeights layers[ModelConfig::NUM_LAYERS];
     GatedResidualWeights final_mixer;
-    Exl3Linear lm_head; // 2048 -> 248320 (6 bpw)
+    Exl3Linear lm_head; // 2048 -> 248320 (6/8 bpw)
+    LmHeadLoRA lm_head_lora;
     MTPWeights mtp;
     size_t total_gpu_weight_bytes = 0;
     bool is_mcg = false;
@@ -132,6 +141,11 @@ struct Qwen4ModelWeights {
               HostHugePageDma& host_dma,
               bool load_mtp = false,
               cudaStream_t stream = nullptr);
+
+    // Optional PEFT LoRA targeting `lm_head` (e.g. Multilingual-Fix-LoRA, ~17.7 MiB).
+    void load_lm_head_lora(const std::string& lora_path,
+                           StaticGpuArena& arena,
+                           cudaStream_t stream = nullptr);
 };
 
 } // namespace hf

@@ -13,7 +13,8 @@ Native **AMD ROCm / HIP (`gfx1100`, RDNA3)** port and kernel optimization of `ne
   - 64-bit coalesced `uint2` + `__shfl_sync` 8-bpw tile loads (`lm_head` **791 GB/s = 82.4%** of 7900 XTX peak HBM)
   - Full MTP draft loop `hipGraph` capture + fused `fdot2` FC GEMV + 7900 XTX-calibrated `AdaptiveSpecController`
   - On-the-fly **Q8 PLE** quantization (`38.15 GiB → 19.67 GiB` host RAM, saving **18.5 GiB** in <5s)
-  - OpenAI-standard `usage.prompt_tokens_details.cached_tokens` + `tokenizer.json` BPE fallback
+  - Optional runtime **`--lm-head-lora`** support (e.g. [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA), 17.7 MiB VRAM, coalesced FP16 kernel, `hipGraph`-safe)
+  - OpenAI-standard `usage.prompt_tokens_details.cached_tokens`, `tokenizer.json` BPE fallback, and `cap_max_tokens=131072` (`--cap-max-tokens`)
 
 | Workload | Conditions | Result |
 | :--- | :--- | ---: |
@@ -25,6 +26,16 @@ Native **AMD ROCm / HIP (`gfx1100`, RDNA3)** port and kernel optimization of `ne
 | Decode — Long context | Live coding session (`45.6K` ctx, `1,435` out), `--mtp` | **105.3 tok/s** (`avg_acc=1.05`) |
 
 *Test environment: AMD Radeon RX 7900 XTX (24 GB, stock), Intel Core i9-14900KF, 94 GiB RAM, ROCm 10.1 / Clang 24, `--mtp --vram-arena-mib 21504` (219,392 max context, 24 GiB Prefix Ring ON, on-the-fly Q8 PLE).*
+
+### Quality Verification (BF16 32K KLD & CRUXEval-O 200)
+
+- **BF16-anchored 32K KLD** (`ctx=4096 × 16 chunks = 32,752 tokens`, full 248,320 vocab, INT8 KV + Q8 PLE):
+  - **Mean KLD**: `0.001065` | **Median**: `0.000000` | **P95**: `0.000482` | **P99**: `0.028892`
+  - **Same Top-1**: **`99.707%`** | **PPL**: `1.062194` (BF16 base `1.061757`, `Delta PPL = +0.000437`)
+- **CRUXEval-O 200** (`--mtp --lm-head-lora`):
+  - Non-thinking `T=0.0`: **60.50%** (121/200, avg 35.7 tok)
+  - Non-thinking recommended (`T=0.7, top_p=0.80, top_k=20, pp=1.5`): **62.00%** (124/200, avg 35.5 tok)
+  - Thinking recommended (`T=1.0, top_p=0.95, top_k=20, thinking=on`): **95.50%** (**191/200**, avg 212.2 tok, median 98.0 tok, 5.85 min total)
 
 ### Quick Start (AMD RX 7900 XTX / ROCm)
 

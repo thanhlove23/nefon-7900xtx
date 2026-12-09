@@ -355,4 +355,14 @@ void launch_mtp_single_step_gpu_tok(
     bool force_sparse_graph = false
 );
 
+// Optional lm_head LoRA delta: logits_f32[m, v] += scale * (x_f16[m] @ A^T) @ B^T (M <= 8, Graph-safe)
+void launch_lm_head_lora_add(
+    const half* x_f16,
+    const LmHeadLoRA& lora,
+    float* logits_f32,
+    void* scratch,
+    int M,
+    cudaStream_t stream
+);
+
 } // namespace hf

@@ -4,7 +4,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace hf {
@@ -391,6 +394,131 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
                  "[Weights] Loaded Qwen4-35B-A3B (mtp=%s) into static GPU arena: %.2f MiB in %.2fs\n",
                  mtp.loaded ? "ON" : "OFF",
                  double(total_gpu_weight_bytes) / (1024.0 * 1024.0), secs);
+}
+
+void Qwen4ModelWeights::load_lm_head_lora(
+    const std::string& lora_path,
+    StaticGpuArena& arena,
+    cudaStream_t stream
+) {
+    namespace fs = std::filesystem;
+    fs::path p(lora_path);
+    fs::path dir = fs::is_directory(p) ? p : p.parent_path();
+    if (fs::is_directory(dir / "peft") && !fs::exists(dir / "adapter_model.safetensors")) {
+        dir = dir / "peft";
+    }
+    fs::path st_path = fs::is_regular_file(p) ? p : (dir / "adapter_model.safetensors");
+    if (!fs::exists(st_path)) {
+        throw std::runtime_error("LoRA safetensors not found at: " + st_path.string());
+    }
+
+    // Parse r and lora_alpha from adapter_config.json if present
+    float lora_alpha = 0.0f;
+    int cfg_r = 0;
+    fs::path cfg_path = dir / "adapter_config.json";
+    if (fs::exists(cfg_path)) {
+        std::ifstream ifs(cfg_path);
+        std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        auto extract_num = [&](const std::string& key, double& out) -> bool {
+            std::string pat = "\"" + key + "\"";
+            auto pos = txt.find(pat);
+            if (pos == std::string::npos) return false;
+            pos = txt.find(':', pos + pat.size());
+            if (pos == std::string::npos) return false;
+            ++pos;
+            while (pos < txt.size() && (txt[pos] == ' ' || txt[pos] == '\t' || txt[pos] == '\n')) ++pos;
+            char* endp = nullptr;
+            out = std::strtod(txt.c_str() + pos, &endp);
+            return endp != (txt.c_str() + pos);
+        };
+        double v = 0.0;
+        if (extract_num("r", v)) cfg_r = static_cast<int>(v);
+        if (extract_num("lora_alpha", v)) lora_alpha = static_cast<float>(v);
+    }
+
+    SafetensorsLoader loader;
+    loader.open_directory(dir.string());
+
+    std::string key_a, key_b;
+    for (const char* cand : {"base_model.model.lm_head.lora_A.weight", "lm_head.lora_A.weight"}) {
+        if (loader.has_tensor(cand)) { key_a = cand; break; }
+    }
+    for (const char* cand : {"base_model.model.lm_head.lora_B.weight", "lm_head.lora_B.weight"}) {
+        if (loader.has_tensor(cand)) { key_b = cand; break; }
+    }
+    if (key_a.empty() || key_b.empty()) {
+        throw std::runtime_error("LoRA safetensors missing lm_head.lora_A/B.weight in " + dir.string());
+    }
+
+    const auto& ma = loader.get_info(key_a);
+    const auto& mb = loader.get_info(key_b);
+    if (ma.shape.size() != 2 || mb.shape.size() != 2 ||
+        ma.shape[1] != ModelConfig::HIDDEN_SIZE ||
+        mb.shape[0] != ModelConfig::VOCAB_SIZE ||
+        ma.shape[0] != mb.shape[1]) {
+        throw std::runtime_error("Unexpected lm_head LoRA shapes in " + dir.string());
+    }
+    const int rank = static_cast<int>(ma.shape[0]);
+    if (rank <= 0 || rank > 128) {
+        throw std::runtime_error("Unsupported lm_head LoRA rank (expected 1..128): " + std::to_string(rank));
+    }
+    const float scale = (lora_alpha > 0.0f && (cfg_r > 0 ? cfg_r : rank) > 0)
+                      ? (lora_alpha / static_cast<float>(cfg_r > 0 ? cfg_r : rank))
+                      : 1.0f;
+
+    auto decode_to_f16 = [](const uint8_t* raw, const std::string& dtype, size_t n, std::vector<uint16_t>& out) {
+        out.resize(n);
+        if (dtype == "BF16") {
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(raw);
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t u = static_cast<uint32_t>(src[i]) << 16;
+                float f; std::memcpy(&f, &u, sizeof(f));
+                half h = __float2half(f);
+                std::memcpy(&out[i], &h, sizeof(uint16_t));
+            }
+        } else if (dtype == "F16") {
+            std::memcpy(out.data(), raw, n * sizeof(uint16_t));
+        } else if (dtype == "F32") {
+            const float* src = reinterpret_cast<const float*>(raw);
+            for (size_t i = 0; i < n; ++i) {
+                half h = __float2half(src[i]);
+                std::memcpy(&out[i], &h, sizeof(uint16_t));
+            }
+        } else {
+            throw std::runtime_error("Unsupported LoRA dtype: " + dtype);
+        }
+    };
+
+    const uint8_t* raw_a = reinterpret_cast<const uint8_t*>(loader.raw_ptr(key_a));
+    const uint8_t* raw_b = reinterpret_cast<const uint8_t*>(loader.raw_ptr(key_b));
+
+    std::vector<uint16_t> h_a, h_b_row, h_b_t;
+    decode_to_f16(raw_a, ma.dtype, static_cast<size_t>(rank) * ModelConfig::HIDDEN_SIZE, h_a);
+    decode_to_f16(raw_b, mb.dtype, static_cast<size_t>(ModelConfig::VOCAB_SIZE) * rank, h_b_row);
+
+    // Transpose lora_B [VOCAB, rank] -> [rank, VOCAB] for 100% coalesced GPU reads
+    h_b_t.resize(h_b_row.size());
+    for (size_t v = 0; v < static_cast<size_t>(ModelConfig::VOCAB_SIZE); ++v) {
+        for (int r = 0; r < rank; ++r) {
+            h_b_t[static_cast<size_t>(r) * ModelConfig::VOCAB_SIZE + v] = h_b_row[v * rank + r];
+        }
+    }
+
+    lm_head_lora.rank = rank;
+    lm_head_lora.scale = scale;
+    lm_head_lora.lora_a_f16   = arena.alloc_typed<half>(h_a.size(), "lm_head_lora_a");
+    lm_head_lora.lora_b_t_f16 = arena.alloc_typed<half>(h_b_t.size(), "lm_head_lora_b_t");
+    HF_CUDA_CHECK(cudaMemcpyAsync(lm_head_lora.lora_a_f16, h_a.data(),
+                                  h_a.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(lm_head_lora.lora_b_t_f16, h_b_t.data(),
+                                  h_b_t.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    lm_head_lora.loaded = true;
+
+    const double mib = double((h_a.size() + h_b_t.size()) * sizeof(uint16_t)) / (1024.0 * 1024.0);
+    std::fprintf(stderr,
+                 "[LoRA] Loaded lm_head LoRA from %s (rank=%d, scale=%.3f, %.2f MiB VRAM)\n",
+                 st_path.string().c_str(), rank, scale, mib);
 }
 
 } // namespace hf

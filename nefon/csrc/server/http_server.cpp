@@ -574,6 +574,7 @@ void OpenAiHttpServer::run() {
             {"dfly2_enabled", engine_.has_dfly2()},
             {"dfly2_vram_mib", engine_.vram_dfly2_mib()},
             {"mtp_enabled", engine_.has_mtp()},
+            {"lm_head_lora_enabled", engine_.has_lm_head_lora()},
             {"photon_enabled", engine_.has_photon()},
             {"photon_vram_mib", engine_.vram_photon_mib()},
             {"tier2_kv_enabled", engine_.has_tier2_kv()},

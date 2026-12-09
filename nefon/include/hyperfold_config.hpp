@@ -101,6 +101,7 @@ struct EngineRuntimeConfig {
     int device_id = 0;
     size_t vram_arena_mib = 24256;       // Static GPU arena target (leaves ~320 MiB driver headroom on 3090)
     bool load_mtp = false;               // Milestone 2 temporary 432 MiB built-in MTP shard
+    std::string lm_head_lora_path;       // Optional PEFT LoRA targeting lm_head (e.g. Multilingual-Fix-LoRA)
     bool load_dfly2 = false;             // Milestone 3 130 MiB DFly2 Cross-QSA drafter
     std::string dfly2_path;              // Path to quantized .hfd file
     int dfly2_draft_k = 5;               // Speculative draft length (1..5)

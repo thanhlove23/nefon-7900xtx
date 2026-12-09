@@ -342,10 +342,13 @@ void launch_mtp_single_step(
     launch_moe_forward(d_mixed, l0.moe, d_sub_y, work, 1, stream);
     launch_gated_residual_apply(d_out_streams, d_sub_y, d_post_b, 1, stream);
 
-    // 4. Collapse streams via mtp.final_mixer -> shared 6-bpw lm_head (248,320 vocab)
+    // 4. Collapse streams via mtp.final_mixer -> shared 6/8-bpw lm_head (248,320 vocab)
     launch_gated_residual_mix(
         d_out_streams, weights.mtp.final_mixer, nullptr, nullptr, d_mixed, nullptr, work, cublas, 1, stream);
     launch_exl3_linear(d_mixed, work, weights.lm_head, d_out_logits, nullptr, 1, stream);
+    if (weights.lm_head_lora.loaded) {
+        launch_lm_head_lora_add(d_mixed, weights.lm_head_lora, d_out_logits, work, 1, stream);
+    }
 
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -411,7 +414,105 @@ void launch_mtp_single_step_gpu_tok(
     launch_gated_residual_mix(
         d_out_streams, weights.mtp.final_mixer, nullptr, nullptr, d_mixed, nullptr, work, cublas, 1, stream);
     launch_exl3_linear(d_mixed, work, weights.lm_head, d_out_logits, nullptr, 1, stream);
+    if (weights.lm_head_lora.loaded) {
+        launch_lm_head_lora_add(d_mixed, weights.lm_head_lora, d_out_logits, work, 1, stream);
+    }
 
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+// ============================================================================
+// Optional lm_head LoRA delta: logits_f32[m, v] += scale * (x_f16[m] @ A^T) @ B^T
+//   lora_a_f16   : [rank, 2048] FP16
+//   lora_b_t_f16 : [rank, 248320] FP16 (transposed at load time for 100% coalesced reads)
+// ============================================================================
+__global__ __launch_bounds__(256)
+void lm_head_lora_a_kernel(
+    const half* __restrict__ x_f16,      // [M, 2048]
+    const half* __restrict__ lora_a_f16, // [rank, 2048]
+    float* __restrict__ h_f32,           // [M, rank]
+    int rank,
+    float scale
+) {
+    constexpr int D = ModelConfig::HIDDEN_SIZE; // 2048
+    const int r = blockIdx.x;
+    const int m = blockIdx.y;
+    const int tid = threadIdx.x; // 0..255 (8 halves = 1 uint4 per thread)
+
+    const uint4 xv = reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(m) * D)[tid];
+    const uint4 av = reinterpret_cast<const uint4*>(lora_a_f16 + static_cast<size_t>(r) * D)[tid];
+    float acc = 0.0f;
+    acc = mtp_fdot2_u32(xv.x, av.x, acc);
+    acc = mtp_fdot2_u32(xv.y, av.y, acc);
+    acc = mtp_fdot2_u32(xv.z, av.z, acc);
+    acc = mtp_fdot2_u32(xv.w, av.w, acc);
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    }
+    __shared__ float s_red[8];
+    if ((tid & 31) == 0) s_red[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3]
+                  + s_red[4] + s_red[5] + s_red[6] + s_red[7];
+        h_f32[m * rank + r] = tot * scale;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void lm_head_lora_b_add_kernel(
+    const float* __restrict__ h_f32,       // [M, rank]
+    const half* __restrict__ lora_b_t_f16, // [rank, 248320]
+    float* __restrict__ logits_f32,        // [M, 248320]
+    int M,
+    int rank
+) {
+    constexpr int V = ModelConfig::VOCAB_SIZE;
+    __shared__ float s_h[8 * 128];
+    const int total_h = M * rank;
+    for (int i = threadIdx.x; i < total_h; i += 256) {
+        s_h[i] = h_f32[i];
+    }
+    __syncthreads();
+
+    const int v = blockIdx.x * 256 + threadIdx.x;
+    if (v >= V) return;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int r = 0; r < rank; ++r) {
+        const float w = __half2float(lora_b_t_f16[static_cast<size_t>(r) * V + v]);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < M) acc[m] = fmaf(w, s_h[m * rank + r], acc[m]);
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        logits_f32[static_cast<size_t>(m) * V + v] += acc[m];
+    }
+}
+
+void launch_lm_head_lora_add(
+    const half* x_f16,
+    const LmHeadLoRA& lora,
+    float* logits_f32,
+    void* scratch,
+    int M,
+    cudaStream_t stream
+) {
+    if (!lora.loaded || M <= 0) return;
+    auto* h_f32 = reinterpret_cast<float*>(scratch);
+    for (int off = 0; off < M; off += 8) {
+        const int mb = std::min(8, M - off);
+        lm_head_lora_a_kernel<<<dim3(lora.rank, mb), 256, 0, stream>>>(
+            x_f16 + static_cast<size_t>(off) * ModelConfig::HIDDEN_SIZE,
+            lora.lora_a_f16, h_f32, lora.rank, lora.scale);
+        lm_head_lora_b_add_kernel<<<(ModelConfig::VOCAB_SIZE + 255) / 256, 256, 0, stream>>>(
+            h_f32, lora.lora_b_t_f16,
+            logits_f32 + static_cast<size_t>(off) * ModelConfig::VOCAB_SIZE,
+            mb, lora.rank);
+    }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

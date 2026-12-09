@@ -14,6 +14,7 @@ Exposes both **OpenAI-compatible** (`/v1/chat/completions`, including `usage.pro
 - **Full MTP Speculative Decoding (`--mtp`) + `hipGraph`** — Fused `fdot2` FC GEMV, zero-copy GPU embedding lookup, single-launch `hipGraph` capture for the entire MTP draft loop, and 7900 XTX-calibrated `AdaptiveSpecController`.
 - **Extended EXL3 Model Support** — `mcg` (`cb=1`) codebook alongside `mul1`, 8-bpw & 3-bpw kernels, load-time EXL3→FP16 reconstruction for HC/PLE projections, and `tokenizer.json` BPE fallback.
 - **On-the-fly Q8 PLE Quantization** — Quantizes the 38.15 GiB BF16 PLE n-gram table to INT8 (`19.67 GiB`, saving **18.5 GiB** host RAM in <5s at load time) so the 24 GiB Prefix Ring prompt cache runs comfortably on 64–96 GiB hosts.
+- **Runtime `--lm-head-lora` & High Output Cap** — Supports PEFT `lm_head` LoRAs (e.g. [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA)) via a transposed coalesced FP16 kernel (~17.7 MiB VRAM, `hipGraph`-safe), plus `--cap-max-tokens` (default `131072`).
 
 ### RX 7900 XTX (24 GB, ROCm 10.1 / Clang 24) Benchmarks
 
@@ -146,6 +147,8 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--photon <path.hfp>` | *(off)* | Optional long-context prefill adapter (`.hfp`) |
 | `--photon-mode-b` | *(off)* | Enable compressed KV compaction mode when `--photon` is loaded |
 | `--mtp` | *(off)* | Enable built-in checkpoint MTP layer for speculative decoding |
+| `--lm-head-lora <dir>` | *(off)* | Optional PEFT LoRA targeting `lm_head` (`adapter_model.safetensors`) |
+| `--cap-max-tokens <tok>` | `131072` | Server upper clamp for request `max_tokens` |
 | `--tier2-kv` | *(off)* | Enable 20 GiB host-DRAM overflow KV cache beyond VRAM capacity |
 | `--no-prefix-ring` | *(enabled)* | Disable the 24 GiB host-DRAM prefix cache ring |
 | `--vram-kv-cap <tok>` | `0` (auto) | Optional override for the VRAM KV token cap |
