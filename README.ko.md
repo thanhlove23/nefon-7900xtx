@@ -1,0 +1,105 @@
+# Nefon — AMD RX 7900 XTX (`gfx1100`) / ROCm 포크
+
+**언어**: [English](README.md) | **한국어**
+
+*([catonooka/nefon](https://github.com/catonooka/nefon) 기반 AMD ROCm/HIP 포크 — Linux x86_64 전용)*
+
+단일 **24 GB AMD RX 7900 XTX**에서 **Qwen4-35B-A3B EXL3** 모델을 Python 오버헤드 없이 순수 C++20/HIP 단일 바이너리로 고속 서빙하는 전용 추론 서버입니다. OpenAI (`/v1/chat/completions`)와 Anthropic Messages (`/v1/messages`) API를 동시에 지원합니다.
+
+---
+
+## 핵심 특화 기능
+
+1. **24 GB GPU 한 장에서 기본 204K~218K 컨텍스트 (최대 1M 확장)**
+   - Qwen4 QSA 10개 레이어 전용 **Paged INT8 KV 캐시 + Sparse Block Indexer**를 사용해 남는 VRAM ~2.3 GiB만으로 200K+ 컨텍스트를 확보합니다.
+   - 필요 시 `--tier2-kv` (호스트 RAM 20 GiB 스필오버) 또는 `--photon --photon-mode-b` (8× 압축 KV, 최대 1M)로 확장 가능합니다.
+2. **멀티세션에서도 안 깨지는 24 GiB `Prefix Ring` 프롬프트 캐시**
+   - VRAM을 전혀 쓰지 않고 호스트 2MB HugePage RAM 24 GiB에 **최대 149만 토큰 분량의 QSA KV 청크 + GDN 순환 상태 스냅샷**을 BLAKE3 해시로 보관합니다.
+   - `pi`, Claude Code 등 코딩 에이전트에서 여러 탭·서브에이전트를 오가도 캐시가 유지되며, OpenAI 표준 `usage.prompt_tokens_details.cached_tokens`를 반환합니다.
+3. **고속 콜드 프리필 + 8× 압축 가속 (`--photon`)**
+   - 네이티브 RDNA3 `16×16×16` WMMA 프리필로 캐시 없는 콜드 프리필 **2,185~2,199 tok/s**를 달성합니다.
+   - `--photon` (PHOTON v3 Mode A, 112 MiB) 활성화 시 신규 계산 토큰이 `--photon-threshold` (기본 **16,384**) 이상일 때만 자동으로 8× 압축 가속이 켜지며(**137K 콜드 프리필 9,343 tok/s / 14.7초**), 직후 `Prefix Ring`에 자동 저장되어 **2턴부터는 1초 미만 캐시 히트 + 1× 원본 프리필**로 이어집니다.
+4. **38 GiB PLE 테이블을 5초 만에 Q8(19.7 GiB)로 자동 압축**
+   - Qwen4의 20.5B 파라미터 BF16 PLE 테이블(38.15 GiB)을 기동 시 16스레드로 실시간 Q8 양자화(**19.67 GiB**, RAM **18.5 GiB 절약**)해 호스트 RAM에 상주시키고, 토큰당 2.1 KB만 스트리밍합니다.
+5. **내장 MTP 추측 디코딩 (`--mtp`) + 원클릭 `--lm-head-lora`**
+   - 248K 전체 다국어 어휘를 쓰는 공식 MTP 드래프트 루프 전체를 `hipGraph` 1회 런치로 실행해 코드(**152 tok/s**)와 한국어(**122 tok/s**) 모두 고속 가속합니다.
+   - `lm_head` 타깃 PEFT LoRA([Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA), 17.7 MiB)를 재양자화 없이 `--lm-head-lora` 옵션 한 줄로 런타임 적용합니다.
+   - 딥 추론(`xhigh`) 시 32K에서 끊기지 않도록 기본 출력 상한을 **131,072 토큰** (`--cap-max-tokens`)으로 확장했습니다.
+
+---
+
+## 추천 모델
+
+- **메인 모델**: [Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB)
+  - 평균 **4.24 bpw** (`mcg` 코드북): `lm_head`, GDN/QSA 어텐션, `shared_expert` 전부 **8 bpw** 유지 / 라우팅 MoE 4 bpw / MTP 3 bpw
+- **(선택) 다국어/한국어 보정 LoRA**: [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (`r=37`, 17.7 MiB)
+- **(선택) PHOTON v3 어댑터**: [catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold) (`photon_qwen4_adapter_v3.hfp`, 112.5 MiB)
+
+---
+
+## RX 7900 XTX 실측 벤치마크
+
+*환경: AMD Radeon RX 7900 XTX (24 GB, 순정), Intel Core i9-14900KF, 94 GiB RAM, Linux, ROCm 10.1 / Clang 24, `--mtp --vram-arena-mib 21504` (Prefix Ring 24 GiB ON, Q8 PLE)*
+
+### 속도
+| 항목 | 측정 조건 | 결과 |
+| :--- | :--- | ---: |
+| **프리필 (원본 1× 콜드)** | 42.6K uncached, `thinking=off` | **2,185 – 2,199 tok/s** |
+| **프리필 (`--photon` Mode A 콜드)** | 34.8K / 137.4K uncached (33% 깊이 바늘 찾기 100%) | **6,562 / 9,343 tok/s** (5.3초 / 14.7초) |
+| **프리필 (Prefix Ring 캐시 히트)** | 17.5K (`16,384` 캐시 + `1,150` 신규) | **661 ms TTFT** *(실효 26.5K tok/s)* |
+| **디코드 — 코드 (LRU Cache)** | 짧은 ctx (`42` in / `160` out), `T=0`, `thinking=off` | **152.2 tok/s** *(LoRA ON: 148.6)* |
+| **디코드 — 코드 (Fibonacci)** | 짧은 ctx (`40` in / `160` out), `T=0`, `thinking=off` | **139.8 tok/s** |
+| **디코드 — 한국어 5줄 요약** | 짧은 ctx (`48` in / `160` out), `T=0`, `thinking=off` | **122.8 tok/s** *(LoRA ON: 115.5)* |
+| **디코드 — 롱 컨텍스트** | 실사용 `pi` 코딩 세션 (`45.6K` / `137K` ctx) | **105.3 / 55–83 tok/s** |
+
+### 품질 검증 (BF16 원본 32K KLD & CRUXEval-O 200)
+- **BF16 32K 기준 KLD** (`ctx=4096 × 16청크 = 32,752토큰`, 전체 248,320 vocab, INT8 KV + Q8 PLE):
+  - **Mean KLD**: `0.001065` | **Median**: `0.000000` | **P95**: `0.000482` | **P99**: `0.028892`
+  - **Same Top-1**: **`99.707%`** | **PPL**: `1.062194` (BF16 원본 `1.061757`, `Delta PPL = +0.000437`)
+- **CRUXEval-O 200** (`--mtp --lm-head-lora`):
+  - 비추론 `T=0.0`: **60.50%** (121/200, 평균 35.7 tok)
+  - 비추론 권장 (`T=0.7, top_p=0.80, top_k=20, pp=1.5`): **62.00%** (124/200, 평균 35.5 tok)
+  - 추론 권장 (`T=1.0, top_p=0.95, top_k=20, thinking=on`): **95.50%** (**191/200**, 평균 212.2 tok, 중앙값 98.0 tok, 총 **5.85분**)
+
+---
+
+## 설치 및 실행 (Linux x86_64 + ROCm)
+
+```bash
+git clone https://github.com/thanhlove23/nefon-7900xtx.git
+cd nefon-7900xtx/nefon
+
+# 1. 모델 & (선택) 한국어 LoRA / PHOTON 어댑터 다운로드
+hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB \
+  --local-dir ./models/Qwen4-35B-A3B-EXL3-24GB
+hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA \
+  --local-dir ./models/Qwen4-35B-A3B-Multilingual-Fix-LoRA
+hf download catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold \
+  photon_qwen4_adapter_v3.hfp \
+  --local-dir ./models/nefon-adapters
+
+# 2. 빌드 (RX 7900 XTX / gfx1100)
+ROCM_PATH=/opt/rocm cmake -B build -DCMAKE_BUILD_TYPE=Release -DNEFON_USE_HIP=ON -DNEFON_HIP_ARCH=gfx1100
+cmake --build build --target nefon-serve -j$(nproc)
+
+# 3. 실행 (LoRA/PHOTON이 필요 없으면 해당 플래그만 제외)
+./build/nefon-serve \
+  --model ./models/Qwen4-35B-A3B-EXL3-24GB \
+  --model-id Qwen4-35B-A3B-EXL3-24GB \
+  --mtp \
+  --lm-head-lora ./models/Qwen4-35B-A3B-Multilingual-Fix-LoRA \
+  --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
+  --vram-arena-mib 21504 \
+  --host 127.0.0.1 --port 8902
+```
+
+---
+
+## 주의사항 및 제한
+
+- **전용 엔진**: **Qwen4-35B-A3B EXL3 텍스트 전용**입니다 (타 모델·이미지/멀티모달 미지원, 레이어 CPU 오프로딩 미지원).
+- **하드웨어 요구사항**: **24 GB 이상 GPU 필수**, 호스트 RAM **64 GB 이상 권장** (32 GB RAM 환경에서는 `--no-prefix-ring` 추가).
+- **`--photon` 주의점**: 8토큰을 1개로 합치는 **손실 압축**이므로, 100% 무손실 정밀 디버깅이 필요할 때는 `--photon`을 끄거나 `--photon-threshold 32768` 등으로 임계값을 높여 쓰세요.
+- **`--tier2-kv` 주의점**: 호스트 RAM 20 GiB를 추가로 점유하며, 200K+ VRAM 한계를 초과해 스필오버가 시작되면 PCIe 대역폭 한계로 디코드 속도가 떨어집니다 (OOM 방지 안전망 용도).
+
+자세한 영문 문서 및 전체 CLI 플래그는 [README.md](README.md)와 [nefon/README.md](nefon/README.md)를 참고하세요.

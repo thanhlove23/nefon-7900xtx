@@ -1,5 +1,7 @@
 # Nefon — AMD RX 7900 XTX (`gfx1100`) / ROCm Fork
 
+**Language**: **English** | [한국어 (Korean)](README.ko.md)
+
 *(Fork of [catonooka/nefon](https://github.com/catonooka/nefon), originally `Dspine-senorita`)*
 
 Native **AMD ROCm / HIP (`gfx1100`, RDNA3)** port and kernel optimization of `nefon-serve` for running **Qwen4-35B-A3B EXL3** on a single **24 GB RX 7900 XTX** — zero Python at runtime, 219K context, 24 GiB Prefix Ring prompt cache, and MTP speculative decoding.
