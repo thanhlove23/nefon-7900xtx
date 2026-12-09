@@ -14,12 +14,14 @@ Native **AMD ROCm / HIP (`gfx1100`, RDNA3)** port and kernel optimization of `ne
   - Full MTP draft loop `hipGraph` capture + fused `fdot2` FC GEMV + 7900 XTX-calibrated `AdaptiveSpecController`
   - On-the-fly **Q8 PLE** quantization (`38.15 GiB → 19.67 GiB` host RAM, saving **18.5 GiB** in <5s)
   - Optional runtime **`--lm-head-lora`** support (e.g. [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA), 17.7 MiB VRAM, coalesced FP16 kernel, `hipGraph`-safe)
+  - Optional **`--photon`** (PHOTON v3 Mode A, 112 MiB) verified on ROCm (`137K` cold prefill **9,343 tok/s** in 14.7s, **4.3×** faster) with automatic **Prefix Ring** cache capture for sub-second follow-up turns
   - OpenAI-standard `usage.prompt_tokens_details.cached_tokens`, `tokenizer.json` BPE fallback, and `cap_max_tokens=131072` (`--cap-max-tokens`)
 
 | Workload | Conditions | Result |
 | :--- | :--- | ---: |
 | Prefill (cold, uncached) | 42.6K prompt, `enable_thinking=false` | **2,185 – 2,199 tok/s** |
-| Prefill (Prefix Ring hit) | 7.8K total (`6,144` cached + `1,693` uncached tail) | **785 ms TTFT** *(effective ~10.0K tok/s)* |
+| Prefill (`--photon` Mode A, cold) | 34.8K / 137.4K uncached (needle recall 100%) | **6,562 / 9,343 tok/s** (5.3s / 14.7s) |
+| Prefill (Prefix Ring hit) | 17.5K (`16,384` cached + `1,150` tail) | **661 ms TTFT** *(effective 26.5K tok/s)* |
 | Decode — Code (LRU Cache) | Short ctx (`42` in / `160` out), `T=0.0`, `thinking=off`, `--mtp` | **152.2 tok/s** (`avg_acc=1.46`, `m1=0`) |
 | Decode — Code (Fibonacci) | Short ctx (`40` in / `160` out), `T=0.0`, `thinking=off`, `--mtp` | **139.8 tok/s** (`avg_acc=1.32`, `m1=0`) |
 | Decode — Korean summary | Short ctx (`48` in / `160` out), `T=0.0`, `thinking=off`, `--mtp` | **122.8 tok/s** (`avg_acc=0.88`, `m1=20`) |

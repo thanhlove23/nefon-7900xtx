@@ -1079,9 +1079,25 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     }
 
     // If remaining uncached suffix meets Post-L2 PHOTON threshold and adapter is loaded,
-    // use Post-L2 PHOTON (C=8 prefix + 1,024 exact tail) for 4-5x faster cold long-context prefill!
+    // use Post-L2 PHOTON (C=8 prefix + 1,024 exact tail) for 4-5x faster cold long-context prefill,
+    // and capture 2,048-token KV chunks + final recurrent imprint into PrefixRingCache (Mode A)!
     if (photon_.loaded && (M - restored) >= cfg_.photon_threshold) {
-        prefill_photon_post_l2_range(tokens, M, restored, compute_logits);
+        const int last_b = (M / PrefixRingCache::BLOCK_TOKENS) * PrefixRingCache::BLOCK_TOKENS;
+        if (save_imprints && prefix_ring_.enabled() && !cfg_.photon_mode_b &&
+            last_b > restored && (last_b - restored) >= cfg_.photon_threshold && last_b < M) {
+            prefill_photon_post_l2_range(tokens, last_b, restored, /*compute_logits=*/false);
+            for (int b = restored + PrefixRingCache::BLOCK_TOKENS; b <= last_b; b += PrefixRingCache::BLOCK_TOKENS) {
+                Hash128 parent_h = cur_hash;
+                cur_hash = blake3_128_chain(parent_h, tokens + (b - PrefixRingCache::BLOCK_TOKENS),
+                                            PrefixRingCache::BLOCK_TOKENS);
+                prefix_ring_.capture_boundary(
+                    parent_h, cur_hash, b, state_, kv_, d_work_scratch_, stream_compute_,
+                    /*save_state=*/(b == last_b));
+            }
+            forward_tokens(tokens + last_b, M - last_b, compute_logits, nullptr);
+        } else {
+            prefill_photon_post_l2_range(tokens, M, restored, compute_logits);
+        }
         return restored;
     }
 

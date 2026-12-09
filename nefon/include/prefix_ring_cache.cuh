@@ -92,7 +92,8 @@ public:
         const DualSlotRecurrentState& state,
         const QsaPagedKvCache& kv,
         void* gpu_scratch,
-        cudaStream_t stream_compute
+        cudaStream_t stream_compute,
+        bool save_state = true
     );
 
 private:

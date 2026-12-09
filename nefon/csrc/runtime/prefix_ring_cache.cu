@@ -367,7 +367,8 @@ void PrefixRingCache::capture_boundary(
     const DualSlotRecurrentState& state,
     const QsaPagedKvCache& kv,
     void* gpu_scratch,
-    cudaStream_t stream_compute
+    cudaStream_t stream_compute,
+    bool save_state
 ) {
     if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return;
     if (prefix_len > kv.max_tokens) return; // Tier-2 cold KV chunks stay outside VRAM ring
@@ -382,12 +383,13 @@ void PrefixRingCache::capture_boundary(
         }
     }
 
-    // Skip if already present and both slots are still live
+    // Skip if already present and required slots are still live
     auto existing = entries_.find(boundary_hash);
     if (existing != entries_.end()) {
         const auto& e = existing->second;
-        if (e.kv_slot >= 0 && kv_slot_gen_[e.kv_slot] == e.kv_gen &&
-            e.state_slot >= 0 && state_slot_gen_[e.state_slot] == e.state_gen) {
+        const bool kv_live = (e.kv_slot >= 0 && kv_slot_gen_[e.kv_slot] == e.kv_gen);
+        const bool st_live = (!save_state) || (e.state_slot >= 0 && state_slot_gen_[e.state_slot] == e.state_gen);
+        if (kv_live && st_live) {
             return;
         }
     }
@@ -397,10 +399,14 @@ void PrefixRingCache::capture_boundary(
     const uint64_t kv_gen = ++gen_counter_;
     kv_slot_gen_[kv_slot] = kv_gen;
 
-    const int st_slot = next_state_slot_;
-    next_state_slot_ = (next_state_slot_ + 1) % num_state_slots_;
-    const uint64_t st_gen = ++gen_counter_;
-    state_slot_gen_[st_slot] = st_gen;
+    int st_slot = -1;
+    uint64_t st_gen = 0;
+    if (save_state) {
+        st_slot = next_state_slot_;
+        next_state_slot_ = (next_state_slot_ + 1) % num_state_slots_;
+        st_gen = ++gen_counter_;
+        state_slot_gen_[st_slot] = st_gen;
+    }
 
     // Pack the newest 2,048-token QSA KV chunk into contiguous 22.5 MiB GPU staging -> D2H
     ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
@@ -413,16 +419,18 @@ void PrefixRingCache::capture_boundary(
     uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * KV_CHUNK_BYTES;
     HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
 
-    // Copy 61.56 MiB recurrent state -> HugePage state slot
-    uint8_t* h_st = state_pool_base_ + static_cast<size_t>(st_slot) * STATE_TOTAL_BYTES;
-    const size_t off_gdn_conv = STATE_GDN_BYTES;
-    const size_t off_ple_conv = off_gdn_conv + STATE_GDN_CONV_BYTES;
-    const size_t off_idx_raw  = off_ple_conv + STATE_PLE_CONV_BYTES;
+    if (save_state) {
+        // Copy 61.56 MiB recurrent state -> HugePage state slot
+        uint8_t* h_st = state_pool_base_ + static_cast<size_t>(st_slot) * STATE_TOTAL_BYTES;
+        const size_t off_gdn_conv = STATE_GDN_BYTES;
+        const size_t off_ple_conv = off_gdn_conv + STATE_GDN_CONV_BYTES;
+        const size_t off_idx_raw  = off_ple_conv + STATE_PLE_CONV_BYTES;
 
-    HF_CUDA_CHECK(cudaMemcpyAsync(h_st,                state.gdn_state[state.committed], STATE_GDN_BYTES,      cudaMemcpyDeviceToHost, stream_compute));
-    HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_gdn_conv, state.gdn_conv[state.committed],  STATE_GDN_CONV_BYTES, cudaMemcpyDeviceToHost, stream_compute));
-    HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_ple_conv, state.ple_conv[state.committed],  STATE_PLE_CONV_BYTES, cudaMemcpyDeviceToHost, stream_compute));
-    HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_idx_raw,  kv.idx_raw,                       STATE_IDX_RAW_BYTES,  cudaMemcpyDeviceToHost, stream_compute));
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_st,                state.gdn_state[state.committed], STATE_GDN_BYTES,      cudaMemcpyDeviceToHost, stream_compute));
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_gdn_conv, state.gdn_conv[state.committed],  STATE_GDN_CONV_BYTES, cudaMemcpyDeviceToHost, stream_compute));
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_ple_conv, state.ple_conv[state.committed],  STATE_PLE_CONV_BYTES, cudaMemcpyDeviceToHost, stream_compute));
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_idx_raw,  kv.idx_raw,                       STATE_IDX_RAW_BYTES,  cudaMemcpyDeviceToHost, stream_compute));
+    }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute));
 
     ImprintEntry e{};
