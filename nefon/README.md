@@ -9,7 +9,7 @@ Exposes both **OpenAI-compatible** (`/v1/chat/completions`, including `usage.pro
 ## AMD ROCm / RX 7900 XTX (`gfx1100`) Highlights
 
 - **Non-invasive HIP compatibility layer** (`include/hip_compat/`) — Wave32 64-bit warp-sync wrappers, RDNA3 `__builtin_amdgcn_sudot4` (`__dp4a`), hipBLAS FP32 compute mapping, and `-DNEFON_USE_HIP=ON` CMake support.
-- **Native RDNA3 `16×16×16` WMMA Prefill GEMM** — Direct LDS → `wmma_f32_16x16x16_f16` across all prefill kernels (**2.28×** prefill speedup: `960 → 2,185 tok/s` cold, `~10,000 tok/s` on Prefix Ring cache hit).
+- **Native RDNA3 `16×16×16` WMMA Prefill GEMM** — Direct LDS → `wmma_f32_16x16x16_f16` across all prefill kernels (**2.28×** prefill speedup: `960 → 2,185–2,199 tok/s` cold uncached prefill).
 - **RDNA3 `v_dot2_f32_f16` Decode + Verify `M <= 4` + Vectorized 8-bpw** — Native `fdot2` for `M=1` and `M<=4` speculative verify, compile-time `M_MODE`/`M_LE_4` template specialization, and 64-bit coalesced `uint2` + `__shfl_sync` 8-bpw tile loads (`lm_head` reaches **791 GB/s = 82.4%** of 7900 XTX HBM peak).
 - **Full MTP Speculative Decoding (`--mtp`) + `hipGraph`** — Fused `fdot2` FC GEMV, zero-copy GPU embedding lookup, single-launch `hipGraph` capture for the entire MTP draft loop, and 7900 XTX-calibrated `AdaptiveSpecController`.
 - **Extended EXL3 Model Support** — `mcg` (`cb=1`) codebook alongside `mul1`, 8-bpw & 3-bpw kernels, load-time EXL3→FP16 reconstruction for HC/PLE projections, and `tokenizer.json` BPE fallback.
@@ -17,16 +17,18 @@ Exposes both **OpenAI-compatible** (`/v1/chat/completions`, including `usage.pro
 
 ### RX 7900 XTX (24 GB, ROCm 10.1 / Clang 24) Benchmarks
 
-Model: [Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB) (`--mtp --vram-arena-mib 21504`, 219,392 max context, 24 GiB Prefix Ring ON, Q8 PLE):
+Model: [Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB) (`4.24 bpw` avg, `mcg` codebook: 8-bpw attn/`lm_head`/shared, 4-bpw routed MoE, 3-bpw `--mtp`; `--vram-arena-mib 21504`, 219,392 max context, 24 GiB Prefix Ring ON, Q8 PLE):
 
-| Workload | Metric | Result |
+| Workload | Conditions | Result |
 | :--- | :--- | ---: |
-| Prefill (cold, 42K ctx) | Prompt throughput | **2,185 – 2,199 tok/s** |
-| Prefill (Prefix Ring hit, 7.8K) | Prompt throughput | **9,989 tok/s** (785 ms) |
-| Decode — Code (LRU Cache, `T=0`) | Generation speed | **152.2 tok/s** (`avg_acc=1.46`) |
-| Decode — Code (Fibonacci, `T=0`) | Generation speed | **139.8 tok/s** (`avg_acc=1.32`) |
-| Decode — Korean 5-line summary | Generation speed | **122.8 tok/s** (`avg_acc=0.88`) |
-| Decode — Long context (45K ctx) | Generation speed | **105.3 tok/s** |
+| Prefill (cold, uncached) | 42.6K prompt, `enable_thinking=false` | **2,185 – 2,199 tok/s** |
+| Prefill (Prefix Ring hit) | 7.8K total (`6,144` cached + `1,693` uncached tail) | **785 ms TTFT** *(effective ~10.0K tok/s)* |
+| Decode — Code (LRU Cache) | Short ctx (`42` in / `160` out), `T=0.0`, `thinking=off`, `--mtp` | **152.2 tok/s** (`avg_acc=1.46`, `m1=0`) |
+| Decode — Code (Fibonacci) | Short ctx (`40` in / `160` out), `T=0.0`, `thinking=off`, `--mtp` | **139.8 tok/s** (`avg_acc=1.32`, `m1=0`) |
+| Decode — Korean summary | Short ctx (`48` in / `160` out), `T=0.0`, `thinking=off`, `--mtp` | **122.8 tok/s** (`avg_acc=0.88`, `m1=20`) |
+| Decode — Long context | Live coding session (`45.6K` ctx, `1,435` out), `--mtp` | **105.3 tok/s** (`avg_acc=1.05`) |
+
+*Test environment: AMD Radeon RX 7900 XTX (24 GB, stock), Intel Core i9-14900KF, 94 GiB RAM, ROCm 10.1 / Clang 24, `--mtp --vram-arena-mib 21504` (219,392 max context, 24 GiB Prefix Ring ON, on-the-fly Q8 PLE).*
 
 ### Build & Run on AMD RX 7900 XTX (ROCm)
 
