@@ -128,3 +128,14 @@ endif()
 
 add_executable(nefon-serve csrc/server/main_serve.cpp)
 target_link_libraries(nefon-serve PRIVATE nefon_core)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(test_utf8_stream tests/test_utf8_stream.cpp)
+    target_link_libraries(test_utf8_stream PRIVATE nefon_core)
+    add_test(NAME utf8_stream COMMAND test_utf8_stream)
+
+    add_executable(test_tool_call_params tests/test_tool_call_params.cpp)
+    target_link_libraries(test_tool_call_params PRIVATE nefon_core)
+    add_test(NAME tool_call_params COMMAND test_tool_call_params)
+endif()

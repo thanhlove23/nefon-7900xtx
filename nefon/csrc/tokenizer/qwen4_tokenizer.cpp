@@ -445,32 +445,69 @@ std::string Qwen4Tokenizer::decode_one(int64_t id, bool skip_special_tokens) con
 // Streaming UTF-8 incomplete-sequence buffer
 // ============================================================================
 std::string Utf8StreamDecoder::push(std::string_view bytes) {
-    pending_.append(bytes.data(), bytes.size());
-    size_t valid_end = 0;
-    const size_t n = pending_.size();
+    if (!bytes.empty()) pending_.append(bytes.data(), bytes.size());
+    std::string output;
+    output.reserve(pending_.size());
     size_t i = 0;
-    while (i < n) {
-        unsigned char c = static_cast<unsigned char>(pending_[i]);
-        size_t need = 1;
-        if ((c & 0x80) == 0x00) need = 1;
-        else if ((c & 0xE0) == 0xC0) need = 2;
-        else if ((c & 0xF0) == 0xE0) need = 3;
-        else if ((c & 0xF8) == 0xF0) need = 4;
-        else { ++i; valid_end = i; continue; } // stray continuation byte -> emit as-is
+    while (i < pending_.size()) {
+        const unsigned char c = static_cast<unsigned char>(pending_[i]);
+        if (c <= 0x7F) {
+            output.push_back(static_cast<char>(c));
+            ++i;
+            continue;
+        }
 
-        if (i + need > n) break; // incomplete trailing codepoint -> hold in pending_
+        size_t need = 0;
+        unsigned char second_min = 0x80;
+        unsigned char second_max = 0xBF;
+        if (c >= 0xC2 && c <= 0xDF) {
+            need = 2;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            need = 3;
+            if (c == 0xE0) second_min = 0xA0; // reject overlong encodings
+            if (c == 0xED) second_max = 0x9F; // reject UTF-16 surrogates
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            need = 4;
+            if (c == 0xF0) second_min = 0x90; // reject overlong encodings
+            if (c == 0xF4) second_max = 0x8F; // stop at U+10FFFF
+        } else {
+            ++i; // invalid lead or stray continuation byte
+            continue;
+        }
+
+        const size_t available = pending_.size() - i;
+        if (available > 1) {
+            const unsigned char second = static_cast<unsigned char>(pending_[i + 1]);
+            if (second < second_min || second > second_max) {
+                ++i;
+                continue;
+            }
+        }
+        bool invalid = false;
+        for (size_t j = 2; j < need && j < available; ++j) {
+            const unsigned char continuation = static_cast<unsigned char>(pending_[i + j]);
+            if (continuation < 0x80 || continuation > 0xBF) {
+                invalid = true;
+                break;
+            }
+        }
+        if (invalid) {
+            ++i;
+            continue;
+        }
+        if (available < need) break; // hold a valid incomplete trailing codepoint
+
+        output.append(pending_, i, need);
         i += need;
-        valid_end = i;
     }
-    std::string emit = pending_.substr(0, valid_end);
-    pending_.erase(0, valid_end);
-    return emit;
+    pending_.erase(0, i);
+    return output;
 }
 
 std::string Utf8StreamDecoder::flush() {
-    std::string out = std::move(pending_);
+    // A generation may stop in the middle of a codepoint; those trailing bytes are not text.
     pending_.clear();
-    return out;
+    return {};
 }
 
 // Reverse of HuggingFace ByteLevel (GPT-2) bytes_to_unicode mapping

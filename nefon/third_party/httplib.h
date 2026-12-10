@@ -637,6 +637,8 @@ struct Request {
   const SSL *ssl = nullptr;
 #endif
 
+  std::function<bool()> is_connection_closed = []() { return true; };
+
   bool has_header(const std::string &key) const;
   std::string get_header_value(const std::string &key, const char *def = "",
                                size_t id = 0) const;
@@ -7102,6 +7104,8 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   req.local_port = local_port;
   req.set_header("LOCAL_ADDR", req.local_addr);
   req.set_header("LOCAL_PORT", std::to_string(req.local_port));
+  // This read-side probe treats FIN as closed; TCP cannot distinguish it from a full close here.
+  req.is_connection_closed = [&strm]() { return !detail::is_socket_alive(strm.socket()); };
 
   if (req.has_header("Range")) {
     const auto &range_header_value = req.get_header_value("Range");

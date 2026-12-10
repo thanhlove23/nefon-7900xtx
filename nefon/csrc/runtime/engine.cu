@@ -772,6 +772,16 @@ void HyperFoldEngine::reset_state() {
     ple_dma_in_flight_ = false;
 }
 
+void HyperFoldEngine::check_cancel() {
+    if (!cancel_ || !cancel_()) return;
+    // Drain queued HIP work before unwinding request-owned host buffers and DMA inputs.
+    if (stream_compute_ != nullptr) {
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+    }
+    ple_dma_in_flight_ = false;
+    throw RequestCancelled();
+}
+
 const float* HyperFoldEngine::forward_tokens(
     const int64_t* tokens,
     int M,
@@ -785,6 +795,7 @@ const float* HyperFoldEngine::forward_tokens(
                                  std::to_string(kv_.seq_len + M) + " > " +
                                  std::to_string(total_context_capacity()) + ")");
     }
+    check_cancel();
     last_fwd_computed_argmax_ = false;
 
     // ULTRA-FAST M=1 STATIC CUDA GRAPH PATH (1 x 5KB H2D DMA + 1 x cudaGraphLaunch = ZERO launch gaps!)
@@ -824,6 +835,7 @@ const float* HyperFoldEngine::forward_tokens(
     const float* last_logits_ptr = nullptr;
 
     while (offset < M) {
+        check_cancel();
         const int chunk = std::min(M - offset, cfg_.max_prefill_chunk);
         const bool is_last_chunk = (offset + chunk == M);
         const int past_len = kv_.seq_len;
@@ -1064,6 +1076,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     bool save_imprints
 ) {
     if (!initialized_ || M <= 0) return 0;
+    check_cancel();
     reset_state();
 
     int restored = 0;
@@ -1074,6 +1087,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
         if (hit_len > 0) {
             restored = prefix_ring_.restore_prefix(
                 hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_);
+            check_cancel();
             if (restored > 0) cur_hash = hit_hash;
         }
     }
@@ -1087,6 +1101,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
             last_b > restored && (last_b - restored) >= cfg_.photon_threshold && last_b < M) {
             prefill_photon_post_l2_range(tokens, last_b, restored, /*compute_logits=*/false);
             for (int b = restored + PrefixRingCache::BLOCK_TOKENS; b <= last_b; b += PrefixRingCache::BLOCK_TOKENS) {
+                check_cancel();
                 Hash128 parent_h = cur_hash;
                 cur_hash = blake3_128_chain(parent_h, tokens + (b - PrefixRingCache::BLOCK_TOKENS),
                                             PrefixRingCache::BLOCK_TOKENS);
@@ -1112,6 +1127,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
         forward_tokens(tokens + pos, end_pos - pos, is_final && compute_logits, nullptr);
 
         if (save_imprints && prefix_ring_.enabled() && end_pos == next_boundary && end_pos < M) {
+            check_cancel();
             Hash128 parent_h = cur_hash;
             cur_hash = blake3_128_chain(parent_h, tokens + (end_pos - PrefixRingCache::BLOCK_TOKENS),
                                         PrefixRingCache::BLOCK_TOKENS);
@@ -1147,6 +1163,7 @@ void HyperFoldEngine::refresh_compressed_spans_exact(
 
     int s_off = 0;
     while (s_off < num_spans) {
+        check_cancel();
         int batch_n = std::min(max_spans_per_batch, num_spans - s_off);
         // Never split a contiguous multi-chunk island across a batch boundary when avoidable!
         if (span_is_island_head != nullptr && (s_off + batch_n) < num_spans &&
@@ -1358,6 +1375,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                                  std::to_string(total_M) + " > " +
                                  std::to_string(total_context_capacity()) + ")");
     }
+    check_cancel();
     disarm_lazy_photon();
     if (!photon_.loaded || (total_M - start_offset) < cfg_.photon_threshold) {
         return forward_tokens(full_tokens + start_offset, total_M - start_offset, compute_logits, nullptr);
@@ -1428,6 +1446,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
 
     int pos = 0;
     while (pos < N_pre) {
+        check_cancel();
         const int win = std::min(MAX_WIN, N_pre - pos); // guaranteed multiple of 8!
         const int M_c = win / 8;
         const int kv_win_start = kv_.seq_len;
@@ -1437,6 +1456,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
         // ------------------------------------------------------------------
         int sub_off = 0;
         while (sub_off < win) {
+            check_cancel();
             const int sub = std::min(cfg_.max_prefill_chunk, win - sub_off);
             const int sub_mc = sub / 8;
 
@@ -1530,6 +1550,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
         float* alt_post = d_post_b_;
 
         for (int l = 3; l < ModelConfig::NUM_LAYERS; ++l) {
+            check_cancel();
             const auto& lw = weights_.layers[l];
             launch_gated_residual_mix(
                 d_streams_, lw.attn_hc, pend_y, pend_post,

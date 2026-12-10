@@ -3,7 +3,9 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <functional>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "hyperfold_config.hpp"
@@ -21,6 +23,10 @@ namespace hf {
 struct ForwardDebugHooks {
     // Optional callback invoked at key checkpoints with (name, d_ptr_f32_or_f16, num_floats, is_f16)
     std::function<void(const char*, const void*, size_t, bool)> on_snap;
+};
+
+struct RequestCancelled : std::runtime_error {
+    RequestCancelled() : std::runtime_error("request cancelled: client disconnected") {}
 };
 
 // Standalone Single-GPU Hybrid Inference Engine (HyperFold-3090)
@@ -175,6 +181,8 @@ public:
     // hidden states in `chunk_mixed_hidden_gpu()` `[M, 2048]` FP16 (used by offline M3/M4 trace dumpers!)
     void forward_chunk_all_hidden(const int64_t* tokens, int M);
 
+    void set_cancel_check(std::function<bool()> f) { cancel_ = std::move(f); }
+
 private:
     EngineRuntimeConfig cfg_{};
     StaticGpuArena arena_;
@@ -266,6 +274,8 @@ private:
 
     bool last_fwd_computed_argmax_ = false;
     bool use_m1_cuda_graph_ = true;
+    std::function<bool()> cancel_;
+    void check_cancel();
 
     void capture_m1_graph(int slot, int is_sparse);
     void capture_verify_graph(int slot, int M, int is_sparse);

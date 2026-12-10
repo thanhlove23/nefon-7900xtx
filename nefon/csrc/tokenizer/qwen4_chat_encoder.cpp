@@ -1,6 +1,7 @@
 #include "chat_encoder.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <stdexcept>
 
 namespace hf {
@@ -262,11 +263,36 @@ static nlohmann::json find_tool_properties(const nlohmann::json& tools, const st
     return nlohmann::json::object();
 }
 
+// Unquote a JSON string literal; anything else comes back unchanged.
+static std::string unquote_json_string(const std::string& s) {
+    if (s.size() < 2 || s.front() != '"' || s.back() != '"') return s;
+    try {
+        const nlohmann::json value = nlohmann::json::parse(s);
+        if (value.is_string()) return value.get<std::string>();
+    } catch (...) {
+    }
+    return s;
+}
+
+static bool boolean_from_text(const std::string& raw, bool& out) {
+    std::string text = strip_ws(unquote_json_string(raw));
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (text == "true" || text == "yes" || text == "1") { out = true; return true; }
+    if (text == "false" || text == "no" || text == "0") { out = false; return true; }
+    return false;
+}
+
 static nlohmann::json decode_tool_param_value(const std::string& raw, const nlohmann::json& prop_schema) {
     const std::string kind = infer_schema_type(prop_schema);
     if (kind == "string") return raw;
+    if (kind == "boolean") {
+        bool value = false;
+        if (boolean_from_text(raw, value)) return nlohmann::json(value);
+    }
     try {
-        nlohmann::json val = nlohmann::json::parse(raw);
+        const std::string text = (kind == "integer" || kind == "number") ? unquote_json_string(raw) : raw;
+        nlohmann::json val = nlohmann::json::parse(text);
         if (kind == "integer") {
             if (val.is_number_integer()) return val;
             if (val.is_number_float()) {
@@ -353,7 +379,7 @@ void Qwen4ChatEncoder::parse_tool_calls(
                     {"type", "function"},
                     {"function", {
                         {"name", fn_name},
-                        {"arguments", args.dump()}
+                        {"arguments", args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)}
                     }}
                 });
             }
@@ -366,7 +392,9 @@ void Qwen4ChatEncoder::parse_tool_calls(
                     if (j.is_object() && j.contains("name") && j["name"].is_string()) {
                         std::string fn_name = strip_ws(j["name"].get<std::string>());
                         nlohmann::json args = j.contains("arguments") ? j["arguments"] : nlohmann::json::object();
-                        std::string args_str = args.is_string() ? args.get<std::string>() : args.dump();
+                        std::string args_str = args.is_string()
+                            ? args.get<std::string>()
+                            : args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                         if (!fn_name.empty()) {
                             out_tool_calls.push_back({
                                 {"id", id_prefix + std::to_string(++call_idx)},

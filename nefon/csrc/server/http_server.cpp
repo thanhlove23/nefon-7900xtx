@@ -317,6 +317,16 @@ struct BusyGuard {
     ~BusyGuard() { flag.store(false); }
 };
 
+struct CancelScope {
+    HyperFoldEngine& engine;
+    CancelScope(HyperFoldEngine& e, std::function<bool()> f) : engine(e) {
+        engine.set_cancel_check(std::move(f));
+    }
+    ~CancelScope() { engine.set_cancel_check(nullptr); }
+    CancelScope(const CancelScope&) = delete;
+    CancelScope& operator=(const CancelScope&) = delete;
+};
+
 struct AdaptiveSpecController {
     bool  enabled = false;
     bool  use_spec = false;
@@ -720,7 +730,9 @@ void OpenAiHttpServer::run() {
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
+                CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
                 const int restored = engine_.prefill_with_prefix_cache(prompt_ids.data(), static_cast<int>(prompt_ids.size()), true, true);
+                if (req.is_connection_closed()) throw RequestCancelled();
 
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
@@ -735,6 +747,7 @@ void OpenAiHttpServer::run() {
                 sp.seed = seed;
 
                 auto emit_token = [&](int64_t tok_id) -> bool {
+                    if (req.is_connection_closed()) throw RequestCancelled();
                     ++out_tokens;
                     if (tok_.is_stop_token(tok_id)) {
                         finish_reason = "stop";
@@ -765,6 +778,7 @@ void OpenAiHttpServer::run() {
                 AdaptiveSpecController spec;
                 spec.init(engine_.has_spec_drafter(), engine_.spec_draft_k(), sp.temperature, static_cast<int>(prompt_ids.size()), engine_.has_mtp() && !engine_.has_dfly2());
                 while (cont) {
+                    if (req.is_connection_closed()) throw RequestCancelled();
                     if (engine_.seq_len() + 1 > max_ctx) {
                         finish_reason = "length";
                         break;
@@ -852,6 +866,8 @@ void OpenAiHttpServer::run() {
                     spec.total_spec_steps, spec.total_m1_steps,
                     spec.total_spec_steps > 0 ? double(spec.total_accepted) / spec.total_spec_steps : 0.0,
                     double(sp.temperature));
+            } catch (const RequestCancelled&) {
+                std::fprintf(stderr, "[Req #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
             } catch (const std::exception& e) {
                 ++err_count_;
                 std::fprintf(stderr, "[Req #%llu ERROR] %s\n", static_cast<unsigned long long>(rseq), e.what());
@@ -893,7 +909,9 @@ void OpenAiHttpServer::run() {
                     };
 
                     auto t_start = std::chrono::steady_clock::now();
+                    CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
                     const int restored = engine_.prefill_with_prefix_cache(pids.data(), static_cast<int>(pids.size()), true, true);
+                    if (!sink.is_writable()) throw RequestCancelled();
                     auto t_prefill = std::chrono::steady_clock::now();
 
                     ThinkSplit splitter(start_in_think);
@@ -1067,6 +1085,9 @@ void OpenAiHttpServer::run() {
                         spec.total_spec_steps, spec.total_m1_steps,
                         spec.total_spec_steps > 0 ? double(spec.total_accepted) / spec.total_spec_steps : 0.0,
                         double(sp.temperature));
+                } catch (const RequestCancelled&) {
+                    std::fprintf(stderr, "[Req #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
+                    sink.done();
                 } catch (const std::exception& e) {
                     ++err_count_;
                     std::fprintf(stderr, "[Req #%llu SSE ERROR] %s\n", static_cast<unsigned long long>(rseq), e.what());
@@ -1190,7 +1211,9 @@ void OpenAiHttpServer::run() {
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
+                CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
                 const int restored = engine_.prefill_with_prefix_cache(prompt_ids.data(), static_cast<int>(prompt_ids.size()), true, true);
+                if (req.is_connection_closed()) throw RequestCancelled();
 
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
@@ -1205,6 +1228,7 @@ void OpenAiHttpServer::run() {
                 sp.seed = seed;
 
                 auto emit_token = [&](int64_t tok_id) -> bool {
+                    if (req.is_connection_closed()) throw RequestCancelled();
                     ++out_tokens;
                     if (tok_.is_stop_token(tok_id)) {
                         stop_reason = "end_turn";
@@ -1232,6 +1256,7 @@ void OpenAiHttpServer::run() {
                 AdaptiveSpecController spec;
                 spec.init(engine_.has_spec_drafter(), engine_.spec_draft_k(), sp.temperature, static_cast<int>(prompt_ids.size()), engine_.has_mtp() && !engine_.has_dfly2());
                 while (cont) {
+                    if (req.is_connection_closed()) throw RequestCancelled();
                     if (engine_.seq_len() + 1 > max_ctx) { stop_reason = "max_tokens"; break; }
                     auto ts0 = std::chrono::steady_clock::now();
                     const bool can_spec = spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
@@ -1319,6 +1344,8 @@ void OpenAiHttpServer::run() {
                 std::fprintf(stderr,
                     "[Anthropic #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=0\n",
                     static_cast<unsigned long long>(rseq), prompt_ids.size(), restored, out_tokens, dec_tps, prefill_ms, stop_reason.c_str());
+            } catch (const RequestCancelled&) {
+                std::fprintf(stderr, "[Anthropic #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
             } catch (const std::exception& e) {
                 ++err_count_;
                 res.status = 500;
@@ -1360,7 +1387,9 @@ void OpenAiHttpServer::run() {
                     };
 
                     auto t_start = std::chrono::steady_clock::now();
+                    CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
                     const int restored = engine_.prefill_with_prefix_cache(pids.data(), static_cast<int>(pids.size()), true, true);
+                    if (!sink.is_writable()) throw RequestCancelled();
                     auto t_prefill = std::chrono::steady_clock::now();
 
                     const size_t uncached_in = (pids.size() > static_cast<size_t>(restored))
@@ -1561,6 +1590,9 @@ void OpenAiHttpServer::run() {
                     std::fprintf(stderr,
                         "[Anthropic #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=1\n",
                         static_cast<unsigned long long>(rseq), pids.size(), restored, out_tokens, dec_tps, prefill_ms, stop_reason.c_str());
+                } catch (const RequestCancelled&) {
+                    std::fprintf(stderr, "[Anthropic #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
+                    sink.done();
                 } catch (const std::exception& e) {
                     ++err_count_;
                     std::fprintf(stderr, "[Anthropic #%llu SSE ERROR] %s\n", static_cast<unsigned long long>(rseq), e.what());
