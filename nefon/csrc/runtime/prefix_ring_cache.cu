@@ -176,6 +176,18 @@ void prefix_unpack_kv_chunk_kernel(
 
 } // namespace
 
+void kv_chunk_pack(const QsaPagedKvCache& kv, int tok_start, uint8_t* d_dst, cudaStream_t stream) {
+    prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream>>>(
+        kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool, d_dst,
+        kv.max_tokens, kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE, tok_start);
+}
+
+void kv_chunk_unpack(QsaPagedKvCache& kv, int tok_start, const uint8_t* d_src, cudaStream_t stream) {
+    prefix_unpack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream>>>(
+        d_src, kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
+        kv.max_tokens, kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE, tok_start);
+}
+
 Hash128 blake3_128_chain(const Hash128& parent, const int64_t* tokens, int count) {
     uint32_t cv[8];
     std::memcpy(cv, B3_IV, sizeof(cv));
@@ -204,6 +216,14 @@ Hash128 blake3_128_chain(const Hash128& parent, const int64_t* tokens, int count
     out.hi = (static_cast<uint64_t>(cv[1]) << 32) | cv[0];
     out.lo = (static_cast<uint64_t>(cv[3]) << 32) | cv[2];
     return out;
+}
+
+Hash128 PrefixRingCache::chain_hash(const int64_t* tokens, int n_blocks) {
+    Hash128 h{};
+    for (int b = 0; b < n_blocks; ++b) {
+        h = blake3_128_chain(h, tokens + static_cast<size_t>(b) * BLOCK_TOKENS, BLOCK_TOKENS);
+    }
+    return h;
 }
 
 void PrefixRingCache::init(void* hugepage_base, size_t total_bytes) {
@@ -279,7 +299,8 @@ int PrefixRingCache::restore_prefix(
     QsaPagedKvCache& kv,
     void* gpu_scratch,
     cudaStream_t stream_dma,
-    cudaStream_t stream_compute
+    cudaStream_t stream_compute,
+    LeafInfo* out_info
 ) const {
     if (!enabled_) return 0;
     auto it = entries_.find(target_hash);
@@ -357,7 +378,48 @@ int PrefixRingCache::restore_prefix(
     kv.seq_len = leaf.prefix_len;
     state.ple_last_ids[0] = leaf.ple_last_ids[0];
     state.ple_last_ids[1] = leaf.ple_last_ids[1];
+    if (out_info) {
+        out_info->comp_start = leaf.comp_start;
+        out_info->comp_end   = leaf.comp_end;
+        out_info->n_tiles    = std::min(leaf.n_tiles, MAX_LEAF_TILES);
+        for (int i = 0; i < out_info->n_tiles; ++i) out_info->tiles[i] = leaf.tiles[i];
+    }
     return leaf.prefix_len;
+}
+
+void PrefixRingCache::attach_tiles(const Hash128& leaf_hash, const std::vector<int>& sorted_tiles) {
+    if (!enabled_) return;
+    auto it = entries_.find(leaf_hash);
+    if (it == entries_.end()) return;
+    ImprintEntry& e = it->second;
+    e.n_tiles = std::min(static_cast<int>(sorted_tiles.size()), MAX_LEAF_TILES);
+    for (int i = 0; i < e.n_tiles; ++i) e.tiles[i] = sorted_tiles[static_cast<size_t>(i)];
+}
+
+bool PrefixRingCache::leaf_info(const Hash128& leaf_hash, LeafInfo& out) const {
+    if (!enabled_) return false;
+    auto it = entries_.find(leaf_hash);
+    if (it == entries_.end()) return false;
+    const ImprintEntry& e = it->second;
+    LeafInfo info;
+    info.comp_start = e.comp_start;
+    info.comp_end   = e.comp_end;
+    info.n_tiles    = std::min(e.n_tiles, MAX_LEAF_TILES);
+    for (int i = 0; i < info.n_tiles; ++i) info.tiles[i] = e.tiles[i];
+    out = info;
+    return true;
+}
+
+bool PrefixRingCache::copy_gdn_state(const Hash128& leaf_hash, void* dst_gpu, cudaStream_t stream) const {
+    if (!enabled_ || dst_gpu == nullptr) return false;
+    auto it = entries_.find(leaf_hash);
+    if (it == entries_.end()) return false;
+    const ImprintEntry& e = it->second;
+    if (e.state_slot < 0 || e.state_slot >= num_state_slots_ || state_slot_gen_[e.state_slot] != e.state_gen) return false;
+    const uint8_t* st_src = state_pool_base_ + static_cast<size_t>(e.state_slot) * STATE_TOTAL_BYTES;
+    HF_CUDA_CHECK(cudaMemcpyAsync(dst_gpu, st_src, STATE_GDN_BYTES, cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    return true;
 }
 
 void PrefixRingCache::capture_boundary(
@@ -368,7 +430,8 @@ void PrefixRingCache::capture_boundary(
     const QsaPagedKvCache& kv,
     void* gpu_scratch,
     cudaStream_t stream_compute,
-    bool save_state
+    int comp_start,
+    int comp_end
 ) {
     if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return;
     if (prefix_len > kv.max_tokens) return; // Tier-2 cold KV chunks stay outside VRAM ring
@@ -383,13 +446,12 @@ void PrefixRingCache::capture_boundary(
         }
     }
 
-    // Skip if already present and required slots are still live
+    // Skip if already present and both slots are still live
     auto existing = entries_.find(boundary_hash);
     if (existing != entries_.end()) {
         const auto& e = existing->second;
-        const bool kv_live = (e.kv_slot >= 0 && kv_slot_gen_[e.kv_slot] == e.kv_gen);
-        const bool st_live = (!save_state) || (e.state_slot >= 0 && state_slot_gen_[e.state_slot] == e.state_gen);
-        if (kv_live && st_live) {
+        if (e.kv_slot >= 0 && kv_slot_gen_[e.kv_slot] == e.kv_gen &&
+            e.state_slot >= 0 && state_slot_gen_[e.state_slot] == e.state_gen) {
             return;
         }
     }
@@ -399,14 +461,10 @@ void PrefixRingCache::capture_boundary(
     const uint64_t kv_gen = ++gen_counter_;
     kv_slot_gen_[kv_slot] = kv_gen;
 
-    int st_slot = -1;
-    uint64_t st_gen = 0;
-    if (save_state) {
-        st_slot = next_state_slot_;
-        next_state_slot_ = (next_state_slot_ + 1) % num_state_slots_;
-        st_gen = ++gen_counter_;
-        state_slot_gen_[st_slot] = st_gen;
-    }
+    const int st_slot = next_state_slot_;
+    next_state_slot_ = (next_state_slot_ + 1) % num_state_slots_;
+    const uint64_t st_gen = ++gen_counter_;
+    state_slot_gen_[st_slot] = st_gen;
 
     // Pack the newest 2,048-token QSA KV chunk into contiguous 22.5 MiB GPU staging -> D2H
     ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
@@ -419,18 +477,16 @@ void PrefixRingCache::capture_boundary(
     uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * KV_CHUNK_BYTES;
     HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
 
-    if (save_state) {
-        // Copy 61.56 MiB recurrent state -> HugePage state slot
-        uint8_t* h_st = state_pool_base_ + static_cast<size_t>(st_slot) * STATE_TOTAL_BYTES;
-        const size_t off_gdn_conv = STATE_GDN_BYTES;
-        const size_t off_ple_conv = off_gdn_conv + STATE_GDN_CONV_BYTES;
-        const size_t off_idx_raw  = off_ple_conv + STATE_PLE_CONV_BYTES;
+    // Copy 61.56 MiB recurrent state -> HugePage state slot
+    uint8_t* h_st = state_pool_base_ + static_cast<size_t>(st_slot) * STATE_TOTAL_BYTES;
+    const size_t off_gdn_conv = STATE_GDN_BYTES;
+    const size_t off_ple_conv = off_gdn_conv + STATE_GDN_CONV_BYTES;
+    const size_t off_idx_raw  = off_ple_conv + STATE_PLE_CONV_BYTES;
 
-        HF_CUDA_CHECK(cudaMemcpyAsync(h_st,                state.gdn_state[state.committed], STATE_GDN_BYTES,      cudaMemcpyDeviceToHost, stream_compute));
-        HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_gdn_conv, state.gdn_conv[state.committed],  STATE_GDN_CONV_BYTES, cudaMemcpyDeviceToHost, stream_compute));
-        HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_ple_conv, state.ple_conv[state.committed],  STATE_PLE_CONV_BYTES, cudaMemcpyDeviceToHost, stream_compute));
-        HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_idx_raw,  kv.idx_raw,                       STATE_IDX_RAW_BYTES,  cudaMemcpyDeviceToHost, stream_compute));
-    }
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_st,                state.gdn_state[state.committed], STATE_GDN_BYTES,      cudaMemcpyDeviceToHost, stream_compute));
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_gdn_conv, state.gdn_conv[state.committed],  STATE_GDN_CONV_BYTES, cudaMemcpyDeviceToHost, stream_compute));
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_ple_conv, state.ple_conv[state.committed],  STATE_PLE_CONV_BYTES, cudaMemcpyDeviceToHost, stream_compute));
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_idx_raw,  kv.idx_raw,                       STATE_IDX_RAW_BYTES,  cudaMemcpyDeviceToHost, stream_compute));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute));
 
     ImprintEntry e{};
@@ -443,6 +499,67 @@ void PrefixRingCache::capture_boundary(
     e.kv_gen = kv_gen;
     e.ple_last_ids[0] = state.ple_last_ids[0];
     e.ple_last_ids[1] = state.ple_last_ids[1];
+    e.comp_start = comp_start;
+    e.comp_end   = comp_end;
+    entries_[boundary_hash] = e;
+}
+
+void PrefixRingCache::capture_kv_only_boundary(
+    const Hash128& parent_hash,
+    const Hash128& boundary_hash,
+    int prefix_len,
+    const QsaPagedKvCache& kv,
+    void* gpu_scratch,
+    cudaStream_t stream_compute
+) {
+    if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return;
+    if (prefix_len > kv.max_tokens) return;
+
+    auto existing = entries_.find(boundary_hash);
+    if (existing != entries_.end()) {
+        const auto& e = existing->second;
+        if (e.kv_slot >= 0 && kv_slot_gen_[e.kv_slot] == e.kv_gen) {
+            return; // KV chunk already live (preserve any existing state_slot too!)
+        }
+    }
+
+    const int kv_slot = next_kv_slot_;
+    next_kv_slot_ = (next_kv_slot_ + 1) % num_kv_slots_;
+    const uint64_t kv_gen = ++gen_counter_;
+    kv_slot_gen_[kv_slot] = kv_gen;
+
+    ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
+    uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
+    const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+    prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream_compute>>>(
+        kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
+        stage, kv.max_tokens, max_blocks, prefix_len - BLOCK_TOKENS);
+
+    uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * KV_CHUNK_BYTES;
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute));
+
+    ImprintEntry e{};
+    e.hash = boundary_hash;
+    e.parent_hash = parent_hash;
+    e.prefix_len = prefix_len;
+    // An existing entry keeps its imprint: this call only replaces an evicted KV chunk,
+    // and a leaf that was a restore point must stay one.
+    if (existing != entries_.end()) {
+        e.state_slot    = existing->second.state_slot;
+        e.state_gen     = existing->second.state_gen;
+        e.comp_start    = existing->second.comp_start;
+        e.comp_end      = existing->second.comp_end;
+        e.n_tiles       = existing->second.n_tiles;
+        std::memcpy(e.tiles, existing->second.tiles, sizeof(e.tiles));
+        e.ple_last_ids[0] = existing->second.ple_last_ids[0];
+        e.ple_last_ids[1] = existing->second.ple_last_ids[1];
+    } else {
+        e.state_slot = -1;
+        e.state_gen  = 0;
+    }
+    e.kv_slot = kv_slot;
+    e.kv_gen = kv_gen;
     entries_[boundary_hash] = e;
 }
 

@@ -762,6 +762,95 @@ void HyperFoldEngine::disarm_lazy_photon() {
     }
 }
 
+void HyperFoldEngine::arm_lazy_photon_from_leaf(
+    const int64_t* tokens,
+    int total_M,
+    const PrefixRingCache::LeafInfo& leaf
+) {
+    if (kv_.d_exact_blk_mask == nullptr || kv_.d_unexact_blk_hits == nullptr || kv_.d_lazy_max_blk == nullptr) return;
+    const int comp_start = leaf.comp_start;
+    const int comp_end = leaf.comp_end;
+    if (comp_end <= comp_start || (comp_start % 4) != 0 || (comp_end % 4) != 0) return;
+    const int blk_lo = comp_start / 4;
+    const int blk_hi = comp_end / 4;
+    const int total_blks = (total_M + 3) / 4;
+    if (blk_hi > total_blks || blk_hi > kv_.max_blocks) return;
+
+    lazy_prompt_tokens_.assign(tokens, tokens + total_M);
+    lazy_comp_start_ = comp_start;
+    lazy_comp_end_ = comp_end;
+    lazy_decode_steps_ = 0;
+    lazy_triggers_used_ = 0;
+    lazy_active_ = true;
+
+    const int mask_len = std::min(kv_.max_blocks, total_blks);
+    lazy_exact_blk_mask_.assign(static_cast<size_t>(mask_len), 1u);
+    for (int b = blk_lo; b < blk_hi; ++b) lazy_exact_blk_mask_[b] = 0u;
+
+    const int n_tiles = (comp_end - comp_start) / 48;
+    lazy_exact_tiles_.clear();
+    for (int i = 0; i < std::min(leaf.n_tiles, PrefixRingCache::MAX_LEAF_TILES); ++i) {
+        if (leaf.tiles[i] >= 0 && leaf.tiles[i] < n_tiles) lazy_exact_tiles_.push_back(leaf.tiles[i]);
+    }
+    std::sort(lazy_exact_tiles_.begin(), lazy_exact_tiles_.end());
+    lazy_exact_tiles_.erase(std::unique(lazy_exact_tiles_.begin(), lazy_exact_tiles_.end()), lazy_exact_tiles_.end());
+
+    std::vector<int32_t> replay_starts;
+    std::vector<uint32_t> replay_is_head;
+    if (!lazy_exact_tiles_.empty()) {
+        const int max_spans_batch = std::min(32, std::max(1, cfg_.max_prefill_chunk / 64));
+        build_seeded_islands_from_tiles(
+            lazy_exact_tiles_, comp_start, comp_end - comp_start, max_spans_batch,
+            replay_starts, replay_is_head, &lazy_exact_blk_mask_);
+    }
+
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        kv_.d_exact_blk_mask, lazy_exact_blk_mask_.data(),
+        static_cast<size_t>(mask_len) * sizeof(uint8_t), cudaMemcpyHostToDevice, stream_compute_));
+    HF_CUDA_CHECK(cudaMemsetAsync(
+        kv_.d_unexact_blk_hits + blk_lo, 0,
+        static_cast<size_t>(blk_hi - blk_lo) * sizeof(uint32_t), stream_compute_));
+    const int32_t max_b = blk_hi;
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        kv_.d_lazy_max_blk, &max_b, sizeof(int32_t), cudaMemcpyHostToDevice, stream_compute_));
+
+    if (!replay_starts.empty()) {
+        refresh_compressed_spans_exact(
+            lazy_prompt_tokens_.data(), replay_starts.data(), replay_is_head.data(),
+            static_cast<int>(replay_starts.size()), 16);
+    }
+}
+
+void HyperFoldEngine::resolve_photon_anchor(const int64_t* tokens, int comp_start) {
+    has_photon_gdn_anchor_ = false;
+    if (d_photon_gdn_anchor_f16_ == nullptr || comp_start <= 0) return;
+    const size_t anchor_elems = static_cast<size_t>(ModelConfig::NUM_GDN_LAYERS) *
+                                DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS;
+    auto convert = [&](const float* src) {
+        trace_f32_to_f16_kernel<<<static_cast<unsigned int>((anchor_elems + 255) / 256), 256, 0, stream_compute_>>>(
+            src, d_photon_gdn_anchor_f16_, anchor_elems);
+    };
+
+    bool resolved = false;
+    if ((comp_start % PrefixRingCache::BLOCK_TOKENS) == 0 &&
+        prefix_ring_.copy_gdn_state(
+            PrefixRingCache::chain_hash(tokens, comp_start / PrefixRingCache::BLOCK_TOKENS),
+            state_.gdn_state[state_.working], stream_compute_)) {
+        convert(state_.gdn_state[state_.working]);
+        resolved = true;
+    } else if (comp_start <= kMaxFrontRebuild) {
+        forward_tokens(tokens, comp_start, /*compute_logits=*/false, nullptr);
+        convert(state_.gdn_state[state_.committed]);
+        resolved = true;
+    }
+
+    if (resolved) {
+        // Resolve before restore_prefix overwrites state and shares the compute scratch.
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+        has_photon_gdn_anchor_ = true;
+    }
+}
+
 void HyperFoldEngine::reset_state() {
     disarm_lazy_photon();
     has_photon_gdn_anchor_ = false;
@@ -1081,40 +1170,35 @@ int HyperFoldEngine::prefill_with_prefix_cache(
 
     int restored = 0;
     Hash128 cur_hash{};
+    PrefixRingCache::LeafInfo leaf{};
     if (prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS) {
         Hash128 hit_hash{};
         int hit_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash);
         if (hit_len > 0) {
+            if (photon_.loaded && !cfg_.photon_mode_b && prefix_ring_.leaf_info(hit_hash, leaf) &&
+                leaf.comp_end > leaf.comp_start) {
+                resolve_photon_anchor(tokens, leaf.comp_start);
+                check_cancel();
+            }
             restored = prefix_ring_.restore_prefix(
-                hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_);
+                hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_, &leaf);
             check_cancel();
             if (restored > 0) cur_hash = hit_hash;
         }
     }
 
+    const bool leaf_has_compressed_middle =
+        restored > 0 && photon_.loaded && !cfg_.photon_mode_b && leaf.comp_end > leaf.comp_start;
+    if (leaf_has_compressed_middle) arm_lazy_photon_from_leaf(tokens, M, leaf);
+
     // If remaining uncached suffix meets Post-L2 PHOTON threshold and adapter is loaded,
-    // use Post-L2 PHOTON (C=8 prefix + 1,024 exact tail) for 4-5x faster cold long-context prefill,
-    // and capture 2,048-token KV chunks + final recurrent imprint into PrefixRingCache (Mode A)!
-    if (photon_.loaded && (M - restored) >= cfg_.photon_threshold) {
-        const int last_b = (M / PrefixRingCache::BLOCK_TOKENS) * PrefixRingCache::BLOCK_TOKENS;
-        if (save_imprints && prefix_ring_.enabled() && !cfg_.photon_mode_b &&
-            last_b > restored && (last_b - restored) >= cfg_.photon_threshold && last_b < M) {
-            prefill_photon_post_l2_range(tokens, last_b, restored, /*compute_logits=*/false);
-            for (int b = restored + PrefixRingCache::BLOCK_TOKENS; b <= last_b; b += PrefixRingCache::BLOCK_TOKENS) {
-                check_cancel();
-                Hash128 parent_h = cur_hash;
-                cur_hash = blake3_128_chain(parent_h, tokens + (b - PrefixRingCache::BLOCK_TOKENS),
-                                            PrefixRingCache::BLOCK_TOKENS);
-                prefix_ring_.capture_boundary(
-                    parent_h, cur_hash, b, state_, kv_, d_work_scratch_, stream_compute_,
-                    /*save_state=*/(b == last_b));
-            }
-            forward_tokens(tokens + last_b, M - last_b, compute_logits, nullptr);
-        } else {
-            prefill_photon_post_l2_range(tokens, M, restored, compute_logits);
-        }
+    // use Post-L2 PHOTON; its exact tail captures a restorable 2,048-token leaf.
+    if (photon_.loaded && (M - restored) >= cfg_.photon_threshold && !leaf_has_compressed_middle) {
+        prefill_photon_post_l2_range(tokens, M, restored, compute_logits, save_imprints);
         return restored;
     }
+
+    constexpr int kLazyFirstBurstTail = 128;
 
     int pos = restored;
     while (pos < M) {
@@ -1124,7 +1208,17 @@ int HyperFoldEngine::prefill_with_prefix_cache(
             ? next_boundary : M;
         const bool is_final = (end_pos == M);
 
-        forward_tokens(tokens + pos, end_pos - pos, is_final && compute_logits, nullptr);
+        if (is_final && compute_logits && lazy_active_ && (end_pos - pos) > kLazyFirstBurstTail) {
+            const int head_n = (end_pos - pos) - kLazyFirstBurstTail;
+            forward_tokens(tokens + pos, head_n, /*compute_logits=*/false, nullptr);
+            check_cancel();
+            lazy_decode_steps_ = 1;
+            maybe_lazy_refresh_decode();
+            if (lazy_triggers_used_ == 0) lazy_decode_steps_ = 0;
+            forward_tokens(tokens + end_pos - kLazyFirstBurstTail, kLazyFirstBurstTail, true, nullptr);
+        } else {
+            forward_tokens(tokens + pos, end_pos - pos, is_final && compute_logits, nullptr);
+        }
 
         if (save_imprints && prefix_ring_.enabled() && end_pos == next_boundary && end_pos < M) {
             check_cancel();
@@ -1132,7 +1226,12 @@ int HyperFoldEngine::prefill_with_prefix_cache(
             cur_hash = blake3_128_chain(parent_h, tokens + (end_pos - PrefixRingCache::BLOCK_TOKENS),
                                         PrefixRingCache::BLOCK_TOKENS);
             prefix_ring_.capture_boundary(
-                parent_h, cur_hash, end_pos, state_, kv_, d_work_scratch_, stream_compute_);
+                parent_h, cur_hash, end_pos, state_, kv_, d_work_scratch_, stream_compute_,
+                leaf_has_compressed_middle ? leaf.comp_start : 0,
+                leaf_has_compressed_middle ? leaf.comp_end : 0);
+            if (leaf_has_compressed_middle && !lazy_exact_tiles_.empty()) {
+                prefix_ring_.attach_tiles(cur_hash, lazy_exact_tiles_);
+            }
         }
         pos = end_pos;
     }
@@ -1338,6 +1437,9 @@ void HyperFoldEngine::maybe_lazy_refresh_decode() {
     build_seeded_islands_from_tiles(
         sel_tids, lazy_comp_start_, lazy_comp_end_ - lazy_comp_start_,
         max_spans_batch, starts, is_head, &lazy_exact_blk_mask_);
+    lazy_exact_tiles_.insert(lazy_exact_tiles_.end(), sel_tids.begin(), sel_tids.end());
+    std::sort(lazy_exact_tiles_.begin(), lazy_exact_tiles_.end());
+    lazy_exact_tiles_.erase(std::unique(lazy_exact_tiles_.begin(), lazy_exact_tiles_.end()), lazy_exact_tiles_.end());
 
     // Materialize 100% Exact 1x KV for newly-attended spans (leaves state_, idx_raw, d_last_mixed_, d_logits_ untouched!)
     refresh_compressed_spans_exact(
@@ -1363,7 +1465,8 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     const int64_t* full_tokens,
     int total_M,
     int start_offset,
-    bool compute_logits
+    bool compute_logits,
+    bool save_imprints
 ) {
     if (!initialized_ || full_tokens == nullptr || total_M <= start_offset) return nullptr;
     if (start_offset < 0 || kv_.seq_len != start_offset) {
@@ -1406,9 +1509,13 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
 
     // Invariant 4 (PHOTON v3): L0 -> L1.ple -> L1 -> L2 run at EXACT 1x resolution.
     // Partition N_pre as a multiple of 48 (6 x C=8 chunks = 12 QSA blocks -> gap-free 48-tok refresh tiles!)
-    // leaving trailing N_tail >= 1,024 tokens at EXACT 1x resolution across all 40 layers!
+    // Keep enough exact tail for a 2,048-token capture boundary when saving a Mode A ring imprint.
+    const int min_tail = (save_imprints && prefix_ring_.enabled() && !cfg_.photon_mode_b) ? 2304 : 1024;
+    if (M <= min_tail) {
+        return forward_tokens(suffix_tokens, M, compute_logits, nullptr);
+    }
     const int align_unit = (!cfg_.photon_mode_b && eff_start >= 16) ? 48 : 8;
-    const int N_pre  = align_unit * ((M - 1024) / align_unit);
+    const int N_pre  = align_unit * ((M - min_tail) / align_unit);
     const int N_tail = M - N_pre;
     if (N_pre <= 0) {
         return forward_tokens(suffix_tokens, M, compute_logits, nullptr);
@@ -1609,8 +1716,44 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
 
     const int N_probe    = 256;
     const int N_tail_pre = N_tail - N_probe;
+    Hash128 leaf_hash{};
+    bool leaf_captured = false;
     if (N_tail_pre > 0) {
-        forward_tokens(suffix_tokens + N_pre, N_tail_pre, /*compute_logits=*/false, nullptr);
+        const int tail_start = eff_start + N_pre;
+        const int tail_end = tail_start + N_tail_pre;
+        int last_b = (tail_end / PrefixRingCache::BLOCK_TOKENS) * PrefixRingCache::BLOCK_TOKENS;
+        if (last_b < tail_start || last_b >= total_M) last_b = 0;
+
+        if (save_imprints && prefix_ring_.enabled() && !cfg_.photon_mode_b &&
+            last_b > 0 && last_b <= kv_.max_tokens) {
+            if (last_b > tail_start) {
+                check_cancel();
+                forward_tokens(full_tokens + tail_start, last_b - tail_start, /*compute_logits=*/false, nullptr);
+            }
+
+            Hash128 ch{};
+            for (int b = PrefixRingCache::BLOCK_TOKENS; b <= last_b; b += PrefixRingCache::BLOCK_TOKENS) {
+                check_cancel();
+                const Hash128 parent_h = ch;
+                ch = blake3_128_chain(parent_h, full_tokens + (b - PrefixRingCache::BLOCK_TOKENS),
+                                      PrefixRingCache::BLOCK_TOKENS);
+                if (b < last_b) {
+                    prefix_ring_.capture_kv_only_boundary(parent_h, ch, b, kv_, d_work_scratch_, stream_compute_);
+                } else {
+                    prefix_ring_.capture_boundary(parent_h, ch, b, state_, kv_, d_work_scratch_, stream_compute_,
+                                                  eff_start, eff_start + N_pre);
+                    leaf_hash = ch;
+                    leaf_captured = true;
+                }
+            }
+
+            if (tail_end > last_b) {
+                check_cancel();
+                forward_tokens(full_tokens + last_b, tail_end - last_b, /*compute_logits=*/false, nullptr);
+            }
+        } else {
+            forward_tokens(suffix_tokens + N_pre, N_tail_pre, /*compute_logits=*/false, nullptr);
+        }
     }
 
     // Snapshot recurrent state + QSA idx_raw at pos = total_M - N_probe into working/saved slots (ZERO extra VRAM!)
@@ -1645,6 +1788,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
 
     std::vector<int32_t>  refresh_starts;
     std::vector<uint32_t> refresh_is_head;
+    std::vector<int>      sel_tids;
     int picked_tiles_cnt = 0;
     const int halo_toks = (eff_start >= 16 && (N_pre % 48) == 0) ? 16 : 0;
     const int k_spans_budget = std::min(36, std::max(28, N_pre / 640));
@@ -1715,7 +1859,6 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
         }
 
         std::vector<uint8_t> picked_tile(static_cast<size_t>(n_tiles), 0u);
-        std::vector<int>     sel_tids;
         sel_tids.reserve(k_spans_budget);
         auto add_tile = [&](int tid) {
             if (picked_tile[tid]) return false;
@@ -1852,6 +1995,12 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
             refresh_is_head.empty() ? nullptr : refresh_is_head.data(),
             static_cast<int>(refresh_starts.size()),
             halo_toks);
+    }
+
+    if (halo_toks == 16) {
+        check_cancel();
+        lazy_exact_tiles_ = sel_tids;
+        if (leaf_captured) prefix_ring_.attach_tiles(leaf_hash, sel_tids);
     }
 
     // Restore exact recurrent state & QSA idx_raw at pos = saved_kv_len (= total_M - 256), then run final 256 exact tokens!
