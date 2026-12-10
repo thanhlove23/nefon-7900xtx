@@ -1656,14 +1656,14 @@ void moe_top8_and_rotate_routed_m1_kernel(
 
 // 100% PURE 4-BPW Routed MoE Gate+Up (hoisted tile_ptr+lane and x_ptr0 -> 0 address overhead!)
 // Grid: x = 8 (n_blk), y = 4 (K_GRID=4), z = 16 (job) -> 512 CTAs!
+template <bool IS_MCG>
 __global__ __launch_bounds__(128)
 void moe_gate_up_m1_routed_4bit_kernel(
     const int32_t* __restrict__ topk_ids,     // [8]
     const half* __restrict__ xrot_routed,     // [16, 2048]
     const uint16_t* __restrict__ gate_trellis,// [256, 128, 32, 64]
     const uint16_t* __restrict__ up_trellis,  // [256, 128, 32, 64]
-    float* __restrict__ partials_routed,      // [16, 4, 512]
-    bool is_mcg
+    float* __restrict__ partials_routed       // [16, 4, 512]
 ) {
     constexpr int K = ModelConfig::HIDDEN_SIZE;      // 2048
     constexpr int N = ModelConfig::MOE_INTERMEDIATE; // 512
@@ -1701,15 +1701,34 @@ void moe_gate_up_m1_routed_4bit_kernel(
     for (int i = 0; i < KT_PER; ++i) {
         uint32_t p_lo = __ldg(tp_lane);
         uint32_t a0, a1, a2, a3;
-        dq8_mul1_4bit_reg_mma_a(p_lo, lane, a0, a1, a2, a3, is_mcg);
+        dq8_mul1_4bit_reg_mma_a(p_lo, lane, a0, a1, a2, a3, IS_MCG);
         uint32_t b0 = 0u, b1 = 0u;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1100__)
+        if constexpr (IS_MCG) {
+            b0 = __ldg(x_ptr0);
+            b1 = __ldg(x_ptr0 + 4);
+            d0 = hf_fdot2(a0, b0, d0);
+            d0 = hf_fdot2(a2, b1, d0);
+            d2 = hf_fdot2(a1, b0, d2);
+            d2 = hf_fdot2(a3, b1, d2);
+        } else {
+            if (valid_b) {
+                b0 = __ldg(x_ptr0);
+                b1 = __ldg(x_ptr0 + 4);
+            }
+            mma_m16n8k16_m1_acc(d0, d2, a0, a1, a2, a3, b0, b1);
+        }
+#elif defined(__HIP_PLATFORM_AMD__)
         if (valid_b) {
             b0 = __ldg(x_ptr0);
             b1 = __ldg(x_ptr0 + 4);
         }
-#if defined(__HIP_PLATFORM_AMD__)
         mma_m16n8k16_m1_acc(d0, d2, a0, a1, a2, a3, b0, b1);
 #else
+        if (valid_b) {
+            b0 = __ldg(x_ptr0);
+            b1 = __ldg(x_ptr0 + 4);
+        }
         mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
 #endif
         tp_lane += kt_stride;
@@ -1780,13 +1799,13 @@ void moe_reduce_swiglu_routed_m1_kernel(
 
 // 100% PURE 4-BPW Routed MoE Down (hoisted tile_ptr+lane & x_ptr0, blockIdx.x=n_blk for DRAM locality!)
 // Grid: x = 32 (n_blk), y = 2 (K_GRID=2), z = 8 (e) -> 512 CTAs!
+template <bool IS_MCG>
 __global__ __launch_bounds__(128)
 void moe_down_m1_routed_4bit_kernel(
     const half* __restrict__ interm_routed,   // [8, 512]
     const int32_t* __restrict__ topk_ids,     // [8]
     const uint16_t* __restrict__ down_trellis,// [256, 32, 128, 64]
-    float* __restrict__ down_partials,        // [8, 2, 2048]
-    bool is_mcg
+    float* __restrict__ down_partials         // [8, 2, 2048]
 ) {
     constexpr int K = ModelConfig::MOE_INTERMEDIATE;
     constexpr int N = ModelConfig::HIDDEN_SIZE;
@@ -1821,15 +1840,34 @@ void moe_down_m1_routed_4bit_kernel(
     for (int i = 0; i < KT_PER; ++i) {
         uint32_t cur_w = __ldg(tp_lane);
         uint32_t a0, a1, a2, a3;
-        dq8_mul1_4bit_reg_mma_a(cur_w, lane, a0, a1, a2, a3, is_mcg);
+        dq8_mul1_4bit_reg_mma_a(cur_w, lane, a0, a1, a2, a3, IS_MCG);
         uint32_t b0 = 0u, b1 = 0u;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1100__)
+        if constexpr (IS_MCG) {
+            b0 = __ldg(x_ptr0);
+            b1 = __ldg(x_ptr0 + 4);
+            d0 = hf_fdot2(a0, b0, d0);
+            d0 = hf_fdot2(a2, b1, d0);
+            d2 = hf_fdot2(a1, b0, d2);
+            d2 = hf_fdot2(a3, b1, d2);
+        } else {
+            if (valid_b) {
+                b0 = __ldg(x_ptr0);
+                b1 = __ldg(x_ptr0 + 4);
+            }
+            mma_m16n8k16_m1_acc(d0, d2, a0, a1, a2, a3, b0, b1);
+        }
+#elif defined(__HIP_PLATFORM_AMD__)
         if (valid_b) {
             b0 = __ldg(x_ptr0);
             b1 = __ldg(x_ptr0 + 4);
         }
-#if defined(__HIP_PLATFORM_AMD__)
         mma_m16n8k16_m1_acc(d0, d2, a0, a1, a2, a3, b0, b1);
 #else
+        if (valid_b) {
+            b0 = __ldg(x_ptr0);
+            b1 = __ldg(x_ptr0 + 4);
+        }
         mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
 #endif
         tp_lane += kt_stride;
@@ -3188,12 +3226,22 @@ void launch_moe_decode_verify(
         moe_top8_and_rotate_routed_m1_kernel<<<dim3(4, 16), 128, 0, stream>>>(
             router_partials, x, moe.gate_suh, moe.up_suh,
             topk_ids, topk_weights, shared_scale, xrot_routed);
-        moe_gate_up_m1_routed_4bit_kernel<<<dim3(8, 4, 16), 128, 0, stream>>>(
-            topk_ids, xrot_routed, moe.gate_trellis, moe.up_trellis, partials_routed, moe.is_mcg);
+        if (moe.is_mcg) {
+            moe_gate_up_m1_routed_4bit_kernel<true><<<dim3(8, 4, 16), 128, 0, stream>>>(
+                topk_ids, xrot_routed, moe.gate_trellis, moe.up_trellis, partials_routed);
+        } else {
+            moe_gate_up_m1_routed_4bit_kernel<false><<<dim3(8, 4, 16), 128, 0, stream>>>(
+                topk_ids, xrot_routed, moe.gate_trellis, moe.up_trellis, partials_routed);
+        }
         moe_reduce_swiglu_routed_m1_kernel<<<dim3(4, 8), 32, 0, stream>>>(
             topk_ids, partials_routed, moe.gate_svh, moe.up_svh, moe.down_suh, interm_routed);
-        moe_down_m1_routed_4bit_kernel<<<dim3(32, 2, 8), 128, 0, stream>>>(
-            interm_routed, topk_ids, moe.down_trellis, down_partials, moe.is_mcg);
+        if (moe.is_mcg) {
+            moe_down_m1_routed_4bit_kernel<true><<<dim3(32, 2, 8), 128, 0, stream>>>(
+                interm_routed, topk_ids, moe.down_trellis, down_partials);
+        } else {
+            moe_down_m1_routed_4bit_kernel<false><<<dim3(32, 2, 8), 128, 0, stream>>>(
+                interm_routed, topk_ids, moe.down_trellis, down_partials);
+        }
 
         // Join shared expert & sum all 8 routed + shared into out_f32 (zero atomicAdd!)
         HF_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
