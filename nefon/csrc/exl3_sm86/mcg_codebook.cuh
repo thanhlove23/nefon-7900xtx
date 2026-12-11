@@ -50,8 +50,13 @@ __device__ __forceinline__ half2 decode_mcg_2(uint32_t w0, uint32_t w1) {
     uint32_t x1 = (w1 & 0xFFFFu) * EXL3_MCG_MULT;
     x0 = (x0 & EXL3_MCG_MASK) ^ EXL3_MCG_XOR;
     x1 = (x1 & EXL3_MCG_MASK) ^ EXL3_MCG_XOR;
+#if defined(__gfx1100__)
+    uint32_t lo = __builtin_amdgcn_perm(x1, x0, 0x05040100u);
+    uint32_t hi = __builtin_amdgcn_perm(x1, x0, 0x07060302u);
+#else
     uint32_t lo = __byte_perm(x0, x1, 0x5410u);
     uint32_t hi = __byte_perm(x0, x1, 0x7632u);
+#endif
     return __hadd2(*reinterpret_cast<const half2*>(&lo),
                    *reinterpret_cast<const half2*>(&hi));
 }
@@ -398,6 +403,64 @@ __device__ __forceinline__ void wht128_warp_f32(float& v0, float& v1, float& v2,
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
+
+// gfx11 WMMA builtins are used only in the HIP device pass. CMake also defines
+// NEFON_HIP_WMMA_GFX11 so the host pass selects the same kernel path.
+#if defined(NEFON_HIP_WMMA_GFX11) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
+#define NEFON_HIP_HAS_WMMA 1
+using wmma_hv_t = _Float16 __attribute__((ext_vector_type(16)));
+using wmma_fv8_t = float __attribute__((ext_vector_type(8)));
+using wmma_u32x8_t = uint32_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ wmma_hv_t ld_wmma_hv(const void* p, int /*hi*/) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    const uint4 b = *(reinterpret_cast<const uint4*>(p) + 1);
+    wmma_u32x8_t v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(wmma_hv_t, v);
+}
+
+__device__ __forceinline__ wmma_fv8_t wmma_f16_f32_16x16x16(
+    wmma_hv_t a, wmma_hv_t b, wmma_fv8_t c
+) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    // Keep LLVM from sinking WMMA into lane-divergent blocks.
+    wmma_fv8_t res = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+    asm volatile("" : "+v"(res));
+    return res;
+#else
+    (void)a;
+    (void)b;
+    return c;
+#endif
+}
+
+__device__ __forceinline__ int wmma_acc_row(int i, int hi) { return 2 * i + hi; }
+#else
+#define NEFON_HIP_HAS_WMMA 0
+#endif
+
+#if NEFON_HIP_HAS_WMMA
+// Repack the two eight-row register fragments into one 16-row WMMA operand.
+__device__ __forceinline__ wmma_hv_t mma_b8_to_wmma_hv(uint32_t b0, uint32_t b1, int lane) {
+    const int l16 = lane & 15;
+    const int base = (l16 & 7) << 2;
+    uint32_t m = (l16 < 8) ? 0xFFFFFFFFu : 0u;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(m));
+#endif
+    uint32_t r0 = __shfl(b0, base | 0, 32), r1 = __shfl(b0, base | 1, 32);
+    uint32_t r2 = __shfl(b0, base | 2, 32), r3 = __shfl(b0, base | 3, 32);
+    uint32_t r4 = __shfl(b1, base | 0, 32), r5 = __shfl(b1, base | 1, 32);
+    uint32_t r6 = __shfl(b1, base | 2, 32), r7 = __shfl(b1, base | 3, 32);
+    wmma_u32x8_t v = {
+        r0 & m, r1 & m, r2 & m, r3 & m,
+        r4 & m, r5 & m, r6 & m, r7 & m
+    };
+    return __builtin_bit_cast(wmma_hv_t, v);
+}
+#endif
 
 // RDNA3 (gfx1100, Wave32) exact equivalents for mma.sync.aligned and cp.async
 using hf_half2_t  = _Float16 __attribute__((ext_vector_type(2)));

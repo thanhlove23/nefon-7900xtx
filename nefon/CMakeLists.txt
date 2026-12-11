@@ -86,6 +86,9 @@ if(NEFON_USE_HIP)
     add_library(nefon_core STATIC ${NEFON_CORE_SOURCES})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
     target_compile_definitions(nefon_core PUBLIC __HIP_PLATFORM_AMD__=1 NEFON_ROCM=1)
+    if("${CMAKE_HIP_ARCHITECTURES}" STREQUAL "gfx1100")
+        target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX11=1)
+    endif()
     target_link_libraries(nefon_core PUBLIC
         hip::host
         roc::hipblas
@@ -138,4 +141,12 @@ if(BUILD_TESTING)
     add_executable(test_tool_call_params tests/test_tool_call_params.cpp)
     target_link_libraries(test_tool_call_params PRIVATE nefon_core)
     add_test(NAME tool_call_params COMMAND test_tool_call_params)
+
+    if(NEFON_USE_HIP)
+        target_compile_definitions(nefon_core PRIVATE NEFON_QSA_SELECTOR_TEST=1)
+        add_executable(test_qsa_top512_selector tests/test_qsa_top512_selector.cpp)
+        target_link_libraries(test_qsa_top512_selector PRIVATE nefon_core)
+        add_test(NAME qsa_top512_selector COMMAND test_qsa_top512_selector)
+        set_tests_properties(qsa_top512_selector PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 endif()
