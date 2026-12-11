@@ -1,4 +1,6 @@
 #include "http_server.hpp"
+
+#include <cstdlib>
 #define CPPHTTPLIB_TCP_NODELAY true
 #include "httplib.h"
 #include "json.hpp"
@@ -567,9 +569,24 @@ void OpenAiHttpServer::run() {
     svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
         size_t free_b = 0, tot_b = 0;
         cudaMemGetInfo(&free_b, &tot_b);
+        const char* dsa_env = std::getenv("HF_PHOTON_DSA");
+        const bool photon_dsa_enabled = engine_.has_photon() && dsa_env && std::atoi(dsa_env) != 0;
+        const char* comp_bias_env = std::getenv("HF_PHOTON_COMP_BIAS");
+        const double photon_comp_bias = comp_bias_env
+            ? std::strtod(comp_bias_env, nullptr)
+            : (photon_dsa_enabled ? 2.25 : 0.0);
         nlohmann::json j = {
             {"status", "ok"},
             {"engine", "hyperfold-3090"},
+#if defined(NEFON_ROCM)
+            {"native_backend", "rocm-hip"},
+#else
+            {"native_backend", "cuda"},
+#endif
+            {"prefill_profile", cfg_.prefill_profile},
+            {"photon_dsa_enabled", photon_dsa_enabled},
+            {"prefill_chunk", cfg_.prefill_chunk},
+            {"photon_comp_bias", photon_comp_bias},
             {"model_id", cfg_.model_id},
             {"busy", busy_.load()},
             {"requests", req_count_.load()},

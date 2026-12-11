@@ -17,6 +17,8 @@ struct ServerConfig {
     int default_max_tokens = 4096;
     int cap_max_tokens = 131072;
     int max_context_override = 0; // 0 = use engine_.total_context_capacity()
+    std::string prefill_profile = "legacy";
+    int prefill_chunk = 1024;
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).

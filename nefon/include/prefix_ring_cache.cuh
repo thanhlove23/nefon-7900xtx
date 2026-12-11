@@ -70,8 +70,8 @@ public:
     // Find the longest cached prefix strictly shorter than `total_len` (aligned to 2,048 tokens)
     // whose recurrent state AND entire chain of ancestor KV chunks are still intact in the ring.
     // Returns matched prefix length (0 if miss) and populates `out_hash`.
-    // Most exact tiles a leaf can remember (Stage 3b picks at most 36, lazy bursts add more).
-    static constexpr int MAX_LEAF_TILES = 64;
+    // DSA refresh budgets up to 108 tiles; keep room for later lazy bursts too.
+    static constexpr int MAX_LEAF_TILES = 256;
 
     // What a restored leaf knows about the prefix it was written for.
     struct LeafInfo {

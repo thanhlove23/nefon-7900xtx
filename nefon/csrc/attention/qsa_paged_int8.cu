@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace hf {
 
@@ -1343,10 +1344,14 @@ void qsa_gqa8_splitkv_attend_kernel(
     int M, int S_SPLITS, bool sparse,
     int vram_cap,
     const int8_t* __restrict__ t2_k, const int8_t* __restrict__ t2_v,
-    const half* __restrict__ t2_ks, const half* __restrict__ t2_vs
+    const half* __restrict__ t2_ks, const half* __restrict__ t2_vs,
+    const uint8_t* __restrict__ exact_blk_mask = nullptr,
+    const int32_t* __restrict__ d_lazy_max_blk = nullptr,
+    float comp_logit_bias = 0.0f
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int lazy_max_blk = (exact_blk_mask && d_lazy_max_blk && comp_logit_bias > 0.0f) ? *d_lazy_max_blk : 0;
     const int split = blockIdx.x;
     const int kvh   = blockIdx.y; // 0..1
     const int m     = blockIdx.z; // 0..M-1
@@ -1376,6 +1381,7 @@ void qsa_gqa8_splitkv_attend_kernel(
     __shared__ float s_ks[4][8];
     __shared__ float s_vs[4][8];
     __shared__ int   s_valid[4];
+    __shared__ float s_bias[4];
 
     auto process_tile4 = [&](int t0, int t1, int t2, int t3) {
         const int toks[4] = {t0, t1, t2, t3};
@@ -1392,9 +1398,15 @@ void qsa_gqa8_splitkv_attend_kernel(
                     const size_t sc_off = (static_cast<size_t>(eff) * 2 + kvh) * 8 + ll;
                     s_ks[lt][ll] = __half2float(__ldg((in_t2 ? t2_ks : k_scales) + sc_off));
                 }
-                if (ll == 0) s_valid[lt] = 1;
+                if (ll == 0) {
+                    s_valid[lt] = 1;
+                    const int blk = tok >> 2;
+                    s_bias[lt] = (blk < lazy_max_blk && exact_blk_mask[blk] == 0)
+                        ? comp_logit_bias : 0.0f;
+                }
             } else if (ll == 0) {
                 s_valid[lt] = 0;
+                s_bias[lt] = 0.0f;
             }
         } else {
             const int lt = (tid - 128) >> 5;
@@ -1426,6 +1438,7 @@ void qsa_gqa8_splitkv_attend_kernel(
                        + q4 * float(k1.x) + q5 * float(k1.y) + q6 * float(k1.z) + q7 * float(k1.w)) * ks;
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+            dot -= s_bias[t];
             const char4 v0 = *reinterpret_cast<const char4*>(&vw.x);
             const char4 v1 = *reinterpret_cast<const char4*>(&vw.y);
             if (dot > max_l) {
@@ -1873,9 +1886,13 @@ void qsa_gqa8_int8_attend_prefill_kernel(
     int vram_cap,
     const int8_t* __restrict__ t2_k, const int8_t* __restrict__ t2_v,
     const half* __restrict__ t2_ks, const half* __restrict__ t2_vs,
-    const int32_t* __restrict__ d_span_starts = nullptr
+    const int32_t* __restrict__ d_span_starts = nullptr,
+    const uint8_t* __restrict__ exact_blk_mask = nullptr,
+    const int32_t* __restrict__ d_lazy_max_blk = nullptr,
+    float comp_logit_bias = 0.0f
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
+    const int lazy_max_blk = (exact_blk_mask && d_lazy_max_blk && comp_logit_bias > 0.0f) ? *d_lazy_max_blk : 0;
     constexpr int TILE_T = 32;
     constexpr int K_STRIDE = 264; // 528 B (16B-aligned + bank-conflict-free)
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
@@ -1931,6 +1948,7 @@ void qsa_gqa8_int8_attend_prefill_kernel(
     __shared__ half  s_P_T[8][T_STRIDE];     // 544 B
     __shared__ float s_max[8];
     __shared__ float s_sum[8];
+    __shared__ float s_blk_bias[TILE_T];
     __shared__ float s_corr[8];
     __shared__ int   s_toks[TILE_T];         // Total = 21.3 KiB -> 4 CTAs/SM = 32 warps/SM!
 
@@ -1960,6 +1978,11 @@ void qsa_gqa8_int8_attend_prefill_kernel(
     const int q1_idx = q0_idx + 1;
 
     auto process_tile = [&](int n_valid) {
+        if (tid < n_valid) {
+            const int blk = s_toks[tid] >> 2;
+            s_blk_bias[tid] = (blk < lazy_max_blk && exact_blk_mask[blk] == 0)
+                ? comp_logit_bias : 0.0f;
+        }
         // 1. All 8 warps cooperatively dequantize 32 tokens of K (ONLY 4 tokens/warp!) -> s_kv.K[32][264]
         #pragma unroll
         for (int pass = 0; pass < 4; ++pass) {
@@ -2016,8 +2039,8 @@ void qsa_gqa8_int8_attend_prefill_kernel(
         // 3. 1-Pass 8-Warp Online Softmax (warp=q 0..7, lane=ti 0..31 -> 10 ns!)
         {
             const float val = (lane < n_valid)
-                ? ((s_S_part[0][lane][warp] + s_S_part[1][lane][warp]) +
-                   (s_S_part[2][lane][warp] + s_S_part[3][lane][warp]))
+                ? (((s_S_part[0][lane][warp] + s_S_part[1][lane][warp]) +
+                    (s_S_part[2][lane][warp] + s_S_part[3][lane][warp])) - s_blk_bias[lane])
                 : -1e30f;
             float tmax = val;
             #pragma unroll
@@ -2470,6 +2493,15 @@ void launch_qsa_forward(
         : (max_abs_pos >= ModelConfig::QSA_SPARSE_THRESHOLD);
     int32_t* sel_blks = nullptr;
     int32_t* sel_cnts = nullptr;
+    static const float photon_comp_bias = []() {
+        const char* s = std::getenv("HF_PHOTON_COMP_BIAS");
+        if (s != nullptr) return static_cast<float>(std::atof(s));
+        const char* dsa = std::getenv("HF_PHOTON_DSA");
+        return (dsa != nullptr && std::atoi(dsa) != 0) ? 2.25f : 0.0f;
+    }();
+    const float eff_comp_bias = (photon_comp_bias > 0.0f && !coarse_8x &&
+                                 kv.d_exact_blk_mask != nullptr && kv.d_lazy_max_blk != nullptr)
+        ? photon_comp_bias : 0.0f;
 
     if (use_sparse) {
         const int score_stride = (d_past_len != nullptr) ? vram_blocks : (max_end_pos >> 2);
@@ -2577,7 +2609,8 @@ void launch_qsa_forward(
                 q_f32, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
                 sel_blks, sel_cnts, p_max, p_sum, p_acc,
                 past_len, d_past_len, M, S_SPLITS, true,
-                kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l);
+                kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l,
+                kv.d_exact_blk_mask, kv.d_lazy_max_blk, eff_comp_bias);
             qsa_gqa8_splitkv_merge_gate_wht_kernel<<<dim3(M, 16), 256, 0, stream>>>(
                 p_max, p_sum, p_acc, gate_f16, qsa.o_proj.suh, attn_f16, M, S_SPLITS);
         } else {
@@ -2605,7 +2638,8 @@ void launch_qsa_forward(
             qsa_gqa8_int8_attend_prefill_kernel<<<dim3(M, 2), 256, 0, stream>>>(
                 q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
                 sel_blks, sel_cnts, attn_f16, past_len, M, use_sparse,
-                query_stride, kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, d_span_starts);
+                query_stride, kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, d_span_starts,
+                kv.d_exact_blk_mask, kv.d_lazy_max_blk, eff_comp_bias);
         }
         launch_exl3_linear(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
     }

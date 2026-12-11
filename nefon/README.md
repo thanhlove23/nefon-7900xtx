@@ -147,6 +147,14 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--photon <path.hfp>` | *(off)* | Optional long-context prefill adapter (`.hfp`) |
 | `--photon-mode-b` | *(off)* | Enable compressed KV compaction mode when `--photon` is loaded |
 | `--photon-threshold <tok>` | `16384` | Uncached token threshold to trigger PHOTON compression |
+| `--prefill-profile <profile>` | *(legacy behavior)* | Select `default`, `lossless`, `photon-dsa`, or `photon-dsa-fast`; see below |
+| `--photon-dsa` / `--no-photon-dsa` | *(profile or environment)* | Explicitly enable or disable PHOTON-DSA v2 |
+| `--photon-dsa-min-tail <tok>` | `12288` under DSA profiles | Exact contiguous tail length (`>= 0`) |
+| `--photon-dsa-budget <tiles>` | `108` balanced / `72` fast | Cold-prefill exact-tile budget (`>= 0`) |
+| `--photon-dsa-turn-budget <tiles>` | `108` balanced / `72` fast | Warm-turn exact-tile budget (`>= 0`) |
+| `--photon-dsa-max-coh <N>` | `3` balanced / `2` fast | Maximum coherent exact segments (`>= 1`) |
+| `--photon-comp-bias <float>` | `2.25` balanced / `2.0` fast | QSA trust margin for compressed KV blocks; finite and non-negative |
+| `--photon-dsa-debug` | *(off)* | Log PHOTON-DSA selection and warm-turn diagnostics |
 | `--mtp` | *(off)* | Enable built-in checkpoint MTP layer for speculative decoding |
 | `--lm-head-lora <dir>` | *(off)* | Optional PEFT LoRA targeting `lm_head` (`adapter_model.safetensors`) |
 | `--cap-max-tokens <tok>` | `131072` | Server upper clamp for request `max_tokens` |
@@ -154,6 +162,34 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--no-prefix-ring` | *(enabled)* | Disable the 24 GiB host-DRAM prefix cache ring |
 | `--vram-kv-cap <tok>` | `0` (auto) | Optional override for the VRAM KV token cap |
 | `--max-context <tok>` | `0` (auto) | Optional override for reported/enforced max context length |
+
+## PHOTON-DSA v2 Profiles (ROCm)
+
+Omitting `--prefill-profile` preserves the existing behavior. `default` uses legacy PHOTON when an adapter is loaded. `lossless` always uses native exact prefill, even when the command supplies an adapter. The experimental `photon-dsa` and `photon-dsa-fast` profiles require a valid `--photon <path.hfp>` adapter in Mode A.
+
+On the RX 7900 XTX, a three-document smoke test at roughly 74K tokens recovered 2 of 9 verbatim lines with `photon-dsa` and 1 of 9 with `photon-dsa-fast`. Legacy PHOTON recovered 0 of 9 and native exact prefill recovered 9 of 9. In a separate 33K multi-turn test, `photon-dsa` passed the tool argument checks and restored 32,768 cached tokens, then recalled 2 of 3 final passkeys versus 3 of 3 for legacy PHOTON.
+
+| Profile | DSA | Tail | Cold / warm tile budgets | Max coherence | QSA bias |
+| :--- | :---: | ---: | :---: | ---: | ---: |
+| `default` | off | — | — | — | `0` |
+| `lossless` | off; PHOTON bypassed | — | — | — | `0` |
+| `photon-dsa` | on | `12288` | `108 / 108` | `3` | `2.25` |
+| `photon-dsa-fast` | on | `12288` | `72 / 72` | `2` | `2.0` |
+
+DSA profiles set `HF_PHOTON_DSA`, `HF_PHOTON_DSA_MIN_TAIL`, `HF_PHOTON_DSA_BUDGET`, `HF_PHOTON_DSA_TURN_BUDGET`, `HF_PHOTON_DSA_MAX_COH`, and `HF_PHOTON_COMP_BIAS` before engine initialization. The `default` and `lossless` profiles set DSA and bias to `0`. `--photon-dsa-debug` sets `HF_PHOTON_DSA_DEBUG`. Explicit individual CLI flags override a selected profile. With no profile, inherited environment values remain in effect. Any effective DSA setting requires an adapter in Mode A. `--no-photon-dsa` also clears the QSA bias to `0`; an explicit `--photon-comp-bias` overrides that value.
+
+All profiles retain the existing 1024-token prefill scratch setting. Chunk resizing is not exposed because the PHOTON Mode A coarse window has a 1020-token work size and relies on scratch sized for the existing limit. `/health` reports `prefill_profile`, `photon_dsa_enabled`, `prefill_chunk`, `photon_comp_bias`, and `native_backend`.
+
+Example launch and health check:
+
+```bash
+./build/nefon-serve \
+  --model ./models/qwen4-35b-a3b-exl3 \
+  --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
+  --prefill-profile photon-dsa \
+  --host 127.0.0.1 --port 8902
+curl -s http://127.0.0.1:8902/health
+```
 
 ## API Endpoints
 
