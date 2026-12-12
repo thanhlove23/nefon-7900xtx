@@ -59,37 +59,88 @@
 | **디코드 — 한국어 5줄 요약** | 짧은 ctx (`48` in / `160` out), `T=0`, `thinking=off` | **122.8 tok/s** *(LoRA ON: 115.5)* |
 | **디코드 — 롱 컨텍스트** | 실사용 `pi` 코딩 세션 (`45.6K` / `137K` ctx) | **105.3 / 55–83 tok/s** |
 
-### 품질 검증 (BF16 원본 32K KLD & CRUXEval-O 200)
-- **BF16 32K 기준 KLD** (`ctx=4096 × 16청크 = 32,752토큰`, 전체 248,320 vocab, INT8 KV + Q8 PLE):
-  - **Mean KLD**: `0.001065` | **Median**: `0.000000` | **P95**: `0.000482` | **P99**: `0.028892`
-  - **Same Top-1**: **`99.707%`** | **PPL**: `1.062194` (BF16 원본 `1.061757`, `Delta PPL = +0.000437`)
-- **CRUXEval-O 200** (`--mtp --lm-head-lora`):
-  - 비추론 `T=0.0`: **60.50%** (121/200, 평균 35.7 tok)
-  - 비추론 권장 (`T=0.7, top_p=0.80, top_k=20, pp=1.5`): **62.00%** (124/200, 평균 35.5 tok)
-  - 추론 권장 (`T=1.0, top_p=0.95, top_k=20, thinking=on`): **95.50%** (**191/200**, 평균 212.2 tok, 중앙값 98.0 tok, 총 **5.85분**)
+### 품질 검증 (동일 HF BF16 기준 KLD 비교 & CRUXEval-O)
+
+**1. HF BF16 원본 대비 품질 비교** *(동일 4×512 윈도우 = 2,044토큰, 전체 248K vocab, `KL(ref || cand)`, BF16 기준 PPL `3.657`)*
+
+| 모델 | 양자화 / 포맷 | 평균 KLD | P95 KLD | PPL | Top-1 일치율 |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Unsloth `UD-Q8_K_XL`** | GGUF Q8 (~36 GB+) | 0.0404 | 0.0881 | 3.667 | 95.89% |
+| **`janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3`** *(신규)* | EXL3 4.75 bpw (`mul1`) | **0.0457** | **0.1395** | **3.679** | **95.16%** |
+| **`Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB`** *(기존)* | EXL3 4.24 bpw (`mcg`) | 0.0546 | 0.1651 | 3.677 | 94.52% |
+| **GSQ-RCO `IQ3_XXS`** | GGUF IQ3_XXS | 0.1320 | 0.4970 | 3.525 | 90.46% |
+
+*(참고: `Mia-AiLab` 4.24 bpw의 `bf16_ref_32k.kld` 32,752토큰 INT8 KV + Q8 PLE 기준은 Mean KLD `0.001065`, P95 `0.000482`, Top-1 `99.707%`, PPL `1.0622` vs BF16 `1.0618`)*
+
+**2. CRUXEval-O 벤치마크**
+- **`janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3`** (하이브리드 롤링 KV):
+  - 비추론 `T=0.0` (800문항): **63.25%** (506/800)
+  - 비추론 권장 (200문항): **66.50%** (133/200)
+  - 추론 권장 (200문항): **95.00%** (190/200)
+- **`Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB`** (`--mtp --lm-head-lora`):
+  - 비추론 `T=0.0` (200문항): **60.50%** (121/200)
+  - 비추론 권장 (200문항): **62.00%** (124/200)
+  - 추론 권장 (200문항): **95.50%** (191/200, 총 5.85분)
 
 ---
 
 ## 설치 및 실행 (Linux x86_64 + ROCm)
 
+### 1단계: 저장소 클론 및 모델 다운로드
+
 ```bash
 git clone https://github.com/thanhlove23/nefon-7900xtx.git
 cd nefon-7900xtx/nefon
 
-# 1. 모델 & (선택) 한국어 LoRA / PHOTON 어댑터 다운로드
+# 모델 선택 다운로드 (둘 중 하나 또는 둘 다)
+# (A) 신규 추천: MACaQ-R-EXL3 (4.75 bpw, 하이브리드 롤링 KV 262K 추천)
+hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 \
+  --local-dir ./models/Qwen4-35B-A3B-MACaQ-R-EXL3
+
+# (B) 기존 24GB 모델: EXL3-24GB (4.24 bpw, 표준 Prefix Ring 218K 추천)
 hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB \
   --local-dir ./models/Qwen4-35B-A3B-EXL3-24GB
-hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA \
-  --local-dir ./models/Qwen4-35B-A3B-Multilingual-Fix-LoRA
+
+# (선택) PHOTON v3 어댑터 (하이브리드 롤링 KV 및 8x 프리필 가속에 필요)
 hf download catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold \
   photon_qwen4_adapter_v3.hfp \
   --local-dir ./models/nefon-adapters
 
-# 2. 빌드 (RX 7900 XTX / gfx1100)
+# (선택) 다국어/한국어 보정 LoRA
+hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA \
+  --local-dir ./models/Qwen4-35B-A3B-Multilingual-Fix-LoRA
+```
+
+### 2단계: 빌드 (RX 7900 XTX / `gfx1100`)
+
+```bash
 ROCM_PATH=/opt/rocm cmake -B build -DCMAKE_BUILD_TYPE=Release -DNEFON_USE_HIP=ON -DNEFON_HIP_ARCH=gfx1100
 cmake --build build --target nefon-serve -j$(nproc)
+```
 
-# 3. 실행 (LoRA/PHOTON이 필요 없으면 해당 플래그만 제외)
+### 3단계: 실행 (용도별 2가지 모드)
+
+#### A. 하이브리드 롤링 KV 모드 (`MACaQ-R-EXL3` / 262K 문맥 / 64K 원본 Tail)
+- 최근 64K 토큰은 원본 정밀도로 유지하고 오래된 KV는 VRAM에서 8:1 압축합니다. (24 GiB Prefix Ring 대신 직전 프롬프트 1건 RAM 체크포인트 사용)
+
+```bash
+./build/nefon-serve \
+  --model ./models/Qwen4-35B-A3B-MACaQ-R-EXL3 \
+  --model-id qwen4-35b-a3b-macaq-r-exl3 \
+  --mtp \
+  --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
+  --photon-mode-b \
+  --photon-rolling-kv \
+  --rolling-kv-tail 65536 \
+  --vram-arena-mib 22528 \
+  --max-context 262144 \
+  --host 127.0.0.1 --port 8902
+```
+
+#### B. 표준 모드 (`EXL3-24GB` / 24 GiB Prefix Ring 멀티세션 캐시)
+- 여러 대화·에이전트 탭을 오갈 때 24 GiB Prefix Ring 프롬프트 캐시가 필요하면 `--photon-rolling-kv` 없이 실행합니다.
+
+```bash
 ./build/nefon-serve \
   --model ./models/Qwen4-35B-A3B-EXL3-24GB \
   --model-id Qwen4-35B-A3B-EXL3-24GB \

@@ -35,29 +35,63 @@ Native **AMD ROCm / HIP (`gfx1100`, RDNA3)** port and kernel optimization of `ne
 
 *Test environment: AMD Radeon RX 7900 XTX (24 GB, stock), Intel Core i9-14900KF, 94 GiB RAM, ROCm 10.1 / Clang 24, `--mtp --vram-arena-mib 21504` (219,392 max context, 24 GiB Prefix Ring ON, on-the-fly Q8 PLE).*
 
-### Quality Verification (BF16 32K KLD & CRUXEval-O 200)
+### Quality Comparison (Official HF BF16 Reference KLD & CRUXEval-O)
 
-- **BF16-anchored 32K KLD** (`ctx=4096 × 16 chunks = 32,752 tokens`, full 248,320 vocab, INT8 KV + Q8 PLE):
-  - **Mean KLD**: `0.001065` | **Median**: `0.000000` | **P95**: `0.000482` | **P99**: `0.028892`
-  - **Same Top-1**: **`99.707%`** | **PPL**: `1.062194` (BF16 base `1.061757`, `Delta PPL = +0.000437`)
-- **CRUXEval-O 200** (`--mtp --lm-head-lora`):
-  - Non-thinking `T=0.0`: **60.50%** (121/200, avg 35.7 tok)
-  - Non-thinking recommended (`T=0.7, top_p=0.80, top_k=20, pp=1.5`): **62.00%** (124/200, avg 35.5 tok)
-  - Thinking recommended (`T=1.0, top_p=0.95, top_k=20, thinking=on`): **95.50%** (**191/200**, avg 212.2 tok, median 98.0 tok, 5.85 min total)
+**1. KLD / PPL / Top-1 vs Official HF BF16** *(identical 4×512 windows = 2,044 scored tokens, full 248K vocab, `KL(ref || cand)`, BF16 reference PPL `3.657`)*
+
+| Model | Quant / Format | Mean KLD | P95 KLD | PPL | Top-1 Agreement |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Unsloth `UD-Q8_K_XL`** | GGUF Q8 (~36 GB+) | 0.0404 | 0.0881 | 3.667 | 95.89% |
+| **`janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3`** *(new)* | EXL3 4.75 bpw (`mul1`) | **0.0457** | **0.1395** | **3.679** | **95.16%** |
+| **`Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB`** *(base)* | EXL3 4.24 bpw (`mcg`) | 0.0546 | 0.1651 | 3.677 | 94.52% |
+| **GSQ-RCO `IQ3_XXS`** | GGUF IQ3_XXS | 0.1320 | 0.4970 | 3.525 | 90.46% |
+
+*(32K `bf16_ref_32k.kld` INT8 KV + Q8 PLE check on `Mia-AiLab` 4.24 bpw: Mean KLD `0.001065`, P95 `0.000482`, Top-1 `99.707%`, PPL `1.0622` vs BF16 `1.0618`.)*
+
+**2. CRUXEval-O**
+- **`janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3`** (Hybrid Rolling KV):
+  - Non-thinking `T=0.0` (800 items): **63.25%** (506/800)
+  - Non-thinking recommended (200 items): **66.50%** (133/200)
+  - Thinking recommended (200 items): **95.00%** (190/200)
+- **`Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB`** (`--mtp --lm-head-lora`, 200 items):
+  - Non-thinking `T=0.0`: **60.50%** (121/200) | Non-thinking rec: **62.00%** (124/200) | Thinking rec: **95.50%** (191/200, 5.85 min)
 
 ### Quick Start (AMD RX 7900 XTX / ROCm)
 
 ```bash
 cd nefon
+
+# 1. Download model (Option A: 4.75 bpw MACaQ-R-EXL3, or Option B: 4.24 bpw EXL3-24GB)
+hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 --local-dir ./models/Qwen4-35B-A3B-MACaQ-R-EXL3
 hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB --local-dir ./models/Qwen4-35B-A3B-EXL3-24GB
 
+# Optional: PHOTON v3 adapter (needed for Hybrid Rolling KV & 8x prefill) + Multilingual LoRA
+hf download catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold photon_qwen4_adapter_v3.hfp --local-dir ./models/nefon-adapters
+hf download LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA --local-dir ./models/Qwen4-35B-A3B-Multilingual-Fix-LoRA
+
+# 2. Build (gfx1100)
 ROCM_PATH=/opt/rocm cmake -B build -DCMAKE_BUILD_TYPE=Release -DNEFON_USE_HIP=ON -DNEFON_HIP_ARCH=gfx1100
 cmake --build build --target nefon-serve -j$(nproc)
 
+# 3A. Run — Hybrid Rolling KV (262K ctx / 64K exact tail, single host checkpoint; disables 24 GiB Prefix Ring)
+./build/nefon-serve \
+  --model ./models/Qwen4-35B-A3B-MACaQ-R-EXL3 \
+  --model-id qwen4-35b-a3b-macaq-r-exl3 \
+  --mtp \
+  --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
+  --photon-mode-b \
+  --photon-rolling-kv \
+  --rolling-kv-tail 65536 \
+  --vram-arena-mib 22528 \
+  --max-context 262144 \
+  --host 127.0.0.1 --port 8902
+
+# 3B. Run — Standard KV (24 GiB multi-session Prefix Ring cache)
 ./build/nefon-serve \
   --model ./models/Qwen4-35B-A3B-EXL3-24GB \
   --model-id Qwen4-35B-A3B-EXL3-24GB \
   --mtp \
+  --lm-head-lora ./models/Qwen4-35B-A3B-Multilingual-Fix-LoRA \
   --vram-arena-mib 21504 \
   --host 127.0.0.1 --port 8902
 ```
