@@ -34,8 +34,11 @@
 
 ## 추천 모델
 
-- **메인 모델**: [Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB)
-  - 평균 **4.24 bpw** (`mcg` 코드북): `lm_head`, GDN/QSA 어텐션, `shared_expert` 전부 **8 bpw** 유지 / 라우팅 MoE 4 bpw / MTP 3 bpw
+- **메인 모델 (24 GB 전용 EXL3)**:
+  - [Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB)
+    - 평균 **4.24 bpw** (`mcg` 코드북): `lm_head`, GDN/QSA 어텐션, `shared_expert` 전부 **8 bpw** 유지 / 라우팅 MoE 4 bpw / MTP 3 bpw
+  - [janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3)
+    - 평균 **4.75 bpw** (`4.68` 타깃, `mul1` 코드북): 4/5/6/8 bpw 혼합 비트, `head_bits: 8`, `mtp_bits: 5` — `--vram-arena-mib 22528` + **하이브리드 롤링 KV** 조합으로 **262K 문맥** 운용에 최적
 - **(선택) 다국어/한국어 보정 LoRA**: [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) (`r=37`, 17.7 MiB)
 - **(선택) PHOTON v3 어댑터**: [catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold) (`photon_qwen4_adapter_v3.hfp`, 112.5 MiB)
 
@@ -120,12 +123,15 @@ cmake --build build --target nefon-serve -j$(nproc)
 | `--lm-head-lora <dir>` | *(꺼짐)* | `lm_head` 타깃 PEFT LoRA 로드 (`adapter_model.safetensors`) |
 | `--cap-max-tokens <tok>` | `131072` | 요청 `max_tokens`의 서버 최대 허용 상한 |
 
-### 3. 하이브리드 모드 실행 예시 (262K 문맥 / 64K 원본 Tail)
+### 3. 하이브리드 모드 실행 예시 (262K 문맥 / 64K 원본 Tail — `MACaQ-R-EXL3`)
 
 ```bash
+hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 \
+  --local-dir ./models/Qwen4-35B-A3B-MACaQ-R-EXL3
+
 ./build/nefon-serve \
-  --model ./models/Qwen4-35B-A3B-EXL3-24GB \
-  --model-id Qwen4-35B-A3B-EXL3-24GB \
+  --model ./models/Qwen4-35B-A3B-MACaQ-R-EXL3 \
+  --model-id qwen4-35b-a3b-macaq-r-exl3 \
   --mtp \
   --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
   --photon-mode-b \

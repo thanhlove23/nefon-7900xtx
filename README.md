@@ -8,7 +8,9 @@ Native **AMD ROCm / HIP (`gfx1100`, RDNA3)** port and kernel optimization of `ne
 
 ## RX 7900 XTX (24 GB, ROCm 10.1 / Clang 24) Highlights & Benchmarks
 
-- **Dedicated Model (`Qwen4-35B-A3B EXL3` only)**: [Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB) (`4.24 bpw` avg, `mcg` codebook: 8-bpw attn/`lm_head`/shared, 4-bpw routed MoE, 3-bpw `--mtp`)
+- **Dedicated Models (`Qwen4-35B-A3B EXL3` only)**:
+  - [Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB) (`4.24 bpw` avg, `mcg` codebook: 8-bpw attn/`lm_head`/shared, 4-bpw routed MoE, 3-bpw `--mtp`)
+  - [janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3) (`4.75 bpw` avg / `4.68` target, `mul1` codebook: mixed 4/5/6/8-bpw, `head_bits: 8`, `mtp_bits: 5` — ideal with `--vram-arena-mib 22528` + Hybrid Rolling KV for **262K** context)
 - **RDNA3 Native Optimizations**:
   - Direct LDS → `16×16×16` WMMA prefill GEMM (**2.28×** speedup: `960 → 2,185–2,199 tok/s` cold uncached prefill)
   - `v_dot2_f32_f16` (`fdot2`) for `M=1` decode & `M<=4` speculative verify + compile-time `M_MODE`/`M_LE_4` templates
@@ -79,12 +81,14 @@ The **PHOTON Mode B Rolling Hybrid** path (`--photon <path.hfp> --photon-mode-b 
 | `--lm-head-lora <dir>` | *(off)* | Optional PEFT LoRA targeting `lm_head` (`adapter_model.safetensors`) |
 | `--cap-max-tokens <tok>` | `131072` | Server upper clamp for request `max_tokens` |
 
-Example launch for **262K Hybrid Rolling KV** (`--vram-arena-mib 22528`, 64K exact tail):
+Example launch for **262K Hybrid Rolling KV** (`--vram-arena-mib 22528`, 64K exact tail, e.g. with [janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3)):
 
 ```bash
+hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 --local-dir ./models/Qwen4-35B-A3B-MACaQ-R-EXL3
+
 ./build/nefon-serve \
-  --model ./models/Qwen4-35B-A3B-EXL3-24GB \
-  --model-id Qwen4-35B-A3B-EXL3-24GB \
+  --model ./models/Qwen4-35B-A3B-MACaQ-R-EXL3 \
+  --model-id qwen4-35b-a3b-macaq-r-exl3 \
   --mtp \
   --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
   --photon-mode-b \

@@ -34,9 +34,13 @@ Model: [Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB](https://huggingface.co/Mia-AiLab/Qwen
 ### Build & Run on AMD RX 7900 XTX (ROCm)
 
 ```bash
-# 1. Download dedicated Qwen4-35B-A3B EXL3 model (4.24 bpw mcg + built-in MTP)
+# 1. Download dedicated Qwen4-35B-A3B EXL3 model
+#    Option A: 4.24 bpw mcg + built-in MTP
 hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB \
   --local-dir ./models/Qwen4-35B-A3B-EXL3-24GB
+#    Option B: 4.75 bpw MACaQ-R mixed 4/5/6/8-bpw mul1 + 5-bpw MTP (great with --photon-rolling-kv)
+# hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 \
+#   --local-dir ./models/Qwen4-35B-A3B-MACaQ-R-EXL3
 
 # 2. Build (gfx1100 default when NEFON_USE_HIP=ON)
 ROCM_PATH=/opt/rocm cmake -B build -DCMAKE_BUILD_TYPE=Release -DNEFON_USE_HIP=ON -DNEFON_HIP_ARCH=gfx1100
