@@ -12,7 +12,7 @@
 
 1. **24 GB GPU 한 장에서 기본 204K~218K 컨텍스트 (최대 1M / 하이브리드 262K 확장)**
    - Qwen4 QSA 10개 레이어 전용 **Paged INT8 KV 캐시 + Sparse Block Indexer**를 사용해 남는 VRAM ~2.3 GiB만으로 200K+ 컨텍스트를 확보합니다.
-   - **하이브리드 롤링 KV 모드 (`--photon --photon-mode-b --photon-rolling-kv`)**: 최근 대화/코드 구간(`--rolling-kv-tail`, 기본 **65,536 토큰**)은 100% 원본 정밀도로 유지하고, 그보다 오래된 문맥은 VRAM 안에서 **8:1 압축 슬롯**으로 자동 말아 넣어 `--tier2-kv`나 24 GiB Prefix Ring 없이도 **262K 문맥**을 안정적으로 유지합니다.
+   - **하이브리드 롤링 KV 모드 (`--photon --photon-mode-b --photon-rolling-kv`)**: 최근 대화/코드 구간(`--rolling-kv-tail`, 기본 **65,536 토큰**)은 100% 원본 정밀도로 유지하고, 그보다 오래된 문맥은 VRAM 안에서 **8:1 압축 슬롯**으로 자동 말아 넣어 `--tier2-kv` 없이도 **262K 문맥**을 안정적으로 유지합니다. *(단, 하이브리드 롤링 KV를 켜면 24 GiB Prefix Ring 캐시는 비활성화되며 직전 프롬프트 1건 체크포인트만 사용합니다. Prefix Ring 멀티세션 캐시를 쓰려면 `--photon-rolling-kv` 없이 기존 KV 캐시 모드를 사용하세요.)*
    - 필요 시 `--tier2-kv` (호스트 RAM 20 GiB 스필오버) 또는 `--photon --photon-mode-b` (전체 8× 압축, 최대 1M)도 선택 가능합니다.
 2. **멀티세션에서도 안 깨지는 24 GiB `Prefix Ring` 프롬프트 캐시**
    - VRAM을 전혀 쓰지 않고 호스트 2MB HugePage RAM 24 GiB에 **최대 149만 토큰 분량의 QSA KV 청크 + GDN 순환 상태 스냅샷**을 BLAKE3 해시로 보관합니다.
@@ -105,9 +105,9 @@ cmake --build build --target nefon-serve -j$(nproc)
 - **학습 기반 하이브리드 (`--photon <경로> --photon-mode-b --photon-rolling-kv`)**:
   - 오래된 프롬프트는 PHOTON Mode B로 `8:1` 압축해 VRAM에 넣고, 최근 `--rolling-kv-tail` (기본 **65,536 토큰**) 구간은 일반 프리필(원본 정밀도)로 유지합니다.
   - 대화가 길어져 tail 밖으로 밀려난 KV는 `2,048`토큰 단위로 `256`슬롯 압축 청크로 말아 넣습니다.
-  - 이 모드에서는 **24 GiB Prefix Ring 대신 직전 프롬프트 1건의 압축 KV + 모델 상태를 RAM에 체크포인트로 보관**해, RAM 부담을 크게 줄이면서도 동일 접두사 후속 요청을 수십 ms 만에 이어서 처리합니다 (`--no-prefix-ring` 시 체크포인트도 비활성화).
+  - **24 GiB Prefix Ring과 동시 사용 불가**: 하이브리드 롤링 KV를 켜면 **24 GiB Prefix Ring 프롬프트 캐시는 비활성화**됩니다. 대신 **직전 프롬프트 1건의 압축 KV + 모델 상태만 RAM 체크포인트로 보관**해 동일 접두사 후속 요청을 수십 ms 만에 이어서 처리합니다 (`--no-prefix-ring` 시 체크포인트도 비활성화). 멀티세션 Prefix Ring 캐시가 필요할 때는 `--photon-rolling-kv`를 끄고 기존 KV 캐시 모드를 사용하세요.
 - **롤링 전용 모드 (`--photon-rolling-kv` 단독 사용, `--photon` 미사용)**:
-  - `.hfp` 어댑터 없이 일반 프리필만 수행한 뒤, tail을 넘어간 오래된 KV만 Mode B 평균 풀링으로 8:1 압축합니다. (24 GiB Prefix Ring의 정확한 스냅샷과 함께 사용 가능, 단 `--photon-mode-b`/`--tier2-kv`/`--dfly2`와 동시 사용 불가)
+  - `.hfp` 어댑터 없이 일반 프리필만 수행한 뒤, tail을 넘어간 오래된 KV만 Mode B 평균 풀링으로 8:1 압축합니다 (`--photon-mode-b`/`--tier2-kv`/`--dfly2`와 동시 사용 불가).
 
 ### 2. 새로 추가된 주요 CLI 옵션
 
