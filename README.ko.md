@@ -10,9 +10,10 @@
 
 ## 핵심 특화 기능
 
-1. **24 GB GPU 한 장에서 기본 204K~218K 컨텍스트 (최대 1M 확장)**
+1. **24 GB GPU 한 장에서 기본 204K~218K 컨텍스트 (최대 1M / 하이브리드 262K 확장)**
    - Qwen4 QSA 10개 레이어 전용 **Paged INT8 KV 캐시 + Sparse Block Indexer**를 사용해 남는 VRAM ~2.3 GiB만으로 200K+ 컨텍스트를 확보합니다.
-   - 필요 시 `--tier2-kv` (호스트 RAM 20 GiB 스필오버) 또는 `--photon --photon-mode-b` (8× 압축 KV, 최대 1M)로 확장 가능합니다.
+   - **하이브리드 롤링 KV 모드 (`--photon --photon-mode-b --photon-rolling-kv`)**: 최근 대화/코드 구간(`--rolling-kv-tail`, 기본 **65,536 토큰**)은 100% 원본 정밀도로 유지하고, 그보다 오래된 문맥은 VRAM 안에서 **8:1 압축 슬롯**으로 자동 말아 넣어 `--tier2-kv`나 24 GiB Prefix Ring 없이도 **262K 문맥**을 안정적으로 유지합니다.
+   - 필요 시 `--tier2-kv` (호스트 RAM 20 GiB 스필오버) 또는 `--photon --photon-mode-b` (전체 8× 압축, 최대 1M)도 선택 가능합니다.
 2. **멀티세션에서도 안 깨지는 24 GiB `Prefix Ring` 프롬프트 캐시**
    - VRAM을 전혀 쓰지 않고 호스트 2MB HugePage RAM 24 GiB에 **최대 149만 토큰 분량의 QSA KV 청크 + GDN 순환 상태 스냅샷**을 BLAKE3 해시로 보관합니다.
    - `pi`, Claude Code 등 코딩 에이전트에서 여러 탭·서브에이전트를 오가도 캐시가 유지되며, OpenAI 표준 `usage.prompt_tokens_details.cached_tokens`를 반환합니다.
@@ -25,6 +26,9 @@
    - 248K 전체 다국어 어휘를 쓰는 공식 MTP 드래프트 루프 전체를 `hipGraph` 1회 런치로 실행해 코드(**152 tok/s**)와 한국어(**122 tok/s**) 모두 고속 가속합니다.
    - `lm_head` 타깃 PEFT LoRA([Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA), 17.7 MiB)를 재양자화 없이 `--lm-head-lora` 옵션 한 줄로 런타임 적용합니다.
    - 딥 추론(`xhigh`) 시 32K에서 끊기지 않도록 기본 출력 상한을 **131,072 토큰** (`--cap-max-tokens`)으로 확장했습니다.
+6. **MACaQ / 혼합 비트 EXL3 지원 및 Pi 도구 스키마 자동 보정**
+   - MACaQ-R 및 혼합 비트 EXL3(`mul1`/`mcg`, `PLE_K8`) 가중치를 지원하며, RDNA3 WMMA 기반 GDN/QSA 프리필 커널과 실험적 **PHOTON-DSA v2** 프로파일(`--prefill-profile`)을 제공합니다.
+   - `pi` 코딩 에이전트의 `edit` 도구 호출 시 누락된 `edits` 배열이나 `old_text`/`new_text` 변형 인자를 서버 측에서 안전하게 보정합니다.
 
 ---
 
@@ -90,6 +94,45 @@ cmake --build build --target nefon-serve -j$(nproc)
   --lm-head-lora ./models/Qwen4-35B-A3B-Multilingual-Fix-LoRA \
   --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
   --vram-arena-mib 21504 \
+  --host 127.0.0.1 --port 8902
+```
+
+---
+
+## 하이브리드 롤링 KV 모드 & 신규 옵션 안내
+
+### 1. 하이브리드 롤링 KV 모드 동작 방식
+- **학습 기반 하이브리드 (`--photon <경로> --photon-mode-b --photon-rolling-kv`)**:
+  - 오래된 프롬프트는 PHOTON Mode B로 `8:1` 압축해 VRAM에 넣고, 최근 `--rolling-kv-tail` (기본 **65,536 토큰**) 구간은 일반 프리필(원본 정밀도)로 유지합니다.
+  - 대화가 길어져 tail 밖으로 밀려난 KV는 `2,048`토큰 단위로 `256`슬롯 압축 청크로 말아 넣습니다.
+  - 이 모드에서는 **24 GiB Prefix Ring 대신 직전 프롬프트 1건의 압축 KV + 모델 상태를 RAM에 체크포인트로 보관**해, RAM 부담을 크게 줄이면서도 동일 접두사 후속 요청을 수십 ms 만에 이어서 처리합니다 (`--no-prefix-ring` 시 체크포인트도 비활성화).
+- **롤링 전용 모드 (`--photon-rolling-kv` 단독 사용, `--photon` 미사용)**:
+  - `.hfp` 어댑터 없이 일반 프리필만 수행한 뒤, tail을 넘어간 오래된 KV만 Mode B 평균 풀링으로 8:1 압축합니다. (24 GiB Prefix Ring의 정확한 스냅샷과 함께 사용 가능, 단 `--photon-mode-b`/`--tier2-kv`/`--dfly2`와 동시 사용 불가)
+
+### 2. 새로 추가된 주요 CLI 옵션
+
+| 옵션 | 기본값 | 설명 |
+| :--- | :--- | :--- |
+| `--photon-rolling-kv` | *(꺼짐)* | VRAM 내 롤링 KV 압축 활성화 (오래된 KV를 8:1 압축, `--photon`과 함께 쓰려면 `--photon-mode-b` 필수) |
+| `--rolling-kv-tail <tok>` | `65536` | 원본 정밀도로 유지할 최근 KV tail 길이 (prefill chunk 이상이어야 함) |
+| `--photon-threshold <tok>` | `16384` | PHOTON 압축을 발동할 최소 신규(미캐시) 토큰 수 |
+| `--prefill-profile <이름>` | *(기존 방식)* | `default`, `lossless`, `photon-dsa`, `photon-dsa-fast` 선택 (Mode A 전용 DSA 프로파일) |
+| `--lm-head-lora <dir>` | *(꺼짐)* | `lm_head` 타깃 PEFT LoRA 로드 (`adapter_model.safetensors`) |
+| `--cap-max-tokens <tok>` | `131072` | 요청 `max_tokens`의 서버 최대 허용 상한 |
+
+### 3. 하이브리드 모드 실행 예시 (262K 문맥 / 64K 원본 Tail)
+
+```bash
+./build/nefon-serve \
+  --model ./models/Qwen4-35B-A3B-EXL3-24GB \
+  --model-id Qwen4-35B-A3B-EXL3-24GB \
+  --mtp \
+  --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
+  --photon-mode-b \
+  --photon-rolling-kv \
+  --rolling-kv-tail 65536 \
+  --vram-arena-mib 22528 \
+  --max-context 262144 \
   --host 127.0.0.1 --port 8902
 ```
 

@@ -17,6 +17,8 @@ Native **AMD ROCm / HIP (`gfx1100`, RDNA3)** port and kernel optimization of `ne
   - On-the-fly **Q8 PLE** quantization (`38.15 GiB → 19.67 GiB` host RAM, saving **18.5 GiB** in <5s)
   - Optional runtime **`--lm-head-lora`** support (e.g. [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA), 17.7 MiB VRAM, coalesced FP16 kernel, `hipGraph`-safe)
   - Optional **`--photon`** (PHOTON v3 Mode A, 112 MiB) verified on ROCm (`137K` cold prefill **9,343 tok/s** in 14.7s, **4.3×** faster) with automatic **Prefix Ring** cache capture for sub-second follow-up turns
+  - **PHOTON Mode B Rolling Hybrid KV (`--photon-rolling-kv`, `--rolling-kv-tail`)** — Keeps the recent tail exact (default `65536` tokens) while compacting older committed KV **8:1** into VRAM slots in 2,048-token batches (supports **262K** context on a single 24 GB GPU without `--tier2-kv` or the 24 GiB Prefix Ring). Also supports roll-only mode (`--photon-rolling-kv` without `--photon-mode-b`) and single-entry host prompt checkpointing for exact token-prefix continuation.
+  - **Mixed / MACaQ EXL3 & Tool Schema Normalization** — Supports mixed-precision EXL3 / MACaQ-R weights (`mul1`/`mcg`, `PLE_K8`), RDNA3 WMMA GDN/QSA prefill kernels, opt-in **PHOTON-DSA v2** profiles (`--prefill-profile photon-dsa|photon-dsa-fast|lossless`), and automatic normalization of Pi `edit` tool schema variants (`edits`, `old_text`/`new_text`).
   - OpenAI-standard `usage.prompt_tokens_details.cached_tokens`, `tokenizer.json` BPE fallback, and `cap_max_tokens=131072` (`--cap-max-tokens`)
 
 | Workload | Conditions | Result |
@@ -59,6 +61,39 @@ cmake --build build --target nefon-serve -j$(nproc)
 ```
 
 Full ROCm & CUDA build/CLI details are in [nefon/README.md](nefon/README.md).
+
+### Hybrid Rolling KV Mode & New CLI Options
+
+The **PHOTON Mode B Rolling Hybrid** path (`--photon <path.hfp> --photon-mode-b --photon-rolling-kv`) combines compressed long-range memory with a full-precision recent window on a single 24 GB GPU:
+
+- **How it works**: Prompts older than the configured exact tail (`--rolling-kv-tail`, default `65536`) are processed by the learned PHOTON Mode B chunker (`8:1` compressed slots). Recent tokens stay exact in VRAM, and as conversation grows past the tail, older exact KV is compacted in `2,048`-token batches into `256`-slot compressed chunks.
+- **Host prompt checkpointing**: When `--photon --photon-mode-b --photon-rolling-kv` is active, the 24 GiB Prefix Ring is disabled and replaced by a single bounded host-RAM checkpoint (storing the latest compressed KV + model state). Exact token-prefix follow-ups resume in milliseconds without extra 24 GiB RAM overhead (`--no-prefix-ring` disables this checkpoint too).
+- **Roll-only mode**: Passing `--photon-rolling-kv` *without* `--photon` / `--photon-mode-b` runs exact prefill and compacts older KV 8:1 using the Mode B mean-pool primitive while keeping Prefix Ring exact snapshots up to the configured tail.
+
+| New / Hybrid Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--photon-rolling-kv` | *(off)* | Enable GPU-only rolling KV (compacts older KV 8:1 in VRAM; requires `--photon-mode-b` when used with `--photon`) |
+| `--rolling-kv-tail <tok>` | `65536` | Exact rolling KV tail length in tokens (must be `>= prefill_chunk`) |
+| `--photon-threshold <tok>` | `16384` | Uncached token threshold to trigger PHOTON compression |
+| `--prefill-profile <name>` | *(legacy)* | `default`, `lossless`, `photon-dsa`, or `photon-dsa-fast` (experimental Mode A DSA profiles) |
+| `--lm-head-lora <dir>` | *(off)* | Optional PEFT LoRA targeting `lm_head` (`adapter_model.safetensors`) |
+| `--cap-max-tokens <tok>` | `131072` | Server upper clamp for request `max_tokens` |
+
+Example launch for **262K Hybrid Rolling KV** (`--vram-arena-mib 22528`, 64K exact tail):
+
+```bash
+./build/nefon-serve \
+  --model ./models/Qwen4-35B-A3B-EXL3-24GB \
+  --model-id Qwen4-35B-A3B-EXL3-24GB \
+  --mtp \
+  --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
+  --photon-mode-b \
+  --photon-rolling-kv \
+  --rolling-kv-tail 65536 \
+  --vram-arena-mib 22528 \
+  --max-context 262144 \
+  --host 127.0.0.1 --port 8902
+```
 
 ---
 
