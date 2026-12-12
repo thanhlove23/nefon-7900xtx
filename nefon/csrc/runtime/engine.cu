@@ -1245,6 +1245,8 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
 }
 
 void HyperFoldEngine::release() {
+    clear_mrope_positions();
+    if (d_mrope_table_) { cudaFree(d_mrope_table_); d_mrope_table_ = nullptr; mrope_cap_ = 0; }
     rolling_checkpoint_.clear();
     destroy_m1_graphs();
     for (int i = 0; i < M1_PKT_RING; ++i) {
@@ -1399,6 +1401,45 @@ void HyperFoldEngine::reset_state() {
     mtp_rolling_saturated_ = false;
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
     ple_dma_in_flight_ = false;
+}
+
+void HyperFoldEngine::set_visual_embedding_override(int64_t image_pad_id,
+                                                    int64_t video_pad_id,
+                                                    std::vector<float> rows) {
+    host_dma_.set_visual_embedding_override(image_pad_id, video_pad_id, std::move(rows));
+}
+
+void HyperFoldEngine::clear_visual_embedding_override() {
+    host_dma_.clear_visual_embedding_override();
+}
+
+void HyperFoldEngine::set_mrope_positions(const std::vector<int32_t>& pos3) {
+    if (pos3.empty() || pos3.size() % 3 != 0)
+        throw std::runtime_error("set_mrope_positions: expected [M][3] positions");
+    const size_t n = pos3.size();
+    if (n > mrope_cap_) {
+        if (d_mrope_table_) HF_CUDA_CHECK(cudaFree(d_mrope_table_));
+        d_mrope_table_ = nullptr;
+        mrope_cap_ = 0;
+        void* p = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&p, n * sizeof(int32_t)));
+        d_mrope_table_ = static_cast<int32_t*>(p);
+        mrope_cap_ = n;
+    }
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_mrope_table_, pos3.data(), n * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, stream_compute_));
+    int32_t max_pos = 0;
+    for (int32_t v : pos3) {
+        if (v > max_pos) max_pos = v;
+    }
+    const int32_t count = static_cast<int32_t>(n / 3);
+    const int32_t delta = max_pos + 1 - count;
+    qsa_set_rope_override(d_mrope_table_, count, delta);
+}
+
+void HyperFoldEngine::clear_mrope_positions() {
+    if (d_mrope_table_ == nullptr) return;
+    qsa_set_rope_override(nullptr, 0, 0);
 }
 
 void HyperFoldEngine::check_cancel() {
@@ -1740,14 +1781,17 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     const int64_t* tokens,
     int M,
     bool compute_logits,
-    bool save_imprints
+    bool save_imprints,
+    bool use_prefix_cache
 ) {
     if (!initialized_ || M <= 0) return 0;
     check_cancel();
     reset_state();
 
+    if (!use_prefix_cache) save_imprints = false;
+
     int restored = 0;
-    const bool photon_rolling_hybrid = is_photon_rolling_hybrid(cfg_) && photon_.loaded;
+    const bool photon_rolling_hybrid = use_prefix_cache && is_photon_rolling_hybrid(cfg_) && photon_.loaded;
     if (photon_rolling_hybrid && cfg_.alloc_prefix_ring) {
         RollingHybridCheckpoint::SnapshotInfo snapshot{};
         if (rolling_checkpoint_.restore_if_prefix_matches(
@@ -1789,7 +1833,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
 
     Hash128 cur_hash{};
     PrefixRingCache::LeafInfo leaf{};
-    if (prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS) {
+    if (use_prefix_cache && prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS) {
         Hash128 hit_hash{};
         const int lookup_len = cfg_.photon_rolling_kv
             ? static_cast<int>(std::min<std::int64_t>(
@@ -1885,7 +1929,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
 
     // If remaining uncached suffix meets Post-L2 PHOTON threshold and adapter is loaded,
     // use Post-L2 PHOTON; its exact tail captures a restorable 2,048-token leaf.
-    if (photon_.loaded && (M - restored) >= cfg_.photon_threshold && !leaf_has_compressed_middle) {
+    if (use_prefix_cache && photon_.loaded && (M - restored) >= cfg_.photon_threshold && !leaf_has_compressed_middle) {
         prefill_photon_post_l2_range(tokens, M, restored, compute_logits, save_imprints);
         return restored;
     }

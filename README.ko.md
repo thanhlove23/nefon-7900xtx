@@ -29,6 +29,10 @@
 6. **MACaQ / 혼합 비트 EXL3 지원 및 Pi 도구 스키마 자동 보정**
    - MACaQ-R 및 혼합 비트 EXL3(`mul1`/`mcg`, `PLE_K8`) 가중치를 지원하며, RDNA3 WMMA 기반 GDN/QSA 프리필 커널과 실험적 **PHOTON-DSA v2** 프로파일(`--prefill-profile`)을 제공합니다.
    - `pi` 코딩 에이전트의 `edit` 도구 호출 시 누락된 `edits` 배열이나 `old_text`/`new_text` 변형 인자를 서버 측에서 안전하게 보정합니다.
+7. **멀티모달 비전 지원 (이미지 + 비디오, 업스트림 `v0.3.0` + EXL3 ViT)**
+   - Qwen4 ViT를 **CPU OpenMP**로 실행해 **추가 GPU VRAM 점유 없이** 24 GB 단일 GPU에서 이미지·비디오(2 fps, `ffmpeg`/`ffprobe`) 입력을 처리합니다.
+   - QSA **Interleaved-MRoPE `(t, h, w)`** 위치 인코딩을 지원하며, OpenAI(`image_url`/`video_url`)와 Anthropic(`image`/`video`) API 모두 호환됩니다.
+   - Dense BF16 비전 가중치(`EXL3-24GB`)뿐 아니라 **EXL3 6-bpw 양자화 비전 가중치(`MACaQ-R-EXL3`)**까지 기동 시 CPU에서 자동 디양자화해 로드합니다.
 
 ---
 
@@ -173,6 +177,11 @@ cmake --build build --target nefon-serve -j$(nproc)
 | `--prefill-profile <이름>` | *(기존 방식)* | `default`, `lossless`, `photon-dsa`, `photon-dsa-fast` 선택 (Mode A 전용 DSA 프로파일) |
 | `--lm-head-lora <dir>` | *(꺼짐)* | `lm_head` 타깃 PEFT LoRA 로드 (`adapter_model.safetensors`) |
 | `--cap-max-tokens <tok>` | `131072` | 요청 `max_tokens`의 서버 최대 허용 상한 |
+| `--no-vision` | *(비전 켜짐)* | 비전 타워 로드 비활성화 (이미지/비디오 요청 시 HTTP 400 반환) |
+| `--vision-max-pixels` / `--vision-min-pixels` | `589824` / `65536` | 이미지 리사이즈 픽셀 상한/하한 (작은 글씨 OCR 시 min 상향 가능) |
+| `--vision-video-fps` / `--vision-video-side` | `2.0` / `448` | 비디오 샘플링 FPS 및 프레임 긴 변 해상도 |
+| `--vision-max-attachments` | `16` | 단일 요청당 허용 이미지/비디오 첨부 개수 상한 |
+| `--vision-allow-http` / `--vision-allow-local-files` | *(꺼짐)* | 기본 `data:` URI 외 HTTP(S) URL 또는 로컬 경로 허용 여부 |
 
 ### 3. 하이브리드 모드 실행 예시 (262K 문맥 / 64K 원본 Tail — `MACaQ-R-EXL3`)
 
@@ -197,7 +206,7 @@ hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 \
 
 ## 주의사항 및 제한
 
-- **전용 엔진**: **Qwen4-35B-A3B EXL3 텍스트 전용**입니다 (타 모델·이미지/멀티모달 미지원, 레이어 CPU 오프로딩 미지원).
+- **전용 엔진**: **Qwen4-35B-A3B EXL3 전용**입니다 (텍스트 + 이미지/비디오 멀티모달 지원, 타 모델·레이어 CPU 오프로딩 미지원).
 - **하드웨어 요구사항**: **24 GB 이상 GPU 필수**, 호스트 RAM **64 GB 이상 권장** (32 GB RAM 환경에서는 `--no-prefix-ring` 추가).
 - **`--photon` 주의점**: 8토큰을 1개로 합치는 **손실 압축**이므로, 100% 무손실 정밀 디버깅이 필요할 때는 `--photon`을 끄거나 `--photon-threshold 32768` 등으로 임계값을 높여 쓰세요.
 - **`--tier2-kv` 주의점**: 호스트 RAM 20 GiB를 추가로 점유하며, 200K+ VRAM 한계를 초과해 스필오버가 시작되면 PCIe 대역폭 한계로 디코드 속도가 떨어집니다 (OOM 방지 안전망 용도).

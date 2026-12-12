@@ -45,6 +45,16 @@ public:
     // Reset KV cache + recurrent GDN/PLE states for a fresh conversation
     void reset_state();
 
+    // Inject precomputed ViT embeddings (FP32 rows, [N, 2048]) for <|image_pad|>/<|video_pad|>.
+    void set_visual_embedding_override(int64_t image_pad_id,
+                                       int64_t video_pad_id,
+                                       std::vector<float> rows);
+    void clear_visual_embedding_override();
+
+    // Install / clear Interleaved-MRoPE (t, h, w) positions for visual prompts.
+    void set_mrope_positions(const std::vector<int32_t>& pos3);
+    void clear_mrope_positions();
+
     // Exact forward pass for `tokens` (length M >= 1), updating committed state/KV.
     // Computes full 248,320-vocab FP32 logits for the LAST token.
     // Returns pointer to GPU FP32 logits buffer `[1, 248320]` (valid until next forward call).
@@ -63,7 +73,8 @@ public:
         const int64_t* tokens,
         int M,
         bool compute_logits = true,
-        bool save_imprints = true
+        bool save_imprints = true,
+        bool use_prefix_cache = true
     );
 
     // Post-L2 PHOTON Prefill (Invariant 4):
@@ -303,6 +314,8 @@ private:
 
     bool last_fwd_computed_argmax_ = false;
     bool use_m1_cuda_graph_ = true;
+    int32_t* d_mrope_table_ = nullptr;
+    size_t   mrope_cap_ = 0;
     std::function<bool()> cancel_;
     void check_cancel();
 

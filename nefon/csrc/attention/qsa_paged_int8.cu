@@ -11,6 +11,33 @@
 
 namespace hf {
 
+// ---------------------------------------------------------------------------
+// Interleaved-MRoPE position override (multimodal prompts)
+// ---------------------------------------------------------------------------
+struct QsaRopeOverride {
+    const int32_t* table;   // [count][3] = (t, h, w), device memory, or nullptr
+    int32_t count;          // slots covered by the table
+    int32_t delta;          // added to the slot of tokens beyond the table
+};
+__device__ QsaRopeOverride g_qsa_rope_ov = {nullptr, 0, 0};
+
+__device__ __forceinline__ float qsa_rope_pos(int pair, int slot) {
+    const QsaRopeOverride& ov = g_qsa_rope_ov;
+    if (ov.table != nullptr && slot < ov.count) {
+        return static_cast<float>(ov.table[static_cast<size_t>(slot) * 3 + (pair % 3)]);
+    }
+    return static_cast<float>(slot + ov.delta);
+}
+
+void qsa_set_rope_override(const int32_t* d_table, int32_t count, int32_t delta) {
+    QsaRopeOverride ov{d_table, count, delta};
+#if defined(__HIP_PLATFORM_AMD__) || defined(NEFON_USE_HIP)
+    HF_CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_qsa_rope_ov), &ov, sizeof(ov)));
+#else
+    HF_CUDA_CHECK(cudaMemcpyToSymbol(g_qsa_rope_ov, &ov, sizeof(ov)));
+#endif
+}
+
 void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena) {
     size_t rem_bytes = 0;
     void* base = arena.alloc_remaining(&rem_bytes, "qsa_paged_kv_pool", 256);
@@ -121,9 +148,14 @@ void qsa_q_norm_rope_kernel(
 
     if (d < R) {
         const int pair = (d < HALF_R) ? d : (d - HALF_R);
-        const float pos = d_span_starts
-            ? float(d_span_starts[m >> 6] + (m & 63))
-            : (float(logical_past_len) + pos_scale * float(m) + pos_bias);
+        float pos;
+        if (d_span_starts) {
+            pos = float(d_span_starts[m >> 6] + (m & 63));
+        } else if (pos_scale != 1.0f || pos_bias != 0.0f) {
+            pos = float(logical_past_len) + pos_scale * float(m) + pos_bias;
+        } else {
+            pos = qsa_rope_pos(pair, logical_past_len + m);
+        }
         const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
         const float ang = pos * inv_freq;
         float cs, sn;
@@ -201,10 +233,16 @@ void qsa_kv_norm_rope_quant_store_kernel(
     __syncthreads();
 
     const int pos_tok = d_span_starts ? (d_span_starts[m >> 6] + (m & 63)) : (past_len + m);
-    const float rope_pos = d_span_starts
-        ? float(pos_tok) : (float(logical_past_len) + logical_pos_scale * float(m) + logical_pos_bias);
     if (d < R) {
         const int pair = (d < HALF_R) ? d : (d - HALF_R);
+        float rope_pos;
+        if (d_span_starts) {
+            rope_pos = qsa_rope_pos(pair, pos_tok);
+        } else if (logical_pos_scale != 1.0f || logical_pos_bias != 0.0f) {
+            rope_pos = float(logical_past_len) + logical_pos_scale * float(m) + logical_pos_bias;
+        } else {
+            rope_pos = qsa_rope_pos(pair, logical_past_len + m);
+        }
         const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
         float cs, sn;
         sincosf(rope_pos * inv_freq, &sn, &cs);
@@ -289,9 +327,14 @@ void qsa_indexer_q_norm_rope_kernel(
     __syncthreads();
     if (d < R) {
         const int pair = (d < HALF_R) ? d : (d - HALF_R);
-        const float pos = d_span_starts
-            ? float(d_span_starts[m >> 6] + (m & 63))
-            : (float(logical_past_len) + pos_scale * float(m) + pos_bias);
+        float pos;
+        if (d_span_starts) {
+            pos = float(d_span_starts[m >> 6] + (m & 63));
+        } else if (pos_scale != 1.0f || pos_bias != 0.0f) {
+            pos = float(logical_past_len) + pos_scale * float(m) + pos_bias;
+        } else {
+            pos = qsa_rope_pos(pair, logical_past_len + m);
+        }
         const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
         float cs, sn;
         sincosf(pos * inv_freq, &sn, &cs);
@@ -362,8 +405,9 @@ void qsa_indexer_update_pool_kernel(
             __syncthreads();
             if (d < R) {
                 const int pair = (d < HALF_R) ? d : (d - HALF_R);
-                const float start_pos = float(logical_past_len) +
-                                        logical_pos_scale * float(m - 3) + logical_pos_bias;
+                const float start_pos = (logical_pos_scale != 1.0f || logical_pos_bias != 0.0f)
+                    ? (float(logical_past_len) + logical_pos_scale * float(m - 3) + logical_pos_bias)
+                    : qsa_rope_pos(pair, logical_past_len + m - 3);
                 const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
                 float cs, sn;
                 sincosf(start_pos * inv_freq, &sn, &cs);
@@ -448,7 +492,10 @@ void qsa_indexer_update_pool_parallel_f32_kernel(
         const int pair = (d < HALF_R) ? d : (d - HALF_R);
         const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
         float cs, sn;
-        sincosf(logical_base_pos * inv_freq, &sn, &cs);
+        const float bp = (g_qsa_rope_ov.table != nullptr || g_qsa_rope_ov.delta != 0)
+            ? qsa_rope_pos(pair, static_cast<int>(logical_base_pos))
+            : logical_base_pos;
+        sincosf(bp * inv_freq, &sn, &cs);
         kn = (d < HALF_R) ? (s_k[pair] * cs - s_k[pair + HALF_R] * sn)
                           : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
     }
@@ -542,7 +589,7 @@ void qsa_fused_qkv_idx_prep_m1_kernel(
             const int pair = (d < HALF_R) ? d : (d - HALF_R);
             const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
             float cs, sn;
-            sincosf(float(past_len) * inv_freq, &sn, &cs);
+            sincosf(qsa_rope_pos(pair, past_len) * inv_freq, &sn, &cs);
             qn = (d < HALF_R) ? (s_buf[pair] * cs - s_buf[pair + HALF_R] * sn)
                               : (s_buf[pair + HALF_R] * cs + s_buf[pair] * sn);
         }
@@ -577,7 +624,7 @@ void qsa_fused_qkv_idx_prep_m1_kernel(
             const int pair = (d < HALF_R) ? d : (d - HALF_R);
             const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
             float cs, sn;
-            sincosf(float(past_len) * inv_freq, &sn, &cs);
+            sincosf(qsa_rope_pos(pair, past_len) * inv_freq, &sn, &cs);
             kn = (d < HALF_R) ? (s_buf[pair] * cs - s_buf[pair + HALF_R] * sn)
                               : (s_buf[pair + HALF_R] * cs + s_buf[pair] * sn);
         }
@@ -652,7 +699,7 @@ void qsa_fused_qkv_idx_prep_m1_kernel(
             const int pair = (d < HALF_R) ? d : (d - HALF_R);
             const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
             float cs, sn;
-            sincosf(float(past_len - 3) * inv_freq, &sn, &cs);
+            sincosf(qsa_rope_pos(pair, past_len - 3) * inv_freq, &sn, &cs);
             kn = (d < HALF_R) ? (s_buf[pair] * cs - s_buf[pair + HALF_R] * sn)
                               : (s_buf[pair + HALF_R] * cs + s_buf[pair] * sn);
         }

@@ -33,11 +33,50 @@ static std::string json_to_text(const nlohmann::json& v) {
             if (part.is_string()) acc += part.get<std::string>();
             else if (part.is_object() && part.contains("text") && part["text"].is_string()) {
                 acc += part["text"].get<std::string>();
+            } else if (part.is_object()) {
+                const std::string t = part.value("type", "");
+                if (t == "image" || t == "image_url") {
+                    acc += "<|vision_start|><|image_pad|><|vision_end|>";
+                } else if (t == "video" || t == "video_url") {
+                    acc += "<|vision_start|><|video_pad|><|vision_end|>";
+                } else if (t == "audio" || t == "audio_url") {
+                    acc += "<|audio_start|><|audio_pad|><|audio_end|>";
+                }
             }
         }
         return acc;
     }
     return v.dump();
+}
+
+template <typename SpFn, typename DtFn>
+static void emit_multimodal_placeholder(const std::string& ph, SpFn&& sp, DtFn&& dt) {
+    static constexpr const char* kVisionTokens[] = {
+        "<|vision_start|>", "<|vision_end|>",
+        "<|image_pad|>", "<|video_pad|>",
+        "<|audio_start|>", "<|audio_pad|>", "<|audio_end|>"
+    };
+    size_t pos = 0;
+    while (pos < ph.size()) {
+        size_t best_pos = std::string::npos;
+        size_t best_len = 0;
+        for (const char* tok : kVisionTokens) {
+            size_t found = ph.find(tok, pos);
+            if (found != std::string::npos && (best_pos == std::string::npos || found < best_pos)) {
+                best_pos = found;
+                best_len = std::char_traits<char>::length(tok);
+            }
+        }
+        if (best_pos == std::string::npos) {
+            dt(ph.substr(pos));
+            break;
+        }
+        if (best_pos > pos) {
+            dt(ph.substr(pos, best_pos - pos));
+        }
+        sp(ph.substr(best_pos, best_len));
+        pos = best_pos + best_len;
+    }
 }
 
 } // namespace
@@ -134,7 +173,40 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
             sp("<|im_end|>\n");
         } else if (role == "user") {
             sp("<|im_start|>user\n");
-            dt(content);
+            if (m.contains("content") && m["content"].is_array()) {
+                std::string text;
+                auto flush = [&]() {
+                    if (!text.empty()) {
+                        dt(text);
+                        text.clear();
+                    }
+                };
+                for (const auto& part : m["content"]) {
+                    if (part.is_string()) {
+                        text += part.get<std::string>();
+                    } else if (part.is_object()) {
+                        const std::string t = part.value("type", "");
+                        if (t == "nefon_visual_placeholder" && part.contains("text") && part["text"].is_string()) {
+                            flush();
+                            emit_multimodal_placeholder(part["text"].get<std::string>(), sp, dt);
+                        } else if (part.contains("text") && part["text"].is_string()) {
+                            text += part["text"].get<std::string>();
+                        } else if (t == "image" || t == "image_url") {
+                            flush();
+                            sp("<|vision_start|><|image_pad|><|vision_end|>");
+                        } else if (t == "video" || t == "video_url") {
+                            flush();
+                            sp("<|vision_start|><|video_pad|><|vision_end|>");
+                        } else if (t == "audio" || t == "audio_url") {
+                            flush();
+                            sp("<|audio_start|><|audio_pad|><|audio_end|>");
+                        }
+                    }
+                }
+                flush();
+            } else {
+                dt(content);
+            }
             sp("<|im_end|>\n");
         } else if (role == "tool") {
             sp("<|im_start|>tool\n");

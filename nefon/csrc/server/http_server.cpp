@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "video_ingest.hpp"
 
 #include <cstdlib>
 #define CPPHTTPLIB_TCP_NODELAY true
@@ -121,8 +122,10 @@ static void convert_anthropic_to_openai(
                 if (!tcalls.empty())    omsg["tool_calls"] = tcalls;
                 out_messages.push_back(std::move(omsg));
             } else {
-                // User message: may contain tool_result blocks and/or text blocks
+                // User message: may contain tool_result blocks, visual blocks, and/or text blocks
                 std::string user_text;
+                nlohmann::json user_parts = nlohmann::json::array();
+                bool has_visual_block = false;
                 bool emitted_tool = false;
                 for (const auto& blk : content) {
                     if (!blk.is_object()) continue;
@@ -151,11 +154,19 @@ static void convert_anthropic_to_openai(
                         });
                         emitted_tool = true;
                     } else if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
+                        const std::string t = blk["text"].get<std::string>();
                         if (!user_text.empty()) user_text += "\n";
-                        user_text += blk["text"].get<std::string>();
+                        user_text += t;
+                        user_parts.push_back({{"type", "text"}, {"text", t}});
+                    } else if (btype == "image" || btype == "image_url" ||
+                               btype == "video" || btype == "video_url") {
+                        has_visual_block = true;
+                        user_parts.push_back(blk);
                     }
                 }
-                if (!user_text.empty() || !emitted_tool) {
+                if (has_visual_block) {
+                    out_messages.push_back({{"role", "user"}, {"content", std::move(user_parts)}});
+                } else if (!user_text.empty() || !emitted_tool) {
                     out_messages.push_back({{"role", "user"}, {"content", user_text}});
                 }
             }
@@ -444,12 +455,201 @@ struct AdaptiveSpecController {
     }
 };
 
+struct VisualOverrideGuard {
+    HyperFoldEngine& eng;
+    bool embed_active = false;
+    bool mrope_active = false;
+    explicit VisualOverrideGuard(HyperFoldEngine& e) : eng(e) {}
+    void arm() { embed_active = true; mrope_active = true; }
+    void clear_embed() {
+        if (embed_active) {
+            eng.clear_visual_embedding_override();
+            embed_active = false;
+        }
+    }
+    void clear() {
+        clear_embed();
+        if (mrope_active) {
+            eng.clear_mrope_positions();
+            mrope_active = false;
+        }
+    }
+    ~VisualOverrideGuard() { clear(); }
+};
+
+struct VisionUnavailable {};
+
+void respond_invalid_visual(httplib::Response& res, const std::string& client_message,
+                            const std::string& code, bool is_anthropic) {
+    if (is_anthropic) {
+        res.set_content(nlohmann::json{
+            {"type", "error"},
+            {"error", {{"type", "invalid_request_error"}, {"message", client_message}}}
+        }.dump(), "application/json");
+    } else {
+        res.set_content(nlohmann::json{{"error", {
+            {"message", client_message},
+            {"type", "invalid_request_error"},
+            {"param", "messages"},
+            {"code", code}
+        }}}.dump(), "application/json");
+    }
+}
+
 } // namespace
 
 OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
                                    const Qwen4Tokenizer& tokenizer,
                                    const ServerConfig& cfg)
-    : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg) {}
+    : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg) {
+    if (cfg_.vision_enabled && !cfg_.model_dir.empty()) {
+        try {
+            vision_ = std::make_unique<VisionTower>();
+            vision_->load_from_model_dir(cfg_.model_dir);
+            if (static_cast<int>(vision_->config().out_hidden_size) != ModelConfig::HIDDEN_SIZE) {
+                throw std::runtime_error("vision out_hidden_size " +
+                                         std::to_string(vision_->config().out_hidden_size) +
+                                         " != language hidden size " +
+                                         std::to_string(ModelConfig::HIDDEN_SIZE));
+            }
+            std::fprintf(stderr, "[nefon-serve] vision tower loaded from %s\n",
+                         cfg_.model_dir.c_str());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr,
+                         "[nefon-serve] vision tower load failed (%s); "
+                         "image/video requests will be rejected with HTTP 400\n",
+                         e.what());
+            vision_.reset();
+        }
+    }
+}
+
+bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
+                                       nlohmann::json& out_messages,
+                                       std::vector<float>& out_rows,
+                                       std::vector<VisualGrid>& out_grids) const {
+    if (!messages.is_array() || !vision_ || !vision_->loaded()) return false;
+
+    VideoDecodeOptions dopts;
+    dopts.max_pixels = cfg_.vision_max_pixels;
+    dopts.min_pixels = cfg_.vision_min_pixels;
+    dopts.video_target_side = cfg_.vision_video_side;
+    dopts.sample_fps = cfg_.vision_video_fps;
+    dopts.sources.allow_http = cfg_.vision_allow_http;
+    dopts.sources.allow_local_file = cfg_.vision_allow_local_files;
+    const size_t n_visual = count_visual_blocks(messages);
+    if (static_cast<int>(n_visual) > cfg_.vision_max_attachments)
+        throw VisualSourceError("too many images/videos in one request",
+                                "request carries " + std::to_string(n_visual) +
+                                    " visual blocks; the server cap is " +
+                                    std::to_string(cfg_.vision_max_attachments));
+
+    const VisualPreprocessConfig pcfg;
+    const size_t H = vision_->config().out_hidden_size;
+
+    bool any = false;
+    out_messages = messages;
+    for (auto& m : out_messages) {
+        if (!m.is_object() || !m.contains("content")) continue;
+        const bool user_turn = m.value("role", "user") == "user";
+        auto& content = m["content"];
+        if (!content.is_array()) continue;
+        for (auto& part : content) {
+            if (!part.is_object()) continue;
+            const std::string t = part.value("type", "");
+            if (t == "nefon_visual_placeholder") {
+                part["type"] = "text";
+                continue;
+            }
+            VisualKind kind;
+            if (t == "image" || t == "image_url") kind = VisualKind::Image;
+            else if (t == "video" || t == "video_url") kind = VisualKind::Video;
+            else continue;
+            if (!user_turn)
+                throw VisualSourceError("images and videos are only allowed in user messages",
+                                        std::string("a content block of type '") + t + "' appears in a '" +
+                                            m.value("role", "") + "' message");
+
+            const std::string source = resolve_visual_source(part, kind);
+            if (source.empty()) {
+                throw VisualSourceError("image/video block has no usable source",
+                                        std::string("content block of type '") + t +
+                                            "' carries neither image_url/video_url url nor a base64 source");
+            }
+            any = true;
+
+            VisualAttachment att;
+            att.kind = kind;
+            att.source = source;
+
+            const bool vdbg = std::getenv("NEFON_VISION_DEBUG") != nullptr;
+            const auto td0 = std::chrono::steady_clock::now();
+            VideoClip clip;
+            if (kind == VisualKind::Image) {
+                clip.kind = VisualKind::Image;
+                clip.source = source;
+                clip.frames.push_back(load_image(source, dopts, pcfg));
+            } else {
+                clip = decode_video(source, dopts, pcfg);
+            }
+            const auto td1 = std::chrono::steady_clock::now();
+            const auto pp = preprocess_clip(clip, pcfg);
+            const auto plan = plan_visual_tokens(clip, pcfg);
+            const auto td2 = std::chrono::steady_clock::now();
+            if (vdbg) {
+                std::fprintf(stderr, "[Vision] %s: decode %.0f ms, preprocess+plan %.0f ms, %d frames %dx%d\n",
+                             kind == VisualKind::Image ? "image" : "video",
+                             std::chrono::duration<double, std::milli>(td1 - td0).count(),
+                             std::chrono::duration<double, std::milli>(td2 - td1).count(),
+                             static_cast<int>(clip.frames.size()), pp.width, pp.height);
+            }
+            {
+                VisualGrid g;
+                g.groups = (kind == VisualKind::Image) ? 1 : pp.temporal_patches;
+                g.height = pp.height / (pcfg.patch_size * pcfg.merge_size);
+                g.width = pp.width / (pcfg.patch_size * pcfg.merge_size);
+                out_grids.push_back(g);
+            }
+            auto rows = vision_->embed(pp);
+
+            const int pads = (kind == VisualKind::Image) ? plan.n_image_pads : plan.n_video_pads;
+            if (static_cast<int>(rows.size()) != pads * static_cast<int>(H)) {
+                throw std::runtime_error("vision embedding row/pad count mismatch (" +
+                                         std::to_string(rows.size()) + " vs " +
+                                         std::to_string(pads) + "*" + std::to_string(H) + ")");
+            }
+            out_rows.insert(out_rows.end(), rows.begin(), rows.end());
+            part = {{"type", "nefon_visual_placeholder"}, {"text", build_visual_placeholder(att, plan)}};
+        }
+    }
+    return any;
+}
+
+void OpenAiHttpServer::apply_visual_override(const std::vector<int64_t>& prompt_ids,
+                                             const std::vector<float>& visual_rows,
+                                             const std::vector<VisualGrid>& grids) const {
+    if (!vision_ || !vision_->loaded()) {
+        throw std::runtime_error("apply_visual_override called without loaded vision tower");
+    }
+    const int64_t image_pad = tok_.special_token_id("<|image_pad|>");
+    const int64_t video_pad = tok_.special_token_id("<|video_pad|>");
+    const size_t H = vision_->config().out_hidden_size;
+    size_t pads = 0;
+    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        if (prompt_ids[i] == image_pad || prompt_ids[i] == video_pad) ++pads;
+    }
+    if (pads * H != visual_rows.size()) {
+        throw std::runtime_error("visual pad/embedding count mismatch: " +
+                                 std::to_string(pads) + " pads vs " +
+                                 std::to_string(visual_rows.size() / H) + " embedding rows");
+    }
+    std::vector<int32_t> pos3;
+    if (!build_mrope_positions(prompt_ids, image_pad, video_pad, grids, pos3))
+        throw std::runtime_error("visual pad/grid layout mismatch (" + std::to_string(prompt_ids.size()) +
+                                 " prompt tokens, " + std::to_string(grids.size()) + " visual grids)");
+    engine_.set_visual_embedding_override(image_pad, video_pad, visual_rows);
+    engine_.set_mrope_positions(pos3);
+}
 
 int64_t OpenAiHttpServer::sample_token_from_logits(
     const std::vector<float>& logits,
@@ -612,6 +812,14 @@ void OpenAiHttpServer::run() {
             {"tier2_kv_enabled", engine_.has_tier2_kv()},
             {"total_context_capacity", engine_.total_context_capacity()},
             {"prefix_ring_enabled", engine_.prefix_ring().enabled()},
+            {"vision_enabled", vision_ && vision_->loaded()},
+            {"vision_max_attachments", cfg_.vision_max_attachments},
+            {"vision_max_pixels", cfg_.vision_max_pixels},
+            {"vision_min_pixels", cfg_.vision_min_pixels},
+            {"vision_video_side", cfg_.vision_video_side},
+            {"vision_video_fps", cfg_.vision_video_fps},
+            {"vision_allow_http", cfg_.vision_allow_http},
+            {"vision_allow_local_files", cfg_.vision_allow_local_files},
             {"telemetry", {
                 {"done", tel_done_.load()},
                 {"out_tokens", tel_out_tokens_.load()},
@@ -706,10 +914,34 @@ void OpenAiHttpServer::run() {
 
         std::vector<int64_t> prompt_ids;
         bool start_in_think = true;
+        std::vector<float> visual_rows;
+        std::vector<VisualGrid> visual_grids;
+        bool has_visuals = false;
+        double visual_ms = 0.0;
+        (void)visual_ms;
         try {
             std::string eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
             start_in_think = (eff != "off");
-            prompt_ids = chat_.render_tokens(body["messages"], tools, copts);
+            nlohmann::json render_msgs = body["messages"];
+            if (count_visual_blocks(body["messages"]) > 0) {
+                if (!vision_ || !vision_->loaded()) throw VisionUnavailable{};
+                const auto tv0 = std::chrono::steady_clock::now();
+                has_visuals = prepare_visuals(body["messages"], render_msgs, visual_rows, visual_grids);
+                visual_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+            }
+            prompt_ids = chat_.render_tokens(render_msgs, tools, copts);
+        } catch (const VisionUnavailable&) {
+            ++err_count_;
+            res.status = 400;
+            respond_invalid_visual(res, "image/video input is not available: the vision tower is not loaded on this server",
+                                   "vision_unavailable", /*is_anthropic=*/false);
+            return;
+        } catch (const VisualSourceError& e) {
+            ++err_count_;
+            std::fprintf(stderr, "[Vision] rejected visual input: %s\n", e.what());
+            res.status = 400;
+            respond_invalid_visual(res, e.client_message(), "invalid_image", /*is_anthropic=*/false);
+            return;
         } catch (const std::exception& e) {
             ++err_count_;
             res.status = 400;
@@ -752,8 +984,17 @@ void OpenAiHttpServer::run() {
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
+                VisualOverrideGuard vguard(engine_);
+                if (has_visuals && !visual_rows.empty()) {
+                    vguard.arm();
+                    apply_visual_override(prompt_ids, visual_rows, visual_grids);
+                }
                 CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
-                const int restored = engine_.prefill_with_prefix_cache(prompt_ids.data(), static_cast<int>(prompt_ids.size()), true, true);
+                const int restored = engine_.prefill_with_prefix_cache(
+                    prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                    /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
+                    /*use_prefix_cache=*/!has_visuals);
+                vguard.clear_embed();
                 if (req.is_connection_closed()) throw RequestCancelled();
 
                 ThinkSplit splitter(start_in_think);
@@ -903,6 +1144,9 @@ void OpenAiHttpServer::run() {
         auto sp_prompt = std::make_shared<std::vector<int64_t>>(std::move(prompt_ids));
         auto sp_tools  = std::make_shared<nlohmann::json>(std::move(tools));
         auto sp_stops  = std::make_shared<std::vector<std::string>>(std::move(stops));
+        auto sp_visual_rows  = std::make_shared<std::vector<float>>(std::move(visual_rows));
+        auto sp_visual_grids = std::make_shared<std::vector<VisualGrid>>(std::move(visual_grids));
+        const bool has_visuals_stream = has_visuals;
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
                 std::lock_guard<std::mutex> lk(gen_mtx_);
@@ -931,8 +1175,17 @@ void OpenAiHttpServer::run() {
                     };
 
                     auto t_start = std::chrono::steady_clock::now();
+                    VisualOverrideGuard vguard(engine_);
+                    if (has_visuals_stream && !sp_visual_rows->empty()) {
+                        vguard.arm();
+                        apply_visual_override(pids, *sp_visual_rows, *sp_visual_grids);
+                    }
                     CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
-                    const int restored = engine_.prefill_with_prefix_cache(pids.data(), static_cast<int>(pids.size()), true, true);
+                    const int restored = engine_.prefill_with_prefix_cache(
+                        pids.data(), static_cast<int>(pids.size()),
+                        /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
+                        /*use_prefix_cache=*/!has_visuals_stream);
+                    vguard.clear_embed();
                     if (!sink.is_writable()) throw RequestCancelled();
                     auto t_prefill = std::chrono::steady_clock::now();
 
@@ -1193,11 +1446,35 @@ void OpenAiHttpServer::run() {
         ChatEncodeOptions copts = parse_anthropic_think_opts(body);
         std::vector<int64_t> prompt_ids;
         bool start_in_think = false;
+        std::vector<float> visual_rows;
+        std::vector<VisualGrid> visual_grids;
+        bool has_visuals = false;
+        double visual_ms = 0.0;
+        (void)visual_ms;
         try {
             convert_anthropic_to_openai(body, o_msgs, tools);
+            nlohmann::json render_msgs = o_msgs;
+            if (count_visual_blocks(o_msgs) > 0) {
+                if (!vision_ || !vision_->loaded()) throw VisionUnavailable{};
+                const auto tv0 = std::chrono::steady_clock::now();
+                has_visuals = prepare_visuals(o_msgs, render_msgs, visual_rows, visual_grids);
+                visual_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+            }
             std::string eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
             start_in_think = (eff != "off");
-            prompt_ids = chat_.render_tokens(o_msgs, tools, copts);
+            prompt_ids = chat_.render_tokens(render_msgs, tools, copts);
+        } catch (const VisionUnavailable&) {
+            ++err_count_;
+            res.status = 400;
+            respond_invalid_visual(res, "image/video input is not available: the vision tower is not loaded on this server",
+                                   "vision_unavailable", /*is_anthropic=*/true);
+            return;
+        } catch (const VisualSourceError& e) {
+            ++err_count_;
+            std::fprintf(stderr, "[Vision] rejected visual input: %s\n", e.what());
+            res.status = 400;
+            respond_invalid_visual(res, e.client_message(), "invalid_image", /*is_anthropic=*/true);
+            return;
         } catch (const std::exception& e) {
             ++err_count_;
             res.status = 400;
@@ -1233,8 +1510,17 @@ void OpenAiHttpServer::run() {
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
+                VisualOverrideGuard vguard(engine_);
+                if (has_visuals && !visual_rows.empty()) {
+                    vguard.arm();
+                    apply_visual_override(prompt_ids, visual_rows, visual_grids);
+                }
                 CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
-                const int restored = engine_.prefill_with_prefix_cache(prompt_ids.data(), static_cast<int>(prompt_ids.size()), true, true);
+                const int restored = engine_.prefill_with_prefix_cache(
+                    prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                    /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
+                    /*use_prefix_cache=*/!has_visuals);
+                vguard.clear_embed();
                 if (req.is_connection_closed()) throw RequestCancelled();
 
                 ThinkSplit splitter(start_in_think);
@@ -1383,6 +1669,9 @@ void OpenAiHttpServer::run() {
         auto sp_prompt = std::make_shared<std::vector<int64_t>>(std::move(prompt_ids));
         auto sp_tools  = std::make_shared<nlohmann::json>(std::move(tools));
         auto sp_stops  = std::make_shared<std::vector<std::string>>(std::move(stops));
+        auto sp_visual_rows  = std::make_shared<std::vector<float>>(std::move(visual_rows));
+        auto sp_visual_grids = std::make_shared<std::vector<VisualGrid>>(std::move(visual_grids));
+        const bool has_visuals_stream = has_visuals;
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
                 std::lock_guard<std::mutex> lk(gen_mtx_);
@@ -1409,8 +1698,17 @@ void OpenAiHttpServer::run() {
                     };
 
                     auto t_start = std::chrono::steady_clock::now();
+                    VisualOverrideGuard vguard(engine_);
+                    if (has_visuals_stream && !sp_visual_rows->empty()) {
+                        vguard.arm();
+                        apply_visual_override(pids, *sp_visual_rows, *sp_visual_grids);
+                    }
                     CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
-                    const int restored = engine_.prefill_with_prefix_cache(pids.data(), static_cast<int>(pids.size()), true, true);
+                    const int restored = engine_.prefill_with_prefix_cache(
+                        pids.data(), static_cast<int>(pids.size()),
+                        /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
+                        /*use_prefix_cache=*/!has_visuals_stream);
+                    vguard.clear_embed();
                     if (!sink.is_writable()) throw RequestCancelled();
                     auto t_prefill = std::chrono::steady_clock::now();
 

@@ -18,6 +18,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Threads REQUIRED)
+find_package(OpenMP REQUIRED)
 
 # PCRE2 discovery (works with or without pkg-config)
 find_package(PkgConfig QUIET)
@@ -55,6 +56,8 @@ set(NEFON_CPU_SOURCES
     csrc/runtime/safetensors_loader.cpp
     csrc/tokenizer/qwen4_tokenizer.cpp
     csrc/tokenizer/qwen4_chat_encoder.cpp
+    csrc/multimodal/video_ingest.cpp
+    csrc/multimodal/vision_tower.cpp
     csrc/server/http_server.cpp
 )
 
@@ -85,7 +88,7 @@ if(NEFON_USE_HIP)
 
     add_library(nefon_core STATIC ${NEFON_CORE_SOURCES})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
-    target_compile_definitions(nefon_core PUBLIC __HIP_PLATFORM_AMD__=1 NEFON_ROCM=1)
+    target_compile_definitions(nefon_core PUBLIC __HIP_PLATFORM_AMD__=1 NEFON_ROCM=1 NEFON_USE_HIP=1)
     if("${CMAKE_HIP_ARCHITECTURES}" STREQUAL "gfx1100")
         target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX11=1)
     endif()
@@ -94,6 +97,7 @@ if(NEFON_USE_HIP)
         roc::hipblas
         ${PCRE2_LIBRARIES}
         Threads::Threads
+        OpenMP::OpenMP_CXX
     )
 else()
     set(CMAKE_CUDA_STANDARD 20)
@@ -126,6 +130,7 @@ else()
         CUDA::cublas
         ${PCRE2_LIBRARIES}
         Threads::Threads
+        OpenMP::OpenMP_CXX
     )
 endif()
 
@@ -145,6 +150,26 @@ if(BUILD_TESTING)
     add_executable(test_rolling_kv_layout tests/test_rolling_kv_layout.cpp)
     target_link_libraries(test_rolling_kv_layout PRIVATE nefon_core)
     add_test(NAME rolling_kv_layout COMMAND test_rolling_kv_layout)
+
+    # Multimodal vision tests (CPU + optional model weights)
+    add_executable(test_video_ingest tests/test_video_ingest.cpp)
+    target_link_libraries(test_video_ingest PRIVATE nefon_core)
+    add_test(NAME video_ingest COMMAND test_video_ingest)
+
+    add_executable(test_vision_tower_weights tests/test_vision_tower_weights.cpp)
+    target_link_libraries(test_vision_tower_weights PRIVATE nefon_core)
+    add_test(NAME vision_tower_weights COMMAND test_vision_tower_weights)
+
+    add_executable(test_multimodal_encoder tests/test_multimodal_encoder.cpp)
+    target_link_libraries(test_multimodal_encoder PRIVATE nefon_core)
+    add_test(NAME multimodal_encoder COMMAND test_multimodal_encoder)
+
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        add_test(NAME no_fork_or_shell
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_no_fork_or_shell.py
+                         ${CMAKE_CURRENT_SOURCE_DIR}/csrc ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    endif()
 
     add_executable(test_exl3_moe_unpack tests/test_exl3_moe_unpack.cu)
     target_include_directories(test_exl3_moe_unpack PRIVATE ${NEFON_INCLUDE_DIRS})

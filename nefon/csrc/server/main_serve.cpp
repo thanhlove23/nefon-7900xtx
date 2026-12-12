@@ -110,6 +110,30 @@ int main(int argc, char** argv) {
             else if (a == "--vram-arena-mib") ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next()));
             else if (a == "--max-context") scfg.max_context_override = std::stoi(next());
             else if (a == "--cap-max-tokens") scfg.cap_max_tokens = std::stoi(next());
+            else if (a == "--no-vision") scfg.vision_enabled = false;
+            else if (a == "--vision-max-attachments") {
+                scfg.vision_max_attachments = next_int();
+                if (scfg.vision_max_attachments < 1) throw std::invalid_argument("--vision-max-attachments must be >= 1");
+            }
+            else if (a == "--vision-max-pixels") {
+                scfg.vision_max_pixels = std::stoll(next());
+                if (scfg.vision_max_pixels < 1024) throw std::invalid_argument("--vision-max-pixels must be >= 1024");
+            }
+            else if (a == "--vision-min-pixels") {
+                scfg.vision_min_pixels = std::stoll(next());
+                if (scfg.vision_min_pixels < 1024) throw std::invalid_argument("--vision-min-pixels must be >= 1024");
+            }
+            else if (a == "--vision-video-side") {
+                scfg.vision_video_side = next_int();
+                if (scfg.vision_video_side < 32) throw std::invalid_argument("--vision-video-side must be >= 32");
+            }
+            else if (a == "--vision-video-fps") {
+                scfg.vision_video_fps = std::stod(next());
+                if (!std::isfinite(scfg.vision_video_fps) || scfg.vision_video_fps < 0.0)
+                    throw std::invalid_argument("--vision-video-fps must be finite and >= 0");
+            }
+            else if (a == "--vision-allow-http") scfg.vision_allow_http = true;
+            else if (a == "--vision-allow-local-files") scfg.vision_allow_local_files = true;
             else if (a == "--help" || a == "-h") {
                 std::printf("Usage: nefon-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
                             "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
@@ -119,7 +143,10 @@ int main(int argc, char** argv) {
                             "[--prefill-profile <default|lossless|photon-dsa|photon-dsa-fast>] "
                             "[--photon-dsa|--no-photon-dsa] [--photon-dsa-min-tail <tok>] [--photon-dsa-budget <tiles>] "
                             "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] [--photon-dsa-debug] "
-                            "[--vram-kv-cap <tok>] [--max-context <tok>] [--cap-max-tokens <tok>]\n");
+                            "[--vram-kv-cap <tok>] [--max-context <tok>] [--cap-max-tokens <tok>]\n"
+                            "       Multimodal: [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] "
+                            "[--vision-min-pixels 65536] [--vision-video-side 448] [--vision-video-fps 2] "
+                            "[--vision-allow-http] [--vision-allow-local-files]\n");
                 return 0;
             }
         }
@@ -188,6 +215,10 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("--rolling-kv-tail must be >= max_prefill_chunk in rolling mode");
         }
 
+        if (scfg.vision_min_pixels > scfg.vision_max_pixels) {
+            throw std::invalid_argument("--vision-min-pixels must not exceed --vision-max-pixels");
+        }
+
         if (photon_dsa >= 0) set_env_int("HF_PHOTON_DSA", photon_dsa);
         if (photon_dsa == 0 && photon_comp_bias < 0.0f) set_env_float("HF_PHOTON_COMP_BIAS", 0.0f);
         if (photon_dsa_min_tail >= 0) set_env_int("HF_PHOTON_DSA_MIN_TAIL", photon_dsa_min_tail);
@@ -215,6 +246,7 @@ int main(int argc, char** argv) {
         HyperFoldEngine engine;
         engine.init(model_dir, ecfg);
 
+        scfg.model_dir = model_dir;
         OpenAiHttpServer server(engine, tok, scfg);
         g_server = &server;
         std::signal(SIGPIPE, SIG_IGN);

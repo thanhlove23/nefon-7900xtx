@@ -1,12 +1,15 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "engine.hpp"
 #include "tokenizer.hpp"
 #include "chat_encoder.hpp"
+#include "vision_tower.hpp"
 
 namespace hf {
 
@@ -19,6 +22,15 @@ struct ServerConfig {
     int max_context_override = 0; // 0 = use engine_.total_context_capacity()
     std::string prefill_profile = "legacy";
     int prefill_chunk = 1024;
+    std::string model_dir;                 // model weights dir; enables the vision tower
+    bool vision_enabled = true;            // --no-vision disables multimodal tower
+    int vision_max_attachments = 16;       // --vision-max-attachments
+    bool vision_allow_http = false;        // --vision-allow-http
+    bool vision_allow_local_files = false; // --vision-allow-local-files
+    int64_t vision_max_pixels = 589824;    // --vision-max-pixels
+    int64_t vision_min_pixels = 65536;     // --vision-min-pixels
+    int vision_video_side = 448;           // --vision-video-side
+    double vision_video_fps = 2.0;         // --vision-video-fps
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).
@@ -44,10 +56,20 @@ private:
         int top_k,
         uint64_t& rng_state) const;
 
+    bool prepare_visuals(const nlohmann::json& messages,
+                         nlohmann::json& out_messages,
+                         std::vector<float>& out_rows,
+                         std::vector<VisualGrid>& out_grids) const;
+
+    void apply_visual_override(const std::vector<int64_t>& prompt_ids,
+                               const std::vector<float>& visual_rows,
+                               const std::vector<VisualGrid>& grids) const;
+
     HyperFoldEngine& engine_;
     const Qwen4Tokenizer& tok_;
     Qwen4ChatEncoder chat_;
     ServerConfig cfg_;
+    std::unique_ptr<VisionTower> vision_;
     std::mutex gen_mtx_;
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> err_count_{0};

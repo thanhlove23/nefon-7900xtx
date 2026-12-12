@@ -99,6 +99,13 @@ public:
 
     bool has_disjoint_heads() const { return disjoint_heads_; }
 
+    // --- Visual embedding override -----------------------------------------
+    void set_visual_embedding_override(int64_t image_pad_id,
+                                       int64_t video_pad_id,
+                                       std::vector<float> rows);
+    void clear_visual_embedding_override();
+    bool has_visual_embedding_override() const { return !visual_override_rows_.empty(); }
+
     // Raw table accessors for zero-repack loader
     int16_t* ngram_table_ptr() { return static_cast<int16_t*>(ngram_region_.ptr); }
     const int16_t* ngram_table_ptr() const { return static_cast<const int16_t*>(ngram_region_.ptr); }
@@ -140,6 +147,10 @@ private:
 
     // Pinned host staging buffers for low-latency DMA bursts
     __nv_bfloat16* h_embed_stage_ = nullptr;
+    int64_t visual_override_image_pad_id_ = -1;
+    int64_t visual_override_video_pad_id_ = -1;
+    size_t  visual_override_cursor_ = 0;
+    std::vector<float> visual_override_rows_;
     int16_t* h_ngram_stage_ = nullptr;
     int32_t* h_ngram_inv_stage_ = nullptr;
     int32_t* h_ngram_heads_stage_ = nullptr;
