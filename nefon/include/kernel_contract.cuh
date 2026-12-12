@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -10,6 +11,24 @@
 #include "model_weights.cuh"
 
 namespace hf {
+
+inline int rolling_kv_compaction_batch_count(
+    int exact_tokens,
+    int physical_tokens,
+    int append_tokens,
+    int max_physical_tokens,
+    int exact_tail_tokens,
+    int batch_tokens
+) {
+    if (append_tokens <= 0 || batch_tokens <= 0) return 0;
+    const int exact_excess = exact_tokens + append_tokens - (exact_tail_tokens + batch_tokens - 1);
+    const int physical_excess = physical_tokens + append_tokens - max_physical_tokens;
+    const int slots_freed = batch_tokens - batch_tokens / 8;
+    const int exact_batches = exact_excess > 0 ? (exact_excess + batch_tokens - 1) / batch_tokens : 0;
+    const int capacity_batches = physical_excess > 0 && slots_freed > 0
+        ? (physical_excess + slots_freed - 1) / slots_freed : 0;
+    return std::max(exact_batches, capacity_batches);
+}
 
 struct PhotonGdnLayerGate;
 struct QsaPhotonCoarseHooks;
@@ -60,6 +79,7 @@ struct DualSlotRecurrentState {
 struct QsaPagedKvCache {
     static constexpr int PAGE_SIZE    = ModelConfig::KV_PAGE_SIZE;   // 256 tokens/page
     static constexpr int BLOCKS_PAGE  = PAGE_SIZE / ModelConfig::QSA_IDX_COMPRESS; // 64 blocks/page
+    static constexpr int ROLLING_COMPACT_BATCH = 2048;
     static constexpr int KV_HEADS     = ModelConfig::QSA_NUM_KV_HEADS; // 2
     static constexpr int HEAD_DIM     = ModelConfig::QSA_HEAD_DIM;     // 256
     static constexpr int GROUPS_HEAD  = HEAD_DIM / ModelConfig::KV_QUANT_GROUP; // 8 groups of 32
@@ -84,9 +104,12 @@ struct QsaPagedKvCache {
     int num_pages = 0;
     int max_tokens = 0;
     int seq_len = 0;            // committed token count currently in KV cache
+    int logical_seq_len = 0;    // absolute token position in rolling mode; seq_len remains physical occupancy
+    int compressed_prefix_len = 0; // physical slots at the front that summarize 8 logical tokens each
+    bool rolling_photon_kv = false;
 
     void init_from_remaining_arena(StaticGpuArena& arena);
-    void reset() { seq_len = 0; }
+    void reset() { seq_len = logical_seq_len = compressed_prefix_len = 0; }
 };
 
 // ============================================================================

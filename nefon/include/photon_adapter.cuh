@@ -91,6 +91,7 @@ struct QsaPhotonCoarseHooks {
     const half* h_bar_2 = nullptr;                  // [8 * M_c, 2048] FP16 post-L2 collapsed hidden states
     int coarse_base_pos = 0;                        // exact token start position of this macro-window
     bool mode_b_recgen  = false;                    // true => write 1 compressed KV slot per chunk
+    bool rolling_hybrid = false;                    // coarse RoPE uses logical chunk centers; QSA storage remains physical
     // Optional capture buffers for offline 4-GPU PHOTON distillation trace dumping:
     half* dump_k_raw_out     = nullptr;             // [M, 512] FP16 (exact or coarse)
     half* dump_v_out         = nullptr;             // [M, 512] FP16
@@ -190,6 +191,20 @@ void launch_photon_skip_kv_write_mode_a(
 void launch_photon_mode_b_compact(
     QsaPagedKvCache& kv,
     int num_exact_tokens,           // multiple of 8 (prefix region to compact 8->1)
+    cudaStream_t stream
+);
+void launch_photon_mode_b_compact_range(
+    QsaPagedKvCache& kv,
+    int source_start,
+    int num_exact_tokens,
+    int destination_start,
+    cudaStream_t stream
+);
+void launch_photon_mode_b_shift_tail(
+    QsaPagedKvCache& kv,
+    int source_start,
+    int destination_start,
+    int num_tokens,
     cudaStream_t stream
 );
 

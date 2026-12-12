@@ -117,10 +117,8 @@ __global__ void test_mma_m16n8k16_kernel(const half* A, const half* B, const flo
 static float cpu_decode_mul1(uint16_t w) {
     uint32_t x = static_cast<uint32_t>(w) * hf::EXL3_MUL1_CONST;
     int32_t s = static_cast<int32_t>(hf::EXL3_MUL1_ACC);
-    for (int b = 0; b < 4; ++b) {
-        int8_t sb = static_cast<int8_t>((x >> (b * 8)) & 0xFFu);
-        s += sb;
-    }
+    for (int b = 0; b < 4; ++b)
+        s += static_cast<int>((x >> (b * 8)) & 0xFFu);
     uint16_t h16 = static_cast<uint16_t>(s);
     // Exact fp16 decode via __half
     half h = *reinterpret_cast<const half*>(&h16);

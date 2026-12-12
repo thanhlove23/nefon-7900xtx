@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <vector>
 
 namespace hf {
@@ -19,6 +20,13 @@ inline float bf16_bits_to_float(uint16_t bits) {
     float f = 0.0f;
     std::memcpy(&f, &u, sizeof(float));
     return f;
+}
+
+void require_shape(const SafetensorsLoader& loader, const std::string& key,
+                   std::initializer_list<int64_t> shape) {
+    if (loader.get_info(key).shape != std::vector<int64_t>(shape)) {
+        throw std::runtime_error("Unexpected tensor shape for " + key);
+    }
 }
 
 // Convert FP16 or BF16 safetensor to FP32 on GPU with optional +bias (e.g., +1.0 for zero-init norms)
@@ -131,6 +139,7 @@ __global__ void transpose_chunk_to_out_in_f16_kernel(
 const half* load_f16_or_exl3(const SafetensorsLoader& loader, StaticGpuArena& arena,
                              const std::string& prefix, int in_f, int out_f, cudaStream_t stream) {
     if (loader.has_tensor(prefix + ".weight")) {
+        require_shape(loader, prefix + ".weight", {out_f, in_f});
         return load_f16(loader, arena, prefix + ".weight", 0.0f, stream);
     }
     const std::string tkey = prefix + ".trellis";
@@ -188,6 +197,7 @@ const half* load_f16_or_exl3(const SafetensorsLoader& loader, StaticGpuArena& ar
 GatedResidualWeights load_gated_residual(const SafetensorsLoader& loader, StaticGpuArena& arena,
                                          const std::string& prefix, bool has_inject, cudaStream_t stream) {
     GatedResidualWeights gr{};
+    require_shape(loader, prefix + ".hc_norm.weight", {ModelConfig::HC_FLAT_DIM});
     gr.has_inject = has_inject;
     gr.hc_norm_plus1 = load_f16(loader, arena, prefix + ".hc_norm.weight", 1.0f, stream);
     gr.down = load_f16_or_exl3(loader, arena, prefix + ".input_mix_weight_down",
@@ -195,6 +205,8 @@ GatedResidualWeights load_gated_residual(const SafetensorsLoader& loader, Static
     gr.up   = load_f16_or_exl3(loader, arena, prefix + ".input_mix_weight_up",
                                ModelConfig::HC_RANK, ModelConfig::HC_FLAT_DIM, stream);
     if (has_inject) {
+        require_shape(loader, prefix + ".block_inject_weight.weight",
+                      {ModelConfig::HC_MULT, ModelConfig::HC_FLAT_DIM});
         gr.inject = load_f16(loader, arena, prefix + ".block_inject_weight.weight", 0.0f, stream);
     }
     return gr;
@@ -215,51 +227,109 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
     constexpr size_t H  = ModelConfig::HIDDEN_SIZE;              // 2048
     constexpr size_t I  = ModelConfig::MOE_INTERMEDIATE;         // 512
 
-    const auto& exp0_info = loader.get_info(prefix + ".experts.0.gate_proj.trellis");
-    moe.routed_bits = static_cast<int>(exp0_info.shape[2] / 16); // 4 (backbone) or 3 (MTP)
-    const size_t TS = 128ULL * 32ULL * static_cast<size_t>(16 * moe.routed_bits);
-    moe.routed_trellis_stride = TS;
+    auto family_layout = [&](const char* proj, size_t in_f, size_t out_f,
+                             int& bits, size_t& stride) {
+        for (int e = 0; e < E; ++e) {
+            const std::string ep = prefix + ".experts." + std::to_string(e) + "." + proj;
+            const auto& info = loader.get_info(ep + ".trellis");
+            if (info.dtype != "I16" || info.shape.size() != 3 || info.shape[0] != in_f / 16 ||
+                info.shape[1] != out_f / 16 || info.shape[2] % 16 != 0) {
+                throw std::runtime_error("Unexpected routed EXL3 trellis shape for " + ep);
+            }
+            const int ebits = static_cast<int>(info.shape[2] / 16);
+            if (ebits != 3 && ebits != 4 && ebits != 5 && ebits != 6) {
+                throw std::runtime_error("Unsupported routed EXL3 bitrate " + std::to_string(ebits) + " for " + ep);
+            }
+            const size_t estride = static_cast<size_t>(info.nbytes / sizeof(uint16_t));
+            const size_t expected = (in_f / 16) * (out_f / 16) * static_cast<size_t>(16 * ebits);
+            const auto& suh_info = loader.get_info(ep + ".suh");
+            const auto& svh_info = loader.get_info(ep + ".svh");
+            if (estride != expected || info.nbytes != expected * sizeof(uint16_t) ||
+                suh_info.dtype != "F16" || suh_info.shape != std::vector<int64_t>{static_cast<int64_t>(in_f)} ||
+                svh_info.dtype != "F16" || svh_info.shape != std::vector<int64_t>{static_cast<int64_t>(out_f)} ||
+                loader.has_tensor(ep + ".mcg") != moe.is_mcg || (ebits == 5 && moe.is_mcg)) {
+                throw std::runtime_error("Unsupported routed EXL3 layout or codebook for " + ep);
+            }
+            if (e == 0) {
+                bits = ebits;
+                stride = estride;
+            } else if (bits != ebits || stride != estride) {
+                throw std::runtime_error("Routed experts must use a uniform EXL3 layout for " + ep);
+            }
+        }
+    };
+    moe.is_mcg = loader.has_tensor(prefix + ".experts.0.gate_proj.mcg");
+    family_layout("gate_proj", H, I, moe.gate_bits, moe.gate_trellis_stride);
+    family_layout("up_proj", H, I, moe.up_bits, moe.up_trellis_stride);
+    family_layout("down_proj", I, H, moe.down_bits, moe.down_trellis_stride);
+    auto supported_shared_bits = [](int bits) { return bits == 5 || bits == 6 || bits == 8; };
+    auto validate_shared_layout = [&](const char* proj, size_t in_f, size_t out_f, const Exl3Linear& w) {
+        const std::string sp = prefix + ".shared_expert." + proj;
+        const auto& info = loader.get_info(sp + ".trellis");
+        if (info.dtype != "I16" || info.shape.size() != 3 || info.shape[0] != in_f / 16 ||
+            info.shape[1] != out_f / 16 || info.shape[2] % 16 != 0) {
+            throw std::runtime_error("Unexpected shared EXL3 trellis shape for " + sp);
+        }
+        const int bits = static_cast<int>(info.shape[2] / 16);
+        const size_t expected = (in_f / 16) * (out_f / 16) * static_cast<size_t>(16 * bits);
+        const auto& suh_info = loader.get_info(sp + ".suh");
+        const auto& svh_info = loader.get_info(sp + ".svh");
+        if (bits != w.bits || !supported_shared_bits(bits) ||
+            info.nbytes != expected * sizeof(uint16_t) ||
+            suh_info.dtype != "F16" || suh_info.shape != std::vector<int64_t>{static_cast<int64_t>(in_f)} ||
+            svh_info.dtype != "F16" || svh_info.shape != std::vector<int64_t>{static_cast<int64_t>(out_f)} ||
+            loader.has_tensor(sp + ".mcg") != moe.is_mcg) {
+            throw std::runtime_error("Unsupported shared EXL3 layout or codebook for " + sp);
+        }
+    };
+    validate_shared_layout("gate_proj", H, ModelConfig::SHARED_INTERMEDIATE, moe.shared_gate);
+    validate_shared_layout("up_proj", H, ModelConfig::SHARED_INTERMEDIATE, moe.shared_up);
+    validate_shared_layout("down_proj", ModelConfig::SHARED_INTERMEDIATE, H, moe.shared_down);
+    if (moe.shared_gate.bits != moe.shared_up.bits ||
+        !supported_shared_bits(moe.shared_gate.bits) ||
+        !supported_shared_bits(moe.shared_down.bits) ||
+        moe.shared_gate.is_mcg != moe.is_mcg || moe.shared_up.is_mcg != moe.is_mcg ||
+        moe.shared_down.is_mcg != moe.is_mcg) {
+        throw std::runtime_error("Unsupported shared routed EXL3 layout or codebook for " + prefix);
+    }
 
-    uint16_t* g_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.gate.trellis");
+    uint16_t* g_tr = arena.alloc_typed<uint16_t>(E * moe.gate_trellis_stride, "moe.gate.trellis");
     half* g_su     = arena.alloc_typed<half>(E * H, "moe.gate.suh");
     half* g_sv     = arena.alloc_typed<half>(E * I, "moe.gate.svh");
 
-    uint16_t* u_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.up.trellis");
+    uint16_t* u_tr = arena.alloc_typed<uint16_t>(E * moe.up_trellis_stride, "moe.up.trellis");
     half* u_su     = arena.alloc_typed<half>(E * H, "moe.up.suh");
     half* u_sv     = arena.alloc_typed<half>(E * I, "moe.up.svh");
 
-    uint16_t* d_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.down.trellis");
+    uint16_t* d_tr = arena.alloc_typed<uint16_t>(E * moe.down_trellis_stride, "moe.down.trellis");
     half* d_su     = arena.alloc_typed<half>(E * I, "moe.down.suh");
     half* d_sv     = arena.alloc_typed<half>(E * H, "moe.down.svh");
 
     // Batch-copy contiguous host buffer -> single GPU memcpy per tensor family (zero repacking, fast load!)
-    std::vector<uint16_t> h_tr(E * TS);
-    std::vector<half> h_h(E * H);
-    std::vector<half> h_i(E * I);
-
-    auto load_family = [&](const char* proj, uint16_t* d_t, half* d_s1, half* d_s2, size_t s1_dim, size_t s2_dim) {
+    auto load_family = [&](const char* proj, uint16_t* d_t, half* d_s1, half* d_s2,
+                           size_t stride, size_t s1_dim, size_t s2_dim) {
+        std::vector<uint16_t> h_tr(E * stride);
         std::vector<half> hb1(E * s1_dim);
         std::vector<half> hb2(E * s2_dim);
         for (int e = 0; e < E; ++e) {
             std::string ep = prefix + ".experts." + std::to_string(e) + "." + proj;
-            loader.copy_to_host(ep + ".trellis", h_tr.data() + static_cast<size_t>(e) * TS, TS * 2);
+            loader.copy_to_host(ep + ".trellis", h_tr.data() + static_cast<size_t>(e) * stride, stride * sizeof(uint16_t));
             loader.copy_to_host(ep + ".suh", hb1.data() + static_cast<size_t>(e) * s1_dim, s1_dim * 2);
             loader.copy_to_host(ep + ".svh", hb2.data() + static_cast<size_t>(e) * s2_dim, s2_dim * 2);
         }
-        HF_CUDA_CHECK(cudaMemcpyAsync(d_t, h_tr.data(), E * TS * 2, cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_t, h_tr.data(), E * stride * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaMemcpyAsync(d_s1, hb1.data(), E * s1_dim * 2, cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaMemcpyAsync(d_s2, hb2.data(), E * s2_dim * 2, cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     };
 
-    load_family("gate_proj", g_tr, g_su, g_sv, H, I);
-    load_family("up_proj",   u_tr, u_su, u_sv, H, I);
-    load_family("down_proj", d_tr, d_su, d_sv, I, H);
+    load_family("gate_proj", g_tr, g_su, g_sv, moe.gate_trellis_stride, H, I);
+    load_family("up_proj",   u_tr, u_su, u_sv, moe.up_trellis_stride, H, I);
+    load_family("down_proj", d_tr, d_su, d_sv, moe.down_trellis_stride, I, H);
 
     moe.gate_trellis = g_tr; moe.gate_suh = g_su; moe.gate_svh = g_sv;
     moe.up_trellis   = u_tr; moe.up_suh   = u_su; moe.up_svh   = u_sv;
     moe.down_trellis = d_tr; moe.down_suh = d_su; moe.down_svh = d_sv;
-    moe.is_mcg       = loader.has_tensor(prefix + ".experts.0.gate_proj.mcg");
 }
 
 void load_qsa_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
@@ -268,8 +338,24 @@ void load_qsa_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
     qsa.k_proj = load_exl3_linear(loader, arena, prefix + ".k_proj", ModelConfig::HIDDEN_SIZE, ModelConfig::QSA_KV_OUT_DIM, stream);
     qsa.v_proj = load_exl3_linear(loader, arena, prefix + ".v_proj", ModelConfig::HIDDEN_SIZE, ModelConfig::QSA_KV_OUT_DIM, stream);
     qsa.o_proj = load_exl3_linear(loader, arena, prefix + ".o_proj", ModelConfig::QSA_O_IN_DIM, ModelConfig::HIDDEN_SIZE, stream);
-    qsa.index_qk_proj = load_exl3_linear(loader, arena, prefix + ".indexer.index_qk_proj",
-                                         ModelConfig::HIDDEN_SIZE, ModelConfig::QSA_IDX_OUT_DIM, stream);
+    const std::string idx_prefix = prefix + ".indexer.index_qk_proj";
+    qsa.index_qk_proj_f16 = nullptr;
+    qsa.index_qk_proj = Exl3Linear{};
+    if (loader.has_tensor(idx_prefix + ".weight")) {
+        const auto& info = loader.get_info(idx_prefix + ".weight");
+        if (info.dtype != "F16" || info.shape.size() != 2 ||
+            info.shape[0] != ModelConfig::QSA_IDX_OUT_DIM || info.shape[1] != ModelConfig::HIDDEN_SIZE) {
+            throw std::runtime_error("Unexpected dense QSA indexer layout for " + idx_prefix);
+        }
+        qsa.index_qk_proj_f16 = load_f16(loader, arena, idx_prefix + ".weight", 0.0f, stream);
+    } else {
+        qsa.index_qk_proj = load_exl3_linear(loader, arena, idx_prefix,
+                                             ModelConfig::HIDDEN_SIZE, ModelConfig::QSA_IDX_OUT_DIM, stream);
+    }
+    require_shape(loader, prefix + ".q_norm.weight", {256});
+    require_shape(loader, prefix + ".k_norm.weight", {256});
+    require_shape(loader, prefix + ".indexer.q_layernorm.weight", {ModelConfig::QSA_IDX_HEAD_DIM});
+    require_shape(loader, prefix + ".indexer.k_layernorm.weight", {ModelConfig::QSA_IDX_HEAD_DIM});
     qsa.q_norm_p1     = load_norm_f32(loader, arena, prefix + ".q_norm.weight", 1.0f, stream);
     qsa.k_norm_p1     = load_norm_f32(loader, arena, prefix + ".k_norm.weight", 1.0f, stream);
     qsa.idx_q_norm_p1 = load_norm_f32(loader, arena, prefix + ".indexer.q_layernorm.weight", 1.0f, stream);
@@ -302,12 +388,22 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
 
     const size_t start_off = arena.used();
 
-    // 1. Host DRAM HugePages: embed_tokens (BF16) + 128 ngram shards (EXL3-4bpw or on-the-fly Q8 from BF16) + metadata
+    // 1. Host DRAM HugePages: embed_tokens (BF16) + 128 ngram shards + metadata
     is_mcg = loader.has_tensor("lm_head.mcg");
     const std::string ple_emb_pfx = "model.language_model.layers.1.ple.ple_embedding.";
     const std::string ng_pfx      = ple_emb_pfx + "ngram_embedding.";
     ple_is_bf16 = loader.has_tensor(ng_pfx + "shard_0.weight");
-    const int ple_fmt = ple_is_bf16 ? 2 : 0; // On-the-fly Q8 (19.67 GiB) when source shards are BF16!
+    int ple_fmt = ple_is_bf16 ? 2 : 0; // Preserve the prequantized K8 ring when the shard width is 65 words.
+    if (!ple_is_bf16) {
+        const auto& info = loader.get_info(ng_pfx + "shard_0.trellis");
+        if (info.dtype != "I16" || info.shape.size() != 2 || info.shape[0] != ModelConfig::PLE_SHARD_ROWS) {
+            throw std::runtime_error("Unexpected ngram shard layout for " + info.name);
+        }
+        if (info.shape[1] == ModelConfig::PLE_K8_ROW_WORDS) ple_fmt = 3;
+        else if (info.shape[1] != ModelConfig::PLE_ROW_WORDS) {
+            throw std::runtime_error("Unsupported ngram row width in " + info.name);
+        }
+    }
     host_dma.ensure_ngram_table(ple_fmt);
 
     loader.copy_to_host("model.language_model.embed_tokens.weight",
@@ -331,6 +427,13 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
 
     // 2. GPU PLE weights (layers.1.ple)
     const std::string ple_pfx = "model.language_model.layers.1.ple";
+    if (ple_fmt == 3) {
+        const auto& info = loader.get_info(ng_pfx + "head_bias");
+        if (info.dtype != "F16" || info.shape.size() != 2 ||
+            info.shape[0] != ModelConfig::PLE_NUM_HEADS || info.shape[1] != ModelConfig::PLE_HEAD_DIM) {
+            throw std::runtime_error("Unexpected EXL3-8bpw ngram head bias layout");
+        }
+    }
     ple.ple_format    = ple_fmt;
     ple.key_proj      = load_f16_or_exl3(loader, arena, ple_pfx + ".key_proj",
                                          ModelConfig::PLE_EMBED_DIM, ModelConfig::HC_FLAT_DIM, stream);
@@ -339,6 +442,7 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
     ple.norm_key_p1   = load_norm_f32(loader, arena, ple_pfx + ".norm_key.weight", 1.0f, stream);
     ple.norm_query_p1 = load_norm_f32(loader, arena, ple_pfx + ".norm_query.weight", 1.0f, stream);
     ple.norm_conv_p1  = load_norm_f32(loader, arena, ple_pfx + ".norm_conv.weight", 1.0f, stream);
+    require_shape(loader, ple_pfx + ".conv1d.weight", {ModelConfig::HC_FLAT_DIM, 1, ModelConfig::PLE_CONV_K});
     ple.conv1d        = load_f16(loader, arena, ple_pfx + ".conv1d.weight", 0.0f, stream);
     ple.head_bias     = (!ple_is_bf16 && loader.has_tensor(ng_pfx + "head_bias"))
                       ? load_f16(loader, arena, ng_pfx + "head_bias", 0.0f, stream)

@@ -178,6 +178,30 @@ static inline uint16_t f32_to_f16_bits_cpu(float f) {
 
 void SafetensorsLoader::load_ngram_shards_to_host(int16_t* dst_base, size_t dst_bytes, int ple_format) const {
     const std::string pfx = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_";
+    if (ple_format == 3) {
+        const size_t expected = static_cast<size_t>(ModelConfig::PLE_TOTAL_ROWS) * ModelConfig::PLE_K8_ROW_BYTES;
+        if (expected > dst_bytes) {
+            throw std::runtime_error("SafetensorsLoader: ngram_table HugePage buffer too small for EXL3-8bpw");
+        }
+        size_t total_copied = 0;
+        for (int s = 0; s < ModelConfig::PLE_NGRAM_SHARDS; ++s) {
+            const std::string key = pfx + std::to_string(s) + ".trellis";
+            const auto& info = get_info(key);
+            if (info.dtype != "I16" || info.shape.size() != 2 ||
+                info.shape[0] != ModelConfig::PLE_SHARD_ROWS || info.shape[1] != ModelConfig::PLE_K8_ROW_WORDS ||
+                info.nbytes != static_cast<size_t>(ModelConfig::PLE_SHARD_ROWS) * ModelConfig::PLE_K8_ROW_BYTES) {
+                throw std::runtime_error("SafetensorsLoader: unexpected EXL3-8bpw ngram shard layout for " + key);
+            }
+            std::memcpy(reinterpret_cast<uint8_t*>(dst_base) + total_copied, raw_ptr(key), info.nbytes);
+            total_copied += info.nbytes;
+        }
+        if (total_copied != expected) {
+            throw std::runtime_error("SafetensorsLoader: EXL3-8bpw ngram shard byte count mismatch");
+        }
+        std::fprintf(stderr, "[Loader] Loaded 128 EXL3-8bpw mul1 ngram shards (%.2f GiB) into 2MB HugePages\n",
+                     double(total_copied) / double(1ULL << 30));
+        return;
+    }
     if (ple_format == 2) {
         // On-the-fly multithreaded BF16 -> per-row symmetric INT8 + FP16 scale (132 B/row = 19.67 GiB!)
         const size_t expected = static_cast<size_t>(ModelConfig::PLE_TOTAL_ROWS) * ModelConfig::PLE_Q8_ROW_BYTES;

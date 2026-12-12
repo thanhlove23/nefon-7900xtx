@@ -174,6 +174,52 @@ private:
     std::unordered_map<Hash128, ImprintEntry, Hash128Hasher> entries_;
 };
 
+// One RAM copy of the latest hybrid prompt state, independent of PrefixRingCache's HugePage ring.
+class RollingHybridCheckpoint {
+public:
+    struct SnapshotInfo {
+        int logical_len = 0;
+        int learned_prefix_tokens = 0;
+        int physical_len = 0;
+        int compressed_prefix_len = 0;
+    };
+
+    // `logical_len` is the prefix cut; `total_prompt_len` leaves at least one token to run exactly.
+    bool capture(
+        const int64_t* prefix_tokens,
+        int logical_len,
+        int total_prompt_len,
+        int learned_prefix_tokens,
+        int physical_len,
+        int compressed_prefix_len,
+        const DualSlotRecurrentState& state,
+        const QsaPagedKvCache& kv,
+        cudaStream_t stream
+    );
+
+    // Restores only when the request extends the saved prefix and matches every saved token ID.
+    bool restore_if_prefix_matches(
+        const int64_t* prompt_tokens,
+        int prompt_len,
+        DualSlotRecurrentState& state,
+        QsaPagedKvCache& kv,
+        cudaStream_t stream,
+        SnapshotInfo& out
+    ) const;
+
+    void clear();
+
+private:
+    std::vector<int64_t> tokens_;
+    std::vector<uint8_t> data_;
+    SnapshotInfo info_{};
+    int max_tokens_ = 0;
+    int max_blocks_ = 0;
+    int num_pages_ = 0;
+    int64_t ple_last_ids_[2] = {ModelConfig::PLE_EOS_TOKEN_ID, ModelConfig::PLE_EOS_TOKEN_ID};
+    bool valid_ = false;
+};
+
 // Pack / unpack the 2,048-token QSA KV chunk starting at `tok_start` (multiple of BLOCK_TOKENS) to / from a
 // contiguous GPU staging buffer of PrefixRingCache::KV_CHUNK_BYTES (all 10 layers, K/V int8 + scales + idx pool).
 void kv_chunk_pack(const QsaPagedKvCache& kv, int tok_start, uint8_t* d_dst, cudaStream_t stream);

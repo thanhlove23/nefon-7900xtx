@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 namespace hf {
 
@@ -88,7 +89,8 @@ void exl3_prefill_gemm_142t_kernel(
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
     const int n_tiles_total = N >> 4;
     const int nt_base = bn >> 4;
-    const Dq6LaneMeta m6(lane_id);
+      const Dq5LaneMeta m5(lane_id);
+      const Dq6LaneMeta m6(lane_id);
 
     const int n_loc0 = group_id;
     const int n_loc1 = group_id + 8;
@@ -129,6 +131,19 @@ void exl3_prefill_gemm_142t_kernel(
             for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
                 uint32_t a0, a1, a2, a3;
                 dq8_mul1_4bit_reg_mma_a(bws[kt_loc], lane_id, a0, a1, a2, a3, is_mcg);
+                const int bk0 = kt_loc * 16 + k_loc0;
+                const int bk1 = kt_loc * 16 + k_loc1;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk0]) = a0;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk0]) = a1;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk1]) = a2;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk1]) = a3;
+            }
+        } else if constexpr (K_BITS == 5) {
+            #pragma unroll
+            for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+                const uint32_t* tpc = tp + static_cast<size_t>(kt_loc) * kt_stride_u32;
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_5bit_mma_a(tpc, m5, a0, a1, a2, a3);
                 const int bk0 = kt_loc * 16 + k_loc0;
                 const int bk1 = kt_loc * 16 + k_loc1;
                 *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk0]) = a0;
@@ -330,16 +345,23 @@ void launch_exl3_linear_prefill(
             x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features, w.is_mcg);
         else          exl3_prefill_gemm_142t_kernel<4, 64, false><<<grid, 256, 0, stream>>>(
             x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features, w.is_mcg);
+    } else if (w.bits == 5) {
+        if (out_fp32) exl3_prefill_gemm_142t_kernel<5, 64, true><<<grid, 256, 0, stream>>>(
+            x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features, w.is_mcg);
+        else          exl3_prefill_gemm_142t_kernel<5, 64, false><<<grid, 256, 0, stream>>>(
+            x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features, w.is_mcg);
     } else if (w.bits == 8) {
         if (out_fp32) exl3_prefill_gemm_142t_kernel<8, 64, true><<<grid, 256, 0, stream>>>(
             x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features, w.is_mcg);
         else          exl3_prefill_gemm_142t_kernel<8, 64, false><<<grid, 256, 0, stream>>>(
             x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features, w.is_mcg);
-    } else {
+    } else if (w.bits == 6) {
         if (out_fp32) exl3_prefill_gemm_142t_kernel<6, 64, true><<<grid, 256, 0, stream>>>(
             x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features, w.is_mcg);
         else          exl3_prefill_gemm_142t_kernel<6, 64, false><<<grid, 256, 0, stream>>>(
             x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features, w.is_mcg);
+    } else {
+        throw std::runtime_error("Unsupported EXL3 prefill bitrate " + std::to_string(w.bits));
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -645,6 +667,10 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
     const half* __restrict__ up_svh,           // [256, 512]
     const half* __restrict__ down_suh,         // [256, 512]
     half* __restrict__ h_down_rot,             // [M*8, 512] pre-rotated for down_proj!
+    int gate_bits,
+    int up_bits,
+    size_t gate_stride,
+    size_t up_stride,
     bool is_mcg
 ) {
     const int t_idx = blockIdx.x;
@@ -668,7 +694,8 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8; // 72 halfs = 144 B (16B-aligned + ZERO Smem bank conflicts!)
     constexpr int NUM_STEPS = ModelConfig::HIDDEN_SIZE / BK; // 32
-    constexpr int TILE_U32 = 32; // 4-bpw
+    const size_t gate_tile_u32 = static_cast<size_t>(8 * gate_bits);
+    const size_t up_tile_u32 = static_cast<size_t>(8 * up_bits);
 
     union SharedMem {
         struct {
@@ -683,10 +710,13 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
     __shared__ SharedMem smem;
 
     const uint32_t* g_tr = reinterpret_cast<const uint32_t*>(
-        gate_trellis + static_cast<size_t>(e) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE) + n_tile * TILE_U32;
+        gate_trellis + static_cast<size_t>(e) * gate_stride) + n_tile * gate_tile_u32;
     const uint32_t* u_tr = reinterpret_cast<const uint32_t*>(
-        up_trellis + static_cast<size_t>(e) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE) + n_tile * TILE_U32;
-    constexpr size_t KT_STRIDE_U32 = static_cast<size_t>(N_TILES) * TILE_U32;
+        up_trellis + static_cast<size_t>(e) * up_stride) + n_tile * up_tile_u32;
+    const size_t gate_kt_stride_u32 = static_cast<size_t>(N_TILES) * gate_tile_u32;
+    const size_t up_kt_stride_u32 = static_cast<size_t>(N_TILES) * up_tile_u32;
+    const Dq5LaneMeta m5(lane);
+    const Dq6LaneMeta m6(lane);
 
     const half* xg_base = x_gate_rot + static_cast<size_t>(off) * ModelConfig::HIDDEN_SIZE;
     const half* xu_base = x_up_rot   + static_cast<size_t>(off) * ModelConfig::HIDDEN_SIZE;
@@ -725,13 +755,13 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             const int k_base = ks * 16;
-            uint32_t gw = __ldg(g_tr + lane);
-            uint32_t uw = __ldg(u_tr + lane);
-            g_tr += KT_STRIDE_U32;
-            u_tr += KT_STRIDE_U32;
+            const uint32_t* g_tile = g_tr;
+            const uint32_t* u_tile = u_tr;
+            g_tr += gate_kt_stride_u32;
+            u_tr += up_kt_stride_u32;
 
             uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(gw, lane, a0, a1, a2, a3, is_mcg);
+            dq8_moe_routed_mma_a(g_tile, lane, gate_bits, is_mcg, m5, m6, a0, a1, a2, a3);
             const hf_half16_t ga_vec = pack_mma_a_to_wmma16(a0, a1, a2, a3, lane);
             #pragma unroll
             for (int c16 = 0; c16 < 2; ++c16) {
@@ -746,7 +776,7 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
                 }
             }
 
-            dq8_mul1_4bit_reg_mma_a(uw, lane, a0, a1, a2, a3, is_mcg);
+            dq8_moe_routed_mma_a(u_tile, lane, up_bits, is_mcg, m5, m6, a0, a1, a2, a3);
             const hf_half16_t ua_vec = pack_mma_a_to_wmma16(a0, a1, a2, a3, lane);
             #pragma unroll
             for (int c16 = 0; c16 < 2; ++c16) {
@@ -805,13 +835,13 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
             const int k0 = ks * 16 + k_off0;
             const int k1 = ks * 16 + k_off1;
 
-            uint32_t gw = __ldg(g_tr + lane);
-            uint32_t uw = __ldg(u_tr + lane);
-            g_tr += KT_STRIDE_U32;
-            u_tr += KT_STRIDE_U32;
+            const uint32_t* g_tile = g_tr;
+            const uint32_t* u_tile = u_tr;
+            g_tr += gate_kt_stride_u32;
+            u_tr += up_kt_stride_u32;
 
             uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(gw, lane, a0, a1, a2, a3, is_mcg);
+            dq8_moe_routed_mma_a(g_tile, lane, gate_bits, is_mcg, m5, m6, a0, a1, a2, a3);
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 if (c < n_chunks8) {
@@ -821,7 +851,7 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
                 }
             }
 
-            dq8_mul1_4bit_reg_mma_a(uw, lane, a0, a1, a2, a3, is_mcg);
+            dq8_moe_routed_mma_a(u_tile, lane, up_bits, is_mcg, m5, m6, a0, a1, a2, a3);
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 if (c < n_chunks8) {
@@ -926,6 +956,8 @@ void moe_prefill_grouped_down_store_kernel(
     const uint16_t* __restrict__ down_trellis, // [256, 32, 128, 64]
     const half* __restrict__ down_svh,         // [256, 2048]
     half* __restrict__ pair_out_f16,           // [M, 8, 2048] FP16 (halves DRAM traffic!)
+    int down_bits,
+    size_t down_stride,
     bool is_mcg
 ) {
     const int t_idx = blockIdx.x;
@@ -949,7 +981,7 @@ void moe_prefill_grouped_down_store_kernel(
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8; // 72 halfs = 144 B
     constexpr int NUM_STEPS = ModelConfig::MOE_INTERMEDIATE / BK; // 8
-    constexpr int TILE_U32 = 32;
+    const size_t tile_u32 = static_cast<size_t>(8 * down_bits);
 
     union SharedMem {
         half h[2][32][STRIDE_K]; // 9,216 B
@@ -958,8 +990,10 @@ void moe_prefill_grouped_down_store_kernel(
     __shared__ SharedMem smem;
 
     const uint32_t* d_tr = reinterpret_cast<const uint32_t*>(
-        down_trellis + static_cast<size_t>(e) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE) + n_tile * TILE_U32;
-    constexpr size_t KT_STRIDE_U32 = static_cast<size_t>(N_TILES) * TILE_U32;
+        down_trellis + static_cast<size_t>(e) * down_stride) + n_tile * tile_u32;
+    const size_t kt_stride_u32 = static_cast<size_t>(N_TILES) * tile_u32;
+    const Dq5LaneMeta m5(lane);
+    const Dq6LaneMeta m6(lane);
 
     const half* h_base = h_down_rot + static_cast<size_t>(off) * ModelConfig::MOE_INTERMEDIATE;
     const int n_chunks8 = (cnt + 7) >> 3;
@@ -990,10 +1024,10 @@ void moe_prefill_grouped_down_store_kernel(
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             const int k_base = ks * 16;
-            uint32_t dw = __ldg(d_tr + lane);
-            d_tr += KT_STRIDE_U32;
+            const uint32_t* d_tile = d_tr;
+            d_tr += kt_stride_u32;
             uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(dw, lane, a0, a1, a2, a3, is_mcg);
+            dq8_moe_routed_mma_a(d_tile, lane, down_bits, is_mcg, m5, m6, a0, a1, a2, a3);
             const hf_half16_t da_vec = pack_mma_a_to_wmma16(a0, a1, a2, a3, lane);
             #pragma unroll
             for (int c16 = 0; c16 < 2; ++c16) {
@@ -1047,10 +1081,10 @@ void moe_prefill_grouped_down_store_kernel(
         for (int ks = 0; ks < 4; ++ks) {
             const int k0 = ks * 16 + k_off0;
             const int k1 = ks * 16 + k_off1;
-            uint32_t dw = __ldg(d_tr + lane);
-            d_tr += KT_STRIDE_U32;
+            const uint32_t* d_tile = d_tr;
+            d_tr += kt_stride_u32;
             uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(dw, lane, a0, a1, a2, a3, is_mcg);
+            dq8_moe_routed_mma_a(d_tile, lane, down_bits, is_mcg, m5, m6, a0, a1, a2, a3);
 
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
@@ -1213,9 +1247,11 @@ void launch_moe_prefill(
         x, tasks, num_tasks, sorted_tok, moe.gate_suh, moe.up_suh, x_gate_rot, x_up_rot);
     moe_prefill_grouped_gate_up_swiglu_kernel<<<dim3(max_tasks, ModelConfig::MOE_INTERMEDIATE / 128), 256, 0, stream>>>(
         tasks, num_tasks, x_gate_rot, x_up_rot,
-        moe.gate_trellis, moe.up_trellis, moe.gate_svh, moe.up_svh, moe.down_suh, h_down_rot, moe.is_mcg);
+        moe.gate_trellis, moe.up_trellis, moe.gate_svh, moe.up_svh, moe.down_suh, h_down_rot,
+        moe.gate_bits, moe.up_bits, moe.gate_trellis_stride, moe.up_trellis_stride, moe.is_mcg);
     moe_prefill_grouped_down_store_kernel<<<dim3(max_tasks, ModelConfig::HIDDEN_SIZE / 128), 256, 0, stream>>>(
-        tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16, moe.is_mcg);
+        tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16,
+        moe.down_bits, moe.down_trellis_stride, moe.is_mcg);
 
     // 4. Shared Expert (6-bpw) via 142-TFLOPS Regime B GEMM (for M >= 32) or fast decode (for 9..31)
     launch_exl3_linear(x, lin_scratch, moe.shared_gate, sh_gate_f32, nullptr, M, stream);

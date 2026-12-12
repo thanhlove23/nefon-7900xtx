@@ -376,6 +376,10 @@ int PrefixRingCache::restore_prefix(
     }
 
     kv.seq_len = leaf.prefix_len;
+    if (kv.rolling_photon_kv) {
+        kv.logical_seq_len = leaf.prefix_len;
+        kv.compressed_prefix_len = 0;
+    }
     state.ple_last_ids[0] = leaf.ple_last_ids[0];
     state.ple_last_ids[1] = leaf.ple_last_ids[1];
     if (out_info) {
@@ -561,6 +565,160 @@ void PrefixRingCache::capture_kv_only_boundary(
     e.kv_slot = kv_slot;
     e.kv_gen = kv_gen;
     entries_[boundary_hash] = e;
+}
+
+bool RollingHybridCheckpoint::capture(
+    const int64_t* prefix_tokens,
+    int logical_len,
+    int total_prompt_len,
+    int learned_prefix_tokens,
+    int physical_len,
+    int compressed_prefix_len,
+    const DualSlotRecurrentState& state,
+    const QsaPagedKvCache& kv,
+    cudaStream_t stream
+) {
+    if (!prefix_tokens || logical_len <= 0 || logical_len >= total_prompt_len ||
+        learned_prefix_tokens < 0 || learned_prefix_tokens > logical_len ||
+        learned_prefix_tokens > 8LL * compressed_prefix_len ||
+        (learned_prefix_tokens % QsaPagedKvCache::PAGE_SIZE) != 0 ||
+        physical_len <= 0 || compressed_prefix_len < 0 || compressed_prefix_len > physical_len ||
+        (compressed_prefix_len % (ModelConfig::QSA_IDX_COMPRESS * 8)) != 0 ||
+        static_cast<int64_t>(logical_len) != static_cast<int64_t>(physical_len) + 7LL * compressed_prefix_len ||
+        !kv.rolling_photon_kv || logical_len != kv.logical_seq_len ||
+        physical_len != kv.seq_len || compressed_prefix_len != kv.compressed_prefix_len ||
+        physical_len > kv.max_tokens || kv.max_tokens <= 0 || kv.num_pages <= 0 ||
+        state.committed < 0 || state.committed > 1) {
+        return false;
+    }
+
+    const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+    const int used_blocks = physical_len / ModelConfig::QSA_IDX_COMPRESS;
+    if (used_blocks > max_blocks ||
+        !kv.k_int8 || !kv.v_int8 || !kv.k_scale || !kv.v_scale || !kv.idx_pool || !kv.idx_raw ||
+        !state.gdn_state[state.committed] || !state.gdn_conv[state.committed] || !state.ple_conv[state.committed]) {
+        return false;
+    }
+
+    const size_t kv_stride = static_cast<size_t>(kv.max_tokens) * QsaPagedKvCache::KV_HEADS * QsaPagedKvCache::HEAD_DIM;
+    const size_t scale_stride = static_cast<size_t>(kv.max_tokens) * QsaPagedKvCache::KV_HEADS * QsaPagedKvCache::GROUPS_HEAD;
+    const size_t idx_stride = static_cast<size_t>(max_blocks) * QsaPagedKvCache::IDX_DIM;
+    const size_t kv_bytes = static_cast<size_t>(physical_len) * QsaPagedKvCache::KV_HEADS * QsaPagedKvCache::HEAD_DIM;
+    const size_t scale_bytes = static_cast<size_t>(physical_len) * QsaPagedKvCache::KV_HEADS * QsaPagedKvCache::GROUPS_HEAD * sizeof(half);
+    const size_t idx_bytes = static_cast<size_t>(used_blocks) * QsaPagedKvCache::IDX_DIM * sizeof(half);
+    const size_t qsa_bytes = static_cast<size_t>(ModelConfig::NUM_QSA_LAYERS) * (2 * kv_bytes + 2 * scale_bytes + idx_bytes);
+
+    std::vector<int64_t> captured_tokens(prefix_tokens, prefix_tokens + logical_len);
+    std::vector<uint8_t> captured_data(qsa_bytes + PrefixRingCache::STATE_TOTAL_BYTES);
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    size_t offset = 0;
+    auto copy_to_host = [&](const void* src, size_t bytes) {
+        if (bytes) HF_CUDA_CHECK(cudaMemcpy(captured_data.data() + offset, src, bytes, cudaMemcpyDeviceToHost));
+        offset += bytes;
+    };
+    for (int layer = 0; layer < ModelConfig::NUM_QSA_LAYERS; ++layer) {
+        copy_to_host(kv.k_int8 + static_cast<size_t>(layer) * kv_stride, kv_bytes);
+        copy_to_host(kv.v_int8 + static_cast<size_t>(layer) * kv_stride, kv_bytes);
+        copy_to_host(kv.k_scale + static_cast<size_t>(layer) * scale_stride, scale_bytes);
+        copy_to_host(kv.v_scale + static_cast<size_t>(layer) * scale_stride, scale_bytes);
+        copy_to_host(kv.idx_pool + static_cast<size_t>(layer) * idx_stride, idx_bytes);
+    }
+    copy_to_host(state.gdn_state[state.committed], PrefixRingCache::STATE_GDN_BYTES);
+    copy_to_host(state.gdn_conv[state.committed], PrefixRingCache::STATE_GDN_CONV_BYTES);
+    copy_to_host(state.ple_conv[state.committed], PrefixRingCache::STATE_PLE_CONV_BYTES);
+    copy_to_host(kv.idx_raw, PrefixRingCache::STATE_IDX_RAW_BYTES);
+    if (offset != captured_data.size()) return false;
+
+    // Keep the old checkpoint until every D2H copy has completed successfully.
+    tokens_.swap(captured_tokens);
+    data_.swap(captured_data);
+    info_ = {logical_len, learned_prefix_tokens, physical_len, compressed_prefix_len};
+    max_tokens_ = kv.max_tokens;
+    max_blocks_ = max_blocks;
+    num_pages_ = kv.num_pages;
+    ple_last_ids_[0] = state.ple_last_ids[0];
+    ple_last_ids_[1] = state.ple_last_ids[1];
+    valid_ = true;
+    return true;
+}
+
+bool RollingHybridCheckpoint::restore_if_prefix_matches(
+    const int64_t* prompt_tokens,
+    int prompt_len,
+    DualSlotRecurrentState& state,
+    QsaPagedKvCache& kv,
+    cudaStream_t stream,
+    SnapshotInfo& out
+) const {
+    if (!valid_ || !prompt_tokens || prompt_len <= info_.logical_len ||
+        tokens_.size() != static_cast<size_t>(info_.logical_len) ||
+        !std::equal(tokens_.begin(), tokens_.end(), prompt_tokens) ||
+        static_cast<int64_t>(info_.logical_len) != static_cast<int64_t>(info_.physical_len) + 7LL * info_.compressed_prefix_len ||
+        info_.learned_prefix_tokens < 0 || info_.learned_prefix_tokens > info_.logical_len ||
+        info_.learned_prefix_tokens > 8LL * info_.compressed_prefix_len ||
+        (info_.learned_prefix_tokens % QsaPagedKvCache::PAGE_SIZE) != 0 ||
+        !kv.rolling_photon_kv || kv.max_tokens != max_tokens_ || kv.num_pages != num_pages_ ||
+        kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE != max_blocks_ ||
+        info_.physical_len <= 0 || info_.physical_len > kv.max_tokens ||
+        info_.compressed_prefix_len < 0 || info_.compressed_prefix_len > info_.physical_len ||
+        (info_.compressed_prefix_len % (ModelConfig::QSA_IDX_COMPRESS * 8)) != 0 ||
+        state.committed < 0 || state.committed > 1) {
+        return false;
+    }
+
+    const int used_blocks = info_.physical_len / ModelConfig::QSA_IDX_COMPRESS;
+    if (used_blocks > max_blocks_ ||
+        !kv.k_int8 || !kv.v_int8 || !kv.k_scale || !kv.v_scale || !kv.idx_pool || !kv.idx_raw ||
+        !state.gdn_state[state.committed] || !state.gdn_conv[state.committed] || !state.ple_conv[state.committed]) {
+        return false;
+    }
+
+    const size_t kv_stride = static_cast<size_t>(kv.max_tokens) * QsaPagedKvCache::KV_HEADS * QsaPagedKvCache::HEAD_DIM;
+    const size_t scale_stride = static_cast<size_t>(kv.max_tokens) * QsaPagedKvCache::KV_HEADS * QsaPagedKvCache::GROUPS_HEAD;
+    const size_t idx_stride = static_cast<size_t>(max_blocks_) * QsaPagedKvCache::IDX_DIM;
+    const size_t kv_bytes = static_cast<size_t>(info_.physical_len) * QsaPagedKvCache::KV_HEADS * QsaPagedKvCache::HEAD_DIM;
+    const size_t scale_bytes = static_cast<size_t>(info_.physical_len) * QsaPagedKvCache::KV_HEADS * QsaPagedKvCache::GROUPS_HEAD * sizeof(half);
+    const size_t idx_bytes = static_cast<size_t>(used_blocks) * QsaPagedKvCache::IDX_DIM * sizeof(half);
+    const size_t expected_bytes = static_cast<size_t>(ModelConfig::NUM_QSA_LAYERS) * (2 * kv_bytes + 2 * scale_bytes + idx_bytes) + PrefixRingCache::STATE_TOTAL_BYTES;
+    if (data_.size() != expected_bytes) return false;
+
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    size_t offset = 0;
+    auto copy_to_device = [&](void* dst, size_t bytes) {
+        if (bytes) HF_CUDA_CHECK(cudaMemcpy(dst, data_.data() + offset, bytes, cudaMemcpyHostToDevice));
+        offset += bytes;
+    };
+    for (int layer = 0; layer < ModelConfig::NUM_QSA_LAYERS; ++layer) {
+        copy_to_device(kv.k_int8 + static_cast<size_t>(layer) * kv_stride, kv_bytes);
+        copy_to_device(kv.v_int8 + static_cast<size_t>(layer) * kv_stride, kv_bytes);
+        copy_to_device(kv.k_scale + static_cast<size_t>(layer) * scale_stride, scale_bytes);
+        copy_to_device(kv.v_scale + static_cast<size_t>(layer) * scale_stride, scale_bytes);
+        copy_to_device(kv.idx_pool + static_cast<size_t>(layer) * idx_stride, idx_bytes);
+    }
+    copy_to_device(state.gdn_state[state.committed], PrefixRingCache::STATE_GDN_BYTES);
+    copy_to_device(state.gdn_conv[state.committed], PrefixRingCache::STATE_GDN_CONV_BYTES);
+    copy_to_device(state.ple_conv[state.committed], PrefixRingCache::STATE_PLE_CONV_BYTES);
+    copy_to_device(kv.idx_raw, PrefixRingCache::STATE_IDX_RAW_BYTES);
+    if (offset != data_.size()) return false;
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    state.ple_last_ids[0] = ple_last_ids_[0];
+    state.ple_last_ids[1] = ple_last_ids_[1];
+    out = info_;
+    return true;
+}
+
+void RollingHybridCheckpoint::clear() {
+    std::vector<int64_t>().swap(tokens_);
+    std::vector<uint8_t>().swap(data_);
+    info_ = {};
+    max_tokens_ = 0;
+    max_blocks_ = 0;
+    num_pages_ = 0;
+    ple_last_ids_[0] = ModelConfig::PLE_EOS_TOKEN_ID;
+    ple_last_ids_[1] = ModelConfig::PLE_EOS_TOKEN_ID;
+    valid_ = false;
 }
 
 } // namespace hf

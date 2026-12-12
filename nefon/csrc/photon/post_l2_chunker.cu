@@ -739,6 +739,8 @@ void photon_mode_b_compact_kv_safe_kernel(
     half* __restrict__ k_scale,
     half* __restrict__ v_scale,
     int max_tokens,
+    int source_start,
+    int destination_start,
     int num_chunks
 ) {
     constexpr int D = 256;
@@ -755,12 +757,12 @@ void photon_mode_b_compact_kv_safe_kernel(
     half*   ksl = k_scale + layer * l_sc_stride;
     half*   vsl = v_scale + layer * l_sc_stride;
 
-    // Strictly monotonic m = 0..num_chunks-1 reads [8m..8m+7] and writes [m] (8m >= m -> 100% hazard-free in-place!)
+    // Strictly monotonic 8-to-1 mean pooling is safe when destination_start <= source_start.
     for (int m = 0; m < num_chunks; ++m) {
         float ka = 0.0f, va = 0.0f;
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            int pos = m * 8 + r;
+            int pos = source_start + m * 8 + r;
             const size_t off = (static_cast<size_t>(pos) * 2 + h) * D + d;
             const size_t sc  = (static_cast<size_t>(pos) * 2 + h) * 8 + grp;
             ka += float(kl[off]) * __half2float(ksl[sc]);
@@ -777,11 +779,11 @@ void photon_mode_b_compact_kv_safe_kernel(
         }
         const float ks = fmaxf(kamax / 127.0f, 1e-8f);
         const float vs = fmaxf(vamax / 127.0f, 1e-8f);
-        const size_t dst = (static_cast<size_t>(m) * 2 + h) * D + d;
+        const size_t dst = (static_cast<size_t>(destination_start + m) * 2 + h) * D + d;
         kl[dst] = static_cast<int8_t>(__float2int_rn(fminf(fmaxf(ka / ks, -127.0f), 127.0f)));
         vl[dst] = static_cast<int8_t>(__float2int_rn(fminf(fmaxf(va / vs, -127.0f), 127.0f)));
         if (lane == 0) {
-            const size_t dsc = (static_cast<size_t>(m) * 2 + h) * 8 + grp;
+            const size_t dsc = (static_cast<size_t>(destination_start + m) * 2 + h) * 8 + grp;
             ksl[dsc] = __float2half(ks);
             vsl[dsc] = __float2half(vs);
         }
@@ -792,6 +794,8 @@ __global__ __launch_bounds__(128)
 void photon_mode_b_compact_idx_safe_kernel(
     half* __restrict__ idx_pool,
     int max_blocks,
+    int source_block_start,
+    int destination_block_start,
     int num_out_blocks // (num_exact_tokens / 8) / 4
 ) {
     constexpr int D = 128;
@@ -802,9 +806,65 @@ void photon_mode_b_compact_idx_safe_kernel(
     for (int b = 0; b < num_out_blocks; ++b) {
         float avg = 0.0f;
         #pragma unroll
-        for (int r = 0; r < 8; ++r) avg += __half2float(pl[static_cast<size_t>(b * 8 + r) * D + d]);
-        pl[static_cast<size_t>(b) * D + d] = __float2half(avg * 0.125f);
+        for (int r = 0; r < 8; ++r) {
+            avg += __half2float(pl[static_cast<size_t>(source_block_start + b * 8 + r) * D + d]);
+        }
+        pl[static_cast<size_t>(destination_block_start + b) * D + d] = __float2half(avg * 0.125f);
     }
+}
+
+__global__ __launch_bounds__(256)
+void photon_mode_b_shift_kv_kernel(
+    int8_t* __restrict__ k_int8,
+    int8_t* __restrict__ v_int8,
+    half* __restrict__ k_scale,
+    half* __restrict__ v_scale,
+    int max_tokens,
+    int source_start,
+    int destination_start,
+    int num_tokens
+) {
+    const int layer = blockIdx.y;
+    const int d = threadIdx.x;
+    const int first = blockIdx.x * 4;
+    const size_t kv_layer = static_cast<size_t>(layer) * max_tokens * 2 * 256;
+    const size_t sc_layer = static_cast<size_t>(layer) * max_tokens * 2 * 8;
+    for (int r = 0; r < 4 && first + r < num_tokens; ++r) {
+        const int src = source_start + first + r;
+        const int dst = destination_start + first + r;
+        for (int h = 0; h < 2; ++h) {
+            const size_t src_kv = kv_layer + (static_cast<size_t>(src) * 2 + h) * 256;
+            const size_t dst_kv = kv_layer + (static_cast<size_t>(dst) * 2 + h) * 256;
+            const size_t src_sc = sc_layer + (static_cast<size_t>(src) * 2 + h) * 8;
+            const size_t dst_sc = sc_layer + (static_cast<size_t>(dst) * 2 + h) * 8;
+            if (d < 256) {
+                k_int8[dst_kv + d] = k_int8[src_kv + d];
+                v_int8[dst_kv + d] = v_int8[src_kv + d];
+            }
+            if (d < 8) {
+                k_scale[dst_sc + d] = k_scale[src_sc + d];
+                v_scale[dst_sc + d] = v_scale[src_sc + d];
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(128)
+void photon_mode_b_shift_idx_kernel(
+    half* __restrict__ idx_pool,
+    int max_blocks,
+    int source_block_start,
+    int destination_block_start,
+    int num_blocks
+) {
+    const int block = blockIdx.x;
+    if (block >= num_blocks) return;
+    const int layer = blockIdx.y;
+    const int d = threadIdx.x;
+    half* layer_pool = idx_pool + static_cast<size_t>(layer) * max_blocks * 128;
+    const size_t src = static_cast<size_t>(source_block_start + block) * 128 + d;
+    const size_t dst = static_cast<size_t>(destination_block_start + block) * 128 + d;
+    layer_pool[dst] = layer_pool[src];
 }
 
 } // namespace
@@ -996,12 +1056,63 @@ void launch_photon_mode_b_compact(
     if (num_exact_tokens <= 0 || (num_exact_tokens & 31) != 0) return;
     const int num_chunks = num_exact_tokens / 8;
     photon_mode_b_compact_kv_safe_kernel<<<dim3(ModelConfig::NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
-        kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.max_tokens, num_chunks);
+        kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.max_tokens, 0, 0, num_chunks);
     const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
     photon_mode_b_compact_idx_safe_kernel<<<ModelConfig::NUM_QSA_LAYERS, 128, 0, stream>>>(
-        kv.idx_pool, max_blocks, num_chunks / 4);
+        kv.idx_pool, max_blocks, 0, 0, num_chunks / 4);
     kv.seq_len = num_chunks;
     HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_photon_mode_b_compact_range(
+    QsaPagedKvCache& kv,
+    int source_start,
+    int num_exact_tokens,
+    int destination_start,
+    cudaStream_t stream
+) {
+    if (num_exact_tokens <= 0 || (num_exact_tokens & 31) != 0 ||
+        source_start < destination_start || (source_start & 31) != 0 ||
+        (destination_start & 31) != 0 || source_start + num_exact_tokens > kv.seq_len) {
+        throw std::invalid_argument("Mode B KV compaction requires a committed, 32-token-aligned range");
+    }
+    const int num_chunks = num_exact_tokens / 8;
+    photon_mode_b_compact_kv_safe_kernel<<<dim3(ModelConfig::NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
+        kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.max_tokens,
+        source_start, destination_start, num_chunks);
+    const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+    photon_mode_b_compact_idx_safe_kernel<<<ModelConfig::NUM_QSA_LAYERS, 128, 0, stream>>>(
+        kv.idx_pool, max_blocks, source_start / 4, destination_start / 4, num_chunks / 4);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_photon_mode_b_shift_tail(
+    QsaPagedKvCache& kv,
+    int source_start,
+    int destination_start,
+    int num_tokens,
+    cudaStream_t stream
+) {
+    const int delta = source_start - destination_start;
+    if (num_tokens <= 0) return;
+    if (delta <= 0 || (source_start & 3) != 0 || (destination_start & 3) != 0 ||
+        source_start + num_tokens > kv.seq_len) {
+        throw std::invalid_argument("Mode B KV tail shift requires a leftward, 4-token-aligned committed range");
+    }
+    const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+    for (int offset = 0; offset < num_tokens; offset += delta) {
+        const int count = std::min(delta, num_tokens - offset);
+        photon_mode_b_shift_kv_kernel<<<dim3((count + 3) / 4, ModelConfig::NUM_QSA_LAYERS), 256, 0, stream>>>(
+            kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.max_tokens,
+            source_start + offset, destination_start + offset, count);
+        const int blocks = count / 4;
+        if (blocks > 0) {
+            photon_mode_b_shift_idx_kernel<<<dim3(blocks, ModelConfig::NUM_QSA_LAYERS), 128, 0, stream>>>(
+                kv.idx_pool, max_blocks,
+                (source_start + offset) / 4, (destination_start + offset) / 4, blocks);
+        }
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+    }
 }
 
 } // namespace hf

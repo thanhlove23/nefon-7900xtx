@@ -66,6 +66,11 @@ int main(int argc, char** argv) {
             else if (a == "--draft-k") ecfg.dfly2_draft_k = std::stoi(next());
             else if (a == "--photon") { ecfg.load_photon = true; ecfg.photon_path = next(); }
             else if (a == "--photon-mode-b") ecfg.photon_mode_b = true;
+            else if (a == "--photon-rolling-kv") ecfg.photon_rolling_kv = true;
+            else if (a == "--rolling-kv-tail") {
+                ecfg.rolling_kv_tail_tokens = next_int();
+                if (ecfg.rolling_kv_tail_tokens <= 0) throw std::invalid_argument("--rolling-kv-tail must be > 0");
+            }
             else if (a == "--photon-threshold") ecfg.photon_threshold = std::max(2048, std::stoi(next()));
             else if (a == "--prefill-profile") {
                 prefill_profile = next();
@@ -110,6 +115,7 @@ int main(int argc, char** argv) {
                             "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                             "[--no-prefix-ring] [--tier2-kv] [--mtp] [--lm-head-lora <dir>] "
                             "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] [--photon-mode-b] [--photon-threshold 16384] "
+                            "[--photon-rolling-kv] [--rolling-kv-tail 65536] "
                             "[--prefill-profile <default|lossless|photon-dsa|photon-dsa-fast>] "
                             "[--photon-dsa|--no-photon-dsa] [--photon-dsa-min-tail <tok>] [--photon-dsa-budget <tiles>] "
                             "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] [--photon-dsa-debug] "
@@ -119,6 +125,18 @@ int main(int argc, char** argv) {
         }
 
         const bool dsa_profile = prefill_profile == "photon-dsa" || prefill_profile == "photon-dsa-fast";
+        const bool photon_rolling_hybrid = ecfg.photon_rolling_kv && ecfg.photon_mode_b &&
+                                           ecfg.load_photon && !ecfg.photon_path.empty();
+        if (ecfg.photon_rolling_kv && ecfg.alloc_tier2_cold_kv) {
+            throw std::invalid_argument("--photon-rolling-kv keeps KV in VRAM; remove --tier2-kv");
+        }
+        if (ecfg.photon_rolling_kv && (ecfg.photon_mode_b || ecfg.load_photon) && !photon_rolling_hybrid) {
+            throw std::invalid_argument(
+                "--photon-rolling-kv with --photon requires --photon-mode-b and a nonempty --photon <path.hfp>; Mode A is unsupported");
+        }
+        if (ecfg.photon_rolling_kv && ecfg.load_dfly2) {
+            throw std::invalid_argument("--photon-rolling-kv is not compatible with --dfly2");
+        }
         if (dsa_profile && (!ecfg.load_photon || ecfg.photon_path.empty())) {
             throw std::invalid_argument("PHOTON-DSA profiles require a valid --photon <path.hfp> adapter");
         }
@@ -126,6 +144,9 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("PHOTON-DSA profiles require PHOTON Mode A; remove --photon-mode-b");
         }
         if (prefill_profile == "lossless") {
+            if (photon_rolling_hybrid) {
+                throw std::invalid_argument("PHOTON rolling hybrid requires learned Mode B prefill; remove --prefill-profile lossless");
+            }
             if (photon_dsa == 1) throw std::invalid_argument("lossless profile cannot enable PHOTON-DSA");
             ecfg.load_photon = false;
             ecfg.photon_path.clear();
@@ -134,7 +155,11 @@ int main(int argc, char** argv) {
         const char* inherited_dsa_env = std::getenv("HF_PHOTON_DSA");
         const bool inherited_dsa = prefill_profile.empty() && photon_dsa < 0 && inherited_dsa_env &&
                                    std::atoi(inherited_dsa_env) != 0;
-        const bool dsa_requested = (dsa_profile && photon_dsa != 0) || photon_dsa == 1 || inherited_dsa;
+        if (photon_rolling_hybrid && inherited_dsa) {
+            throw std::invalid_argument("PHOTON-DSA is incompatible with the rolling Mode B adapter path; unset HF_PHOTON_DSA or pass --no-photon-dsa");
+        }
+        const bool dsa_requested = (dsa_profile && photon_dsa != 0) || photon_dsa == 1 ||
+                                   (!ecfg.photon_rolling_kv && inherited_dsa);
         if (!dsa_profile && dsa_requested && (!ecfg.load_photon || ecfg.photon_path.empty())) {
             throw std::invalid_argument("PHOTON-DSA requires a valid --photon <path.hfp> adapter");
         }
@@ -159,6 +184,9 @@ int main(int argc, char** argv) {
             }
         }
         scfg.prefill_chunk = ecfg.max_prefill_chunk;
+        if (ecfg.photon_rolling_kv && ecfg.rolling_kv_tail_tokens < ecfg.max_prefill_chunk) {
+            throw std::invalid_argument("--rolling-kv-tail must be >= max_prefill_chunk in rolling mode");
+        }
 
         if (photon_dsa >= 0) set_env_int("HF_PHOTON_DSA", photon_dsa);
         if (photon_dsa == 0 && photon_comp_bias < 0.0f) set_env_float("HF_PHOTON_COMP_BIAS", 0.0f);

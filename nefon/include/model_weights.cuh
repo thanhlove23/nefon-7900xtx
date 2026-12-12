@@ -38,7 +38,7 @@ struct PLEWeights {
     const float* norm_conv_p1 = nullptr;  // [8192] fp32 pre-added (raw + 1.0)
     const half* conv1d = nullptr;         // [8192, 4] fp16
     const half* head_bias = nullptr;      // [16, 128] fp16 (from ngram_embedding.safetensors)
-    int ple_format = 0;                   // 0 = EXL3-4bpw (66B), 1 = BF16 (256B), 2 = Q8 (132B)
+    int ple_format = 0;                   // 0 = EXL3-4bpw, 1 = BF16, 2 = Q8, 3 = EXL3-8bpw mul1
 };
 
 struct GDNWeights {
@@ -58,7 +58,8 @@ struct QSAWeights {
     Exl3Linear k_proj;                   // 2048 -> 512  (6 bpw)
     Exl3Linear v_proj;                   // 2048 -> 512  (6 bpw)
     Exl3Linear o_proj;                   // 4096 -> 2048 (6 bpw)
-    Exl3Linear index_qk_proj;            // 2048 -> 640  (6 bpw)
+    Exl3Linear index_qk_proj;            // 2048 -> 640  (EXL3 when quantized)
+    const half* index_qk_proj_f16 = nullptr; // [640, 2048] when the indexer projection is unquantized
     const float* q_norm_p1 = nullptr;    // [256] fp32 pre-added (+1.0)
     const float* k_norm_p1 = nullptr;    // [256] fp32 pre-added (+1.0)
     const float* idx_q_norm_p1 = nullptr;// [128] fp32 pre-added (+1.0)
@@ -72,24 +73,23 @@ struct MoEWeights {
     Exl3Linear shared_up;                     // 2048 -> 512 (6 bpw)
     Exl3Linear shared_down;                   // 512 -> 2048 (6 bpw)
 
-    // Routed experts packed contiguously [256, ...] with zero bit-stream repacking!
-    // Stride per expert (in elements):
-    //   gate/up trellis: 128 * 32 * 64 = 262,144 uint16 (512 KiB)
-    //   down trellis:    32 * 128 * 64 = 262,144 uint16 (512 KiB)
-    //   gate/up suh: 2048 half, svh: 512 half
-    //   down suh: 512 half, svh: 2048 half
-    const uint16_t* gate_trellis = nullptr;   // [256, 128, 32, 64]
+    // Routed experts packed contiguously by projection [256, ...], without repacking.
+    const uint16_t* gate_trellis = nullptr;   // [256, 128, 32, 16 * gate_bits]
     const half* gate_suh = nullptr;           // [256, 2048]
     const half* gate_svh = nullptr;           // [256, 512]
-    const uint16_t* up_trellis = nullptr;     // [256, 128, 32, 64]
+    const uint16_t* up_trellis = nullptr;     // [256, 128, 32, 16 * up_bits]
     const half* up_suh = nullptr;             // [256, 2048]
     const half* up_svh = nullptr;             // [256, 512]
-    const uint16_t* down_trellis = nullptr;   // [256, 32, 128, 64] (or 48 for 3bpw)
+    const uint16_t* down_trellis = nullptr;   // [256, 32, 128, 16 * down_bits]
     const half* down_suh = nullptr;           // [256, 512]
     const half* down_svh = nullptr;           // [256, 2048]
     bool is_mcg = false;                      // false = mul1 (cb=2), true = mcg (cb=1)
-    int  routed_bits = 4;                     // 4 (backbone) or 3 (MTP 3bpw)
-    size_t routed_trellis_stride = EXPERT_TRELLIS_U16_STRIDE;
+    int gate_bits = 4;
+    int up_bits = 4;
+    int down_bits = 4;
+    size_t gate_trellis_stride = EXPERT_TRELLIS_U16_STRIDE;
+    size_t up_trellis_stride = EXPERT_TRELLIS_U16_STRIDE;
+    size_t down_trellis_stride = EXPERT_TRELLIS_U16_STRIDE;
 
     static constexpr size_t EXPERT_TRELLIS_U16_STRIDE = 128ULL * 32ULL * 64ULL; // 262,144 u16 (4bpw)
 };

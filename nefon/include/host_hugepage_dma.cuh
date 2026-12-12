@@ -18,7 +18,7 @@ struct HugePageRegion {
 };
 
 // Manages 2 MB HugePage pinned host DRAM for:
-//  1. 10.07 GiB EXL3-4bpw ngram_embedding table (160,003,584 rows x 66 B)
+//  1. Host-resident ngram_embedding table (format-specific row width)
 //  2. 0.95 GiB lossless BF16 embed_tokens table (248,320 x 2,048)
 //  3. High-priority async PCIe Gen4 DMA side-stream overlapped under Layer 0
 //  4. Optional 24 GiB Prefix Imprint Ring Cache & 20 GiB Tier-2 Cold QSA KV Pool
@@ -36,12 +36,13 @@ public:
 
     void init(int device_id, int max_batch_tokens, bool strict_hugepages,
               bool alloc_prefix_ring, bool alloc_tier2_cold_kv);
-    void ensure_ngram_table(int ple_format); // 0 = EXL3-4bpw, 1 = BF16, 2 = Q8
+    void ensure_ngram_table(int ple_format); // 0 = EXL3-4bpw, 1 = BF16, 2 = Q8, 3 = EXL3-8bpw mul1
     void release();
 
     int  ple_format() const { return ple_format_; }
     int  ple_row_words() const {
         if (ple_format_ == 2) return ModelConfig::PLE_Q8_ROW_WORDS;
+        if (ple_format_ == 3) return ModelConfig::PLE_K8_ROW_WORDS;
         if (ple_format_ == 1) return ModelConfig::PLE_BF16_ROW_WORDS;
         return ModelConfig::PLE_ROW_WORDS;
     }

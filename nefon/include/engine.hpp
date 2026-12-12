@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <functional>
@@ -55,9 +56,9 @@ public:
         const QsaPhotonCoarseHooks* qsa_probe_hooks = nullptr
     );
 
-    // Prefill a full prompt with automatic 24 GiB Prefix Imprint Ring lookup, restore,
-    // Post-L2 PHOTON routing (when remaining tokens >= photon_threshold), and 2,048-token boundary capture.
-    // Resets state first. Returns restored token count.
+    // Prefill a full prompt with Prefix Ring or rolling-hybrid checkpoint restore,
+    // Post-L2 PHOTON routing (when remaining tokens >= photon_threshold), and enabled boundary capture.
+    // Resets state first. Returns restored logical token count.
     int prefill_with_prefix_cache(
         const int64_t* tokens,
         int M,
@@ -70,7 +71,8 @@ public:
     //   - N >= photon_threshold: executes L0 -> L1.ple -> L1 -> L2 at EXACT 1x resolution,
     //     compresses prefix N_pre = 8*floor((N-1024)/8) by C=8 in 8,192-tok macro-windows
     //     through L3..L39 (writing exact-position Mode A Skip-KV or Mode B RecGen),
-    //     then executes the trailing >= 1,024 tokens at EXACT 1x resolution across all 40 layers!
+    //     then executes the exact tail at 1x resolution. Rolling hybrid uses a 256-aligned prefix
+    //     and retains at least the configured exact tail.
     const float* prefill_photon_post_l2(
         const int64_t* tokens,
         int M,
@@ -150,7 +152,18 @@ public:
     bool has_photon() const { return photon_.loaded; }
     size_t vram_photon_mib() const { return photon_.total_vram_bytes >> 20; }
     bool has_tier2_kv() const { return tier2_kv_.enabled; }
-    int  total_context_capacity() const { return kv_.max_tokens + (tier2_kv_.enabled ? tier2_kv_.cold_max_tokens : 0); }
+    int total_context_capacity() const {
+        if (!cfg_.photon_rolling_kv) return kv_.max_tokens + (tier2_kv_.enabled ? tier2_kv_.cold_max_tokens : 0);
+        const std::int64_t tail = static_cast<std::int64_t>(cfg_.rolling_kv_tail_tokens) +
+                                  QsaPagedKvCache::ROLLING_COMPACT_BATCH - 1;
+        const std::int64_t reserve = tail + std::max(1, cfg_.max_prefill_chunk);
+        const std::int64_t slot_alignment = QsaPagedKvCache::ROLLING_COMPACT_BATCH / 8;
+        const std::int64_t physical_tokens = kv_.max_tokens;
+        const std::int64_t prefix_slots = physical_tokens > reserve
+            ? ((physical_tokens - reserve) / slot_alignment) * slot_alignment
+            : 0;
+        return static_cast<int>(8 * prefix_slots + tail);
+    }
 
     // Greedy argmax on GPU from the last computed logits (zero 1MB D2H copy!)
     int64_t sample_argmax_gpu();
@@ -162,8 +175,17 @@ public:
     void copy_last_logits_to_host(std::vector<float>& out_logits) const;
 
     // Telemetry / state accessors
-    int seq_len() const { return kv_.seq_len; }
-    int max_context_tokens() const { return kv_.max_tokens; }
+    int seq_len() const { return cfg_.photon_rolling_kv ? kv_.logical_seq_len : kv_.seq_len; }
+    int max_context_tokens() const {
+        return cfg_.photon_rolling_kv ? total_context_capacity() : kv_.max_tokens;
+    }
+    bool has_photon_rolling_kv() const { return cfg_.photon_rolling_kv; }
+    int physical_kv_tokens() const { return kv_.seq_len; }
+    int compressed_kv_prefix_slots() const { return kv_.compressed_prefix_len; }
+    int exact_kv_tail_tokens() const {
+        return cfg_.photon_rolling_kv ? kv_.seq_len - kv_.compressed_prefix_len : kv_.seq_len;
+    }
+    int configured_rolling_kv_tail_tokens() const { return cfg_.rolling_kv_tail_tokens; }
     size_t vram_total_mib() const { return arena_.capacity() >> 20; }
     size_t vram_weights_mib() const { return weights_.total_gpu_weight_bytes >> 20; }
     cudaStream_t compute_stream() const { return stream_compute_; }
@@ -185,6 +207,10 @@ public:
     void set_cancel_check(std::function<bool()> f) { cancel_ = std::move(f); }
 
 private:
+    const float* prefill_rolling_hybrid_exact_fallback(
+        const int64_t* tokens, int num_tokens, bool compute_logits, bool save_imprints);
+    void prepare_rolling_kv_for_append(int num_tokens);
+
     EngineRuntimeConfig cfg_{};
     StaticGpuArena arena_;
     HostHugePageDma host_dma_;
@@ -192,7 +218,9 @@ private:
     DualSlotRecurrentState state_;
     QsaPagedKvCache kv_;
     QsaPagedKvCache mtp_kv_;
+    bool mtp_rolling_saturated_ = false;
     PrefixRingCache prefix_ring_;
+    RollingHybridCheckpoint rolling_checkpoint_;
     DFly2Weights dfly2_;
     PhotonAdapterWeights photon_;
     Tier2ColdKvPool tier2_kv_;

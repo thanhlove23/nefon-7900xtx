@@ -47,7 +47,7 @@ public:
                      cudaStream_t stream = nullptr) const;
 
     // Load all 128 ngram_embedding shards into HugePage host slab:
-    //   ple_format: 0 = EXL3-4bpw (.trellis), 1 = BF16 (.weight), 2 = on-the-fly Q8 from BF16 (.weight)
+    //   ple_format: 0 = EXL3-4bpw, 1 = BF16, 2 = Q8 from BF16, 3 = EXL3-8bpw mul1 ring
     void load_ngram_shards_to_host(int16_t* dst_base, size_t dst_bytes, int ple_format = 0) const;
 
 private:

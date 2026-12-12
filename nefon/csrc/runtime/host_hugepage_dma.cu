@@ -126,7 +126,8 @@ void HostHugePageDma::ensure_ngram_table(int ple_format) {
     free_hugepage(ngram_region_);
     // Host-CPU gathered into pinned h_ngram_stage_, so no need to pin 10-38 GiB in GPU GTT/TTM
     ngram_region_ = alloc_hugepage(ngram_bytes, /*read_only=*/false, strict_hugepages_, /*register_cuda=*/false);
-    const char* fmt_name = (ple_format_ == 2) ? "Q8" : ((ple_format_ == 1) ? "BF16" : "EXL3-4bpw");
+    const char* fmt_name = (ple_format_ == 3) ? "EXL3-8bpw mul1" :
+                           ((ple_format_ == 2) ? "Q8" : ((ple_format_ == 1) ? "BF16" : "EXL3-4bpw"));
     std::fprintf(stderr, "[HostDMA] Allocated %s ngram table: %.2f GiB (%s)\n",
                  fmt_name,
                  double(ngram_region_.bytes) / double(1ULL << 30),

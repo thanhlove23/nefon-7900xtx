@@ -146,6 +146,8 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--draft-k <1..5>` | `5` | Max speculative draft length when `--dfly2` is enabled |
 | `--photon <path.hfp>` | *(off)* | Optional long-context prefill adapter (`.hfp`) |
 | `--photon-mode-b` | *(off)* | Enable compressed KV compaction mode when `--photon` is loaded |
+| `--photon-rolling-kv` | *(off)* | Keep the configured recent KV tail exact and compact older committed KV 8:1 in VRAM; with `--photon` this requires `--photon-mode-b` |
+| `--rolling-kv-tail <tokens>` | `65536` | Exact rolling KV tail; must be positive, at least the prefill chunk size, and fit the VRAM KV pool with compaction reserve |
 | `--photon-threshold <tok>` | `16384` | Uncached token threshold to trigger PHOTON compression |
 | `--prefill-profile <profile>` | *(legacy behavior)* | Select `default`, `lossless`, `photon-dsa`, or `photon-dsa-fast`; see below |
 | `--photon-dsa` / `--no-photon-dsa` | *(profile or environment)* | Explicitly enable or disable PHOTON-DSA v2 |
@@ -162,6 +164,14 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--no-prefix-ring` | *(enabled)* | Disable the 24 GiB host-DRAM prefix cache ring |
 | `--vram-kv-cap <tok>` | `0` (auto) | Optional override for the VRAM KV token cap |
 | `--max-context <tok>` | `0` (auto) | Optional override for reported/enforced max context length |
+
+Roll-only use of `--photon-rolling-kv` does not load or run the learned `.hfp` adapter. It compacts older exact KV with the Mode B dequantize/mean-pool/requantize primitive in 2,048-token batches and keeps compressed summaries in VRAM. For example, `--photon-rolling-kv --rolling-kv-tail 32768` selects a 32K tail; at committed boundaries the exact tail is approximately the configured length through 2,047 tokens more, while pre-append compaction can temporarily leave fewer exact tokens as the next chunk is written. The host Prefix Ring saves/restores exact snapshots through the greatest 2,048-token boundary at or below the configured tail (a non-aligned tail rounds down for snapshots). This path cannot be combined with `--photon-mode-b`, `--tier2-kv`, or `--dfly2`.
+
+Learned Mode B plus rolling KV uses all three flags, for example `--photon /path/to/adapter.hfp --photon-mode-b --photon-rolling-kv`. It runs the oldest prompt through the learned Post-L2 chunker and keeps at least the configured tail exact; 256-token prefix alignment can retain up to 255 additional exact tokens. Learned prefix lengths align to 256 logical tokens so later rolling compaction preserves Mode B's physical alignment. In this combination the 24 GiB Prefix Ring is disabled; when prefix caching is enabled, one bounded host checkpoint stores the latest learned/rolling state and is reused only for an exact token-prefix match. `--no-prefix-ring` disables that checkpoint too. Mode A, PHOTON-DSA, Tier-2 KV, and DFly2 are incompatible with the learned rolling path.
+
+With `--mtp`, the separate one-layer exact draft cache uses about 18 MiB and holds at most 16,384 tokens; once a draft would exceed that capacity, the request switches to target-only one-token decoding. Target decoding retains original logical positions and speculative rollback behavior.
+
+`/health` reports `rolling_kv_tail_tokens` as the configured target and `kv_exact_tail_tokens` as the currently observed exact tail, alongside `photon_rolling_kv_enabled`, `kv_physical_tokens`, and `kv_compressed_prefix_slots`.
 
 ## PHOTON-DSA v2 Profiles (ROCm)
 

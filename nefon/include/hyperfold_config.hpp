@@ -75,6 +75,8 @@ struct ModelConfig {
     static constexpr int PLE_ROW_BYTES         = PLE_ROW_WORDS * 2;                          // 66 B
     static constexpr int PLE_Q8_ROW_WORDS      = 66; // 1 fp16 scale + 1 pad + 128 int8 (64 u16) = 132 B (4B aligned)
     static constexpr int PLE_Q8_ROW_BYTES      = PLE_Q8_ROW_WORDS * 2;                       // 132 B
+    static constexpr int PLE_K8_ROW_WORDS      = 65; // 1 fp16 scale + 128 8-bit mul1 ring symbols
+    static constexpr int PLE_K8_ROW_BYTES      = PLE_K8_ROW_WORDS * 2;                       // 130 B
     static constexpr int PLE_BF16_ROW_WORDS    = PLE_HEAD_DIM;                               // 128 bf16 words
     static constexpr int PLE_BF16_ROW_BYTES    = PLE_BF16_ROW_WORDS * 2;                     // 256 B
     static constexpr int PLE_MAX_ROW_WORDS     = PLE_BF16_ROW_WORDS;                         // 128 words
@@ -98,6 +100,7 @@ struct ModelConfig {
 };
 
 struct EngineRuntimeConfig {
+    static constexpr int DEFAULT_ROLLING_KV_TAIL_TOKENS = 65536;
     int device_id = 0;
     size_t vram_arena_mib = 24256;       // Static GPU arena target (leaves ~320 MiB driver headroom on 3090)
     bool load_mtp = false;               // Milestone 2 temporary 432 MiB built-in MTP shard
@@ -108,12 +111,14 @@ struct EngineRuntimeConfig {
     bool load_photon = false;            // Milestone 4 Post-L2 PHOTON adapter (~80 MiB <= 248 MiB)
     std::string photon_path;             // Path to .hfp adapter file
     bool photon_mode_b = false;          // false = Mode A Skip-KV (high recall); true = Mode B RecGen (8x KV)
+    bool photon_rolling_kv = false;       // Opt-in GPU-only rolling KV with configurable exact tail + Mode B 8:1 old KV
     bool alloc_prefix_ring = true;       // 24 GiB HugePage DRAM Prefix Imprint Ring
     bool alloc_tier2_cold_kv = false;    // 20 GiB HugePage Tier-2 Cold QSA KV spillover
     int vram_kv_cap_override = 0;        // Optional artificial VRAM KV cap (tokens) for Tier-2 spillover testing
     bool strict_hugepages = false;       // Prefer MAP_HUGETLB (2MB HugePages); auto-fallback to THP if unreserved
     int max_prefill_chunk = 1024;
     int photon_threshold = 16384;        // Exact 1x if uncached < 16384, PHOTON if >= 16384 (override via --photon-threshold)
+    int rolling_kv_tail_tokens = DEFAULT_ROLLING_KV_TAIL_TOKENS;
 };
 
 } // namespace hf

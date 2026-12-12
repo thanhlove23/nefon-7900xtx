@@ -854,6 +854,10 @@ static void build_seeded_islands_from_tiles(
     }
 }
 
+bool is_photon_rolling_hybrid(const EngineRuntimeConfig& cfg) {
+    return cfg.photon_rolling_kv && cfg.photon_mode_b && cfg.load_photon && !cfg.photon_path.empty();
+}
+
 } // namespace
 
 HyperFoldEngine::~HyperFoldEngine() {
@@ -863,6 +867,30 @@ HyperFoldEngine::~HyperFoldEngine() {
 void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConfig& cfg) {
     release();
     cfg_ = cfg;
+    const bool photon_rolling_hybrid = is_photon_rolling_hybrid(cfg_);
+    if (cfg_.photon_rolling_kv && cfg_.alloc_tier2_cold_kv) {
+        throw std::invalid_argument("--photon-rolling-kv keeps all KV in VRAM and cannot use Tier-2 host KV");
+    }
+    if (cfg_.photon_rolling_kv && (cfg_.load_photon || cfg_.photon_mode_b) && !photon_rolling_hybrid) {
+        throw std::invalid_argument(
+            "--photon-rolling-kv with --photon requires --photon-mode-b and a nonempty --photon <path.hfp>; Mode A is unsupported");
+    }
+    if (cfg_.photon_rolling_kv && cfg_.load_dfly2) {
+        throw std::invalid_argument("--photon-rolling-kv is not compatible with the DFly2 drafter");
+    }
+    if (cfg_.photon_rolling_kv && cfg_.rolling_kv_tail_tokens <= 0) {
+        throw std::invalid_argument("--rolling-kv-tail must be > 0");
+    }
+    if (cfg_.photon_rolling_kv && cfg_.rolling_kv_tail_tokens < cfg_.max_prefill_chunk) {
+        throw std::invalid_argument("--rolling-kv-tail must be >= max_prefill_chunk in rolling mode");
+    }
+    const char* dsa_env = std::getenv("HF_PHOTON_DSA");
+    if (photon_rolling_hybrid && dsa_env != nullptr && std::atoi(dsa_env) != 0) {
+        throw std::invalid_argument("PHOTON-DSA is incompatible with the rolling Mode B adapter path");
+    }
+    if (photon_rolling_hybrid && (cfg_.max_prefill_chunk < 32 || (cfg_.max_prefill_chunk & 7) != 0)) {
+        throw std::invalid_argument("rolling Mode B prefill requires max_prefill_chunk >= 32 and divisible by 8");
+    }
     HF_CUDA_CHECK(cudaSetDevice(cfg_.device_id));
 
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_compute_, cudaStreamNonBlocking));
@@ -881,9 +909,10 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     arena_.enable_l2_persistence((45ULL << 20) / 10); // 4.5 MiB (auto-clamped to device max ~4.12 MiB)
 
     // 2. Host 2 MB HugePages DMA Subsystem (10.07 GiB Engram + 0.95 GiB Embed + optional Prefix Ring/Tier2)
+    const bool allocate_prefix_ring = cfg_.alloc_prefix_ring && !photon_rolling_hybrid;
     host_dma_.init(cfg_.device_id, cfg_.max_prefill_chunk, cfg_.strict_hugepages,
-                   cfg_.alloc_prefix_ring, cfg_.alloc_tier2_cold_kv);
-    if (cfg_.alloc_prefix_ring && host_dma_.prefix_ring_ptr() != nullptr) {
+                   allocate_prefix_ring, cfg_.alloc_tier2_cold_kv);
+    if (allocate_prefix_ring && host_dma_.prefix_ring_ptr() != nullptr) {
         prefix_ring_.init(host_dma_.prefix_ring_ptr(), host_dma_.prefix_ring_bytes());
     }
     HF_CUDA_CHECK(cudaHostGetDevicePointer(
@@ -905,7 +934,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     if (cfg_.load_photon && !cfg_.photon_path.empty()) {
         photon_.load(cfg_.photon_path, arena_, stream_compute_);
     }
-    if (photon_.loaded) {
+    if (photon_.loaded && !photon_rolling_hybrid) {
         const size_t anchor_elems = static_cast<size_t>(ModelConfig::NUM_GDN_LAYERS) *
                                     DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS;
         d_photon_gdn_anchor_f16_ = arena_.alloc_typed<half>(anchor_elems, "photon_gdn_anchor_f16");
@@ -988,6 +1017,26 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         const int capped_pages = std::max(1, cfg_.vram_kv_cap_override / QsaPagedKvCache::PAGE_SIZE);
         kv_.num_pages  = capped_pages;
         kv_.max_tokens = capped_pages * QsaPagedKvCache::PAGE_SIZE;
+    }
+    if (cfg_.photon_rolling_kv) {
+        const std::int64_t minimum_tokens = static_cast<std::int64_t>(cfg_.rolling_kv_tail_tokens) +
+                                            QsaPagedKvCache::ROLLING_COMPACT_BATCH - 1 + cfg_.max_prefill_chunk +
+                                            QsaPagedKvCache::ROLLING_COMPACT_BATCH / 8;
+        if (static_cast<std::int64_t>(kv_.max_tokens) < minimum_tokens) {
+            throw std::runtime_error("--photon-rolling-kv requires at least " +
+                                     std::to_string(minimum_tokens) + " physical KV slots");
+        }
+        kv_.rolling_photon_kv = true;
+        if (photon_rolling_hybrid) {
+            std::fprintf(stderr,
+                         "[PHOTON rolling hybrid] active: learned Mode B prefix + exact tail %d, compaction batch %d, VRAM-only; legacy exact Prefix Ring disabled\n",
+                         cfg_.rolling_kv_tail_tokens, QsaPagedKvCache::ROLLING_COMPACT_BATCH);
+        } else {
+            std::fprintf(stderr,
+                         "[Rolling PHOTON KV] active: exact tail %d, mean-pool Mode B batch %d, VRAM-only; exact prefix ring %s through %d tokens\n",
+                         cfg_.rolling_kv_tail_tokens, QsaPagedKvCache::ROLLING_COMPACT_BATCH,
+                         prefix_ring_.enabled() ? "enabled" : "disabled", cfg_.rolling_kv_tail_tokens);
+        }
     }
     if (cfg_.alloc_tier2_cold_kv && host_dma_.tier2_kv_ptr() != nullptr) {
         tier2_kv_.init_from_mapped_region(host_dma_.tier2_kv_ptr(), host_dma_.tier2_kv_bytes(), kv_.max_tokens);
@@ -1196,6 +1245,7 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
 }
 
 void HyperFoldEngine::release() {
+    rolling_checkpoint_.clear();
     destroy_m1_graphs();
     for (int i = 0; i < M1_PKT_RING; ++i) {
         if (ev_m1_dma_[i]) { cudaEventDestroy(ev_m1_dma_[i]); ev_m1_dma_[i] = nullptr; }
@@ -1346,6 +1396,7 @@ void HyperFoldEngine::reset_state() {
     state_.reset(stream_compute_);
     kv_.reset();
     mtp_kv_.reset();
+    mtp_rolling_saturated_ = false;
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
     ple_dma_in_flight_ = false;
 }
@@ -1368,9 +1419,10 @@ const float* HyperFoldEngine::forward_tokens(
     const QsaPhotonCoarseHooks* qsa_probe_hooks
 ) {
     if (!initialized_ || M <= 0) return nullptr;
-    if (kv_.seq_len + M > total_context_capacity()) {
+    const int current_len = cfg_.photon_rolling_kv ? kv_.logical_seq_len : kv_.seq_len;
+    if (current_len + M > total_context_capacity()) {
         throw std::runtime_error("QSA KV cache capacity exceeded (" +
-                                 std::to_string(kv_.seq_len + M) + " > " +
+                                 std::to_string(current_len + M) + " > " +
                                  std::to_string(total_context_capacity()) + ")");
     }
     check_cancel();
@@ -1379,7 +1431,7 @@ const float* HyperFoldEngine::forward_tokens(
     // ULTRA-FAST M=1 STATIC CUDA GRAPH PATH (1 x 5KB H2D DMA + 1 x cudaGraphLaunch = ZERO launch gaps!)
     // Note: when Tier-2 Cold KV is active past VRAM cap, fall back to eager M=1 so score_stride adapts cleanly!
     if (M == 1 && compute_logits && hooks == nullptr && use_m1_cuda_graph_ &&
-        host_dma_.has_disjoint_heads() && kv_.seq_len + 1 <= kv_.max_tokens) {
+        !cfg_.photon_rolling_kv && host_dma_.has_disjoint_heads() && kv_.seq_len + 1 <= kv_.max_tokens) {
         const int pkt_idx = m1_pkt_cursor_;
         m1_pkt_cursor_ = (m1_pkt_cursor_ + 1) & (M1_PKT_RING - 1);
         HF_CUDA_CHECK(cudaEventSynchronize(ev_m1_dma_[pkt_idx]));
@@ -1415,6 +1467,7 @@ const float* HyperFoldEngine::forward_tokens(
     while (offset < M) {
         check_cancel();
         const int chunk = std::min(M - offset, cfg_.max_prefill_chunk);
+        prepare_rolling_kv_for_append(chunk);
         const bool is_last_chunk = (offset + chunk == M);
         const int past_len = kv_.seq_len;
 
@@ -1566,6 +1619,7 @@ const float* HyperFoldEngine::forward_tokens(
 
         // Advance committed state & PLE 2-token history
         kv_.seq_len += chunk;
+        if (cfg_.photon_rolling_kv) kv_.logical_seq_len += chunk;
         state_.ple_last_ids[0] = hist[chunk];
         state_.ple_last_ids[1] = hist[chunk + 1];
         offset += chunk;
@@ -1578,6 +1632,10 @@ void HyperFoldEngine::forward_chunk_all_hidden(const int64_t* tokens, int M) {
     if (!initialized_ || M <= 0 || M > cfg_.max_prefill_chunk) {
         throw std::runtime_error("forward_chunk_all_hidden: invalid M");
     }
+    if (cfg_.photon_rolling_kv && kv_.logical_seq_len + M > total_context_capacity()) {
+        throw std::runtime_error("forward_chunk_all_hidden: rolling KV context capacity exceeded");
+    }
+    prepare_rolling_kv_for_append(M);
     const int past_len = kv_.seq_len;
     std::vector<int64_t> hist(static_cast<size_t>(2 + M));
     hist[0] = state_.ple_last_ids[0];
@@ -1643,8 +1701,39 @@ void HyperFoldEngine::forward_chunk_all_hidden(const int64_t* tokens, int M) {
         d_streams_, weights_.final_mixer, pend_y, pend_post,
         d_mixed_, nullptr, d_work_scratch_, cublas_, M, stream_compute_);
     kv_.seq_len += M;
+    if (cfg_.photon_rolling_kv) kv_.logical_seq_len += M;
     state_.ple_last_ids[0] = hist[M];
     state_.ple_last_ids[1] = hist[M + 1];
+}
+
+const float* HyperFoldEngine::prefill_rolling_hybrid_exact_fallback(
+    const int64_t* tokens,
+    int num_tokens,
+    bool compute_logits,
+    bool save_imprints
+) {
+    if (tokens == nullptr || num_tokens <= 0) return nullptr;
+    const bool checkpoint_enabled = cfg_.alloc_prefix_ring && save_imprints;
+    const bool checkpoint_useful = checkpoint_enabled && num_tokens - 1 >= PrefixRingCache::BLOCK_TOKENS;
+    bool saved = false;
+    const float* logits = nullptr;
+    if (checkpoint_useful) {
+        forward_tokens(tokens, num_tokens - 1, /*compute_logits=*/false, nullptr);
+        saved = rolling_checkpoint_.capture(
+            tokens, num_tokens - 1, num_tokens, /*learned_prefix_tokens=*/0,
+            kv_.seq_len, kv_.compressed_prefix_len, state_, kv_, stream_compute_);
+        logits = forward_tokens(tokens + num_tokens - 1, 1, compute_logits, nullptr);
+    } else {
+        logits = forward_tokens(tokens, num_tokens, compute_logits, nullptr);
+    }
+
+    const char* checkpoint = !checkpoint_enabled ? "disabled"
+        : !checkpoint_useful ? "kept"
+        : saved ? "saved" : "unavailable";
+    std::fprintf(stderr,
+                 "[PHOTON rolling hybrid] cold exact fallback: learned=0 exact-tail=%d checkpoint=%s\n",
+                 kv_.seq_len - kv_.compressed_prefix_len, checkpoint);
+    return logits;
 }
 
 int HyperFoldEngine::prefill_with_prefix_cache(
@@ -1658,11 +1747,55 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     reset_state();
 
     int restored = 0;
+    const bool photon_rolling_hybrid = is_photon_rolling_hybrid(cfg_) && photon_.loaded;
+    if (photon_rolling_hybrid && cfg_.alloc_prefix_ring) {
+        RollingHybridCheckpoint::SnapshotInfo snapshot{};
+        if (rolling_checkpoint_.restore_if_prefix_matches(
+                tokens, M, state_, kv_, stream_compute_, snapshot)) {
+            kv_.seq_len = snapshot.physical_len;
+            kv_.logical_seq_len = snapshot.logical_len;
+            kv_.compressed_prefix_len = snapshot.compressed_prefix_len;
+            restored = snapshot.logical_len;
+
+            const int before_final = M - 1 - restored;
+            bool saved = false;
+            if (save_imprints && before_final > 0) {
+                forward_tokens(tokens + restored, before_final, /*compute_logits=*/false, nullptr);
+                saved = rolling_checkpoint_.capture(
+                    tokens, M - 1, M, snapshot.learned_prefix_tokens,
+                    kv_.seq_len, kv_.compressed_prefix_len, state_, kv_, stream_compute_);
+                forward_tokens(tokens + M - 1, 1, compute_logits, nullptr);
+            } else {
+                forward_tokens(tokens + restored, M - restored, compute_logits, nullptr);
+            }
+            const int exact_tail = kv_.seq_len - kv_.compressed_prefix_len;
+            const int rolled_logical = 8 * kv_.compressed_prefix_len - snapshot.learned_prefix_tokens;
+            std::fprintf(stderr,
+                         "[PHOTON rolling hybrid] checkpoint hit: learned=%d rolling-compressed=%d exact-tail=%d restored=%d appended=%d checkpoint=%s\n",
+                         snapshot.learned_prefix_tokens, rolled_logical, exact_tail, restored, M - restored,
+                         saved ? "updated" : "kept");
+            return restored;
+        }
+    }
+
+    if (photon_rolling_hybrid) {
+        if (M >= cfg_.photon_threshold) {
+            prefill_photon_post_l2_range(tokens, M, 0, compute_logits, save_imprints);
+        } else {
+            prefill_rolling_hybrid_exact_fallback(tokens, M, compute_logits, save_imprints);
+        }
+        return 0;
+    }
+
     Hash128 cur_hash{};
     PrefixRingCache::LeafInfo leaf{};
     if (prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS) {
         Hash128 hit_hash{};
-        int hit_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash);
+        const int lookup_len = cfg_.photon_rolling_kv
+            ? static_cast<int>(std::min<std::int64_t>(
+                  M, static_cast<std::int64_t>(cfg_.rolling_kv_tail_tokens) + 1))
+            : M;
+        int hit_len = prefix_ring_.lookup_longest_prefix(tokens, lookup_len, hit_hash);
         if (hit_len > 0) {
             if (photon_.loaded && !cfg_.photon_mode_b && prefix_ring_.leaf_info(hit_hash, leaf) &&
                 leaf.comp_end > leaf.comp_start) {
@@ -1763,7 +1896,8 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     while (pos < M) {
         // Align chunk end to 2,048-token prefix ring boundary when saving imprints!
         int next_boundary = ((pos / PrefixRingCache::BLOCK_TOKENS) + 1) * PrefixRingCache::BLOCK_TOKENS;
-        int end_pos = (save_imprints && prefix_ring_.enabled() && next_boundary < M)
+        int end_pos = (save_imprints && prefix_ring_.enabled() && next_boundary < M &&
+                       (!cfg_.photon_rolling_kv || next_boundary <= cfg_.rolling_kv_tail_tokens))
             ? next_boundary : M;
         const bool is_final = (end_pos == M);
 
@@ -1790,7 +1924,9 @@ int HyperFoldEngine::prefill_with_prefix_cache(
             forward_tokens(tokens + pos, end_pos - pos, is_final && compute_logits, nullptr);
         }
 
-        if (save_imprints && prefix_ring_.enabled() && end_pos == next_boundary && end_pos < M) {
+        if (save_imprints && prefix_ring_.enabled() && end_pos == next_boundary &&
+            (end_pos < M || cfg_.photon_rolling_kv) &&
+            (!cfg_.photon_rolling_kv || end_pos <= cfg_.rolling_kv_tail_tokens)) {
             check_cancel();
             Hash128 parent_h = cur_hash;
             cur_hash = blake3_128_chain(parent_h, tokens + (end_pos - PrefixRingCache::BLOCK_TOKENS),
@@ -2050,9 +2186,17 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     bool save_imprints
 ) {
     if (!initialized_ || full_tokens == nullptr || total_M <= start_offset) return nullptr;
-    if (start_offset < 0 || kv_.seq_len != start_offset) {
-        throw std::runtime_error("prefill_photon_post_l2_range: start_offset mismatch with kv_.seq_len (" +
-                                 std::to_string(start_offset) + " vs " + std::to_string(kv_.seq_len) + ")");
+    const int current_pos = cfg_.photon_rolling_kv ? kv_.logical_seq_len : kv_.seq_len;
+    if (start_offset < 0 || current_pos != start_offset) {
+        throw std::runtime_error("prefill_photon_post_l2_range: start_offset mismatch with current sequence position (" +
+                                 std::to_string(start_offset) + " vs " + std::to_string(current_pos) + ")");
+    }
+    const bool photon_rolling_hybrid = is_photon_rolling_hybrid(cfg_) && photon_.loaded;
+    if (cfg_.photon_rolling_kv && !photon_rolling_hybrid) {
+        return forward_tokens(full_tokens + start_offset, total_M - start_offset, compute_logits, nullptr);
+    }
+    if (photon_rolling_hybrid && start_offset != 0) {
+        return forward_tokens(full_tokens + start_offset, total_M - start_offset, compute_logits, nullptr);
     }
     if (total_M > total_context_capacity()) {
         throw std::runtime_error("QSA KV cache capacity exceeded (" +
@@ -2069,7 +2213,12 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
         dsa_min_tail = tail_env ? std::max(0, std::atoi(tail_env)) : 12288;
     }
     if (!photon_.loaded || (total_M - start_offset) < cfg_.photon_threshold) {
-        return forward_tokens(full_tokens + start_offset, total_M - start_offset, compute_logits, nullptr);
+        if (photon_rolling_hybrid) {
+            return prefill_rolling_hybrid_exact_fallback(
+                full_tokens + start_offset, total_M - start_offset, compute_logits, save_imprints);
+        }
+        const float* logits = forward_tokens(full_tokens + start_offset, total_M - start_offset, compute_logits, nullptr);
+        return logits;
     }
 
     // ------------------------------------------------------------------
@@ -2092,23 +2241,37 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     const int M = total_M - eff_start;
     const int64_t* suffix_tokens = full_tokens + eff_start;
     if (M < 2048) {
+        if (photon_rolling_hybrid) {
+            return prefill_rolling_hybrid_exact_fallback(suffix_tokens, M, compute_logits, save_imprints);
+        }
         return forward_tokens(suffix_tokens, M, compute_logits, nullptr);
     }
 
-    // Invariant 4 (PHOTON v3): L0 -> L1.ple -> L1 -> L2 run at EXACT 1x resolution.
-    // Partition N_pre as a multiple of 48 (6 x C=8 chunks = 12 QSA blocks -> gap-free 48-tok refresh tiles!)
-    // Keep enough exact tail for a 2,048-token capture boundary when saving a Mode A ring imprint.
-    const int min_tail = std::max(
-        (save_imprints && prefix_ring_.enabled() && !cfg_.photon_mode_b) ? 2304 : 1024,
-        dsa_min_tail);
-    if (M <= min_tail) {
-        return forward_tokens(suffix_tokens, M, compute_logits, nullptr);
+    // L0 -> L1.ple -> L1 -> L2 run at exact 1x resolution. Mode A aligns 48 for DSA tiles,
+    // standalone Mode B aligns 8, and rolling hybrid aligns 256 for 32-slot physical compaction.
+    const bool capture_hybrid_checkpoint = photon_rolling_hybrid && cfg_.alloc_prefix_ring && save_imprints;
+    const int learned_M = M - (capture_hybrid_checkpoint ? 1 : 0);
+    const int min_tail = photon_rolling_hybrid
+        ? (capture_hybrid_checkpoint ? cfg_.rolling_kv_tail_tokens - 1
+                                     : cfg_.rolling_kv_tail_tokens)
+        : std::max((save_imprints && prefix_ring_.enabled() && !cfg_.photon_mode_b) ? 2304 : 1024,
+                   dsa_min_tail);
+    if (learned_M <= min_tail) {
+        if (photon_rolling_hybrid) {
+            return prefill_rolling_hybrid_exact_fallback(suffix_tokens, M, compute_logits, save_imprints);
+        }
+        const float* logits = forward_tokens(suffix_tokens, M, compute_logits, nullptr);
+        return logits;
     }
-    const int align_unit = (!cfg_.photon_mode_b && eff_start >= 16) ? 48 : 8;
-    const int N_pre  = align_unit * ((M - min_tail) / align_unit);
-    const int N_tail = M - N_pre;
+    const int align_unit = photon_rolling_hybrid ? 256 : ((!cfg_.photon_mode_b && eff_start >= 16) ? 48 : 8);
+    const int N_pre  = align_unit * ((learned_M - min_tail) / align_unit);
+    const int N_tail = learned_M - N_pre;
     if (N_pre <= 0) {
-        return forward_tokens(suffix_tokens, M, compute_logits, nullptr);
+        if (photon_rolling_hybrid) {
+            return prefill_rolling_hybrid_exact_fallback(suffix_tokens, M, compute_logits, save_imprints);
+        }
+        const float* logits = forward_tokens(suffix_tokens, M, compute_logits, nullptr);
+        return logits;
     }
 
     // Snapshot stationary 30-layer GDN state right after Exact Front Anchor [0 .. eff_start) (30 MiB FP16, < 0.1 ms!)
@@ -2122,7 +2285,9 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     } else {
         has_photon_gdn_anchor_ = false;
     }
-    const int MAX_WIN = (align_unit == 48) ? 8160 : std::min(8192, cfg_.max_prefill_chunk * 8); // 8,160 = 170 x 48 = 1020 x 8!
+    const int MAX_WIN = photon_rolling_hybrid
+        ? (std::min(8192, cfg_.max_prefill_chunk * 8) / 256) * 256
+        : ((align_unit == 48) ? 8160 : std::min(8192, cfg_.max_prefill_chunk * 8)); // Hybrid windows keep every coarse prefix block 32-slot aligned.
     const Tier2ColdKvPool* t2 = tier2_kv_.enabled ? &tier2_kv_ : nullptr;
 
     // Partition static d_work_scratch_ cleanly (ZERO runtime cudaMalloc!):
@@ -2258,8 +2423,9 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
                 QsaPhotonCoarseHooks ph_qsa{};
                 ph_qsa.skip_layer      = cfg_.photon_mode_b ? nullptr : &photon_.qsa_skip[qsa_ord];
                 ph_qsa.h_bar_2         = d_photon_hbar;
-                ph_qsa.coarse_base_pos = kv_win_start;
+                ph_qsa.coarse_base_pos = photon_rolling_hybrid ? kv_.logical_seq_len : kv_win_start;
                 ph_qsa.mode_b_recgen   = cfg_.photon_mode_b;
+                ph_qsa.rolling_hybrid  = photon_rolling_hybrid;
                 launch_qsa_forward(
                     d_mixed_, lw.qsa, qsa_ord, kv_, kv_win_start,
                     d_sublayer_y_, scratch_l339, M_c, stream_compute_,
@@ -2288,6 +2454,13 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
         }
 
         kv_.seq_len += (cfg_.photon_mode_b ? M_c : win);
+        if (photon_rolling_hybrid) {
+            kv_.logical_seq_len += win;
+            kv_.compressed_prefix_len += M_c;
+            if (kv_.logical_seq_len != kv_.seq_len + 7 * kv_.compressed_prefix_len) {
+                throw std::runtime_error("rolling PHOTON learned prefix counters are inconsistent");
+            }
+        }
         pos += win;
     }
 
@@ -2301,7 +2474,26 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     const bool probe_fits = (work_scratch_bytes_ > (352ULL << 20)) &&
                             (probe_bytes <= work_scratch_bytes_ - (352ULL << 20));
     if (cfg_.photon_mode_b || N_tail < 256 || N_pre < 64 || !probe_fits) {
-        return forward_tokens(suffix_tokens + N_pre, N_tail, compute_logits, nullptr);
+        if (photon_rolling_hybrid && capture_hybrid_checkpoint) {
+            if (N_tail > 0) {
+                forward_tokens(suffix_tokens + N_pre, N_tail, /*compute_logits=*/false, nullptr);
+            }
+            const bool saved = rolling_checkpoint_.capture(
+                full_tokens, total_M - 1, total_M, N_pre,
+                kv_.seq_len, kv_.compressed_prefix_len, state_, kv_, stream_compute_);
+            const float* logits = forward_tokens(full_tokens + total_M - 1, 1, compute_logits, nullptr);
+            std::fprintf(stderr,
+                         "[PHOTON rolling hybrid] cold learned=%d exact-tail=%d checkpoint=%s\n",
+                         N_pre, kv_.seq_len - kv_.compressed_prefix_len, saved ? "saved" : "unavailable");
+            return logits;
+        }
+        const float* logits = forward_tokens(suffix_tokens + N_pre, N_tail, compute_logits, nullptr);
+        if (photon_rolling_hybrid) {
+            std::fprintf(stderr,
+                         "[PHOTON rolling hybrid] cold learned=%d exact-tail=%d checkpoint=disabled\n",
+                         N_pre, kv_.seq_len - kv_.compressed_prefix_len);
+        }
+        return logits;
     }
 
     const int dsa_halo_toks = (eff_start >= 16 && (N_pre % 48) == 0) ? 16 : 0;
@@ -2745,9 +2937,48 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
 
 void HyperFoldEngine::compact_kv_mode_b(int num_exact_tokens) {
     if (!initialized_ || num_exact_tokens <= 0) return;
+    if (cfg_.photon_rolling_kv) {
+        throw std::runtime_error("compact_kv_mode_b cannot be used with --photon-rolling-kv");
+    }
     disarm_lazy_photon();
     launch_photon_mode_b_compact(kv_, num_exact_tokens, stream_compute_);
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+}
+
+void HyperFoldEngine::prepare_rolling_kv_for_append(int num_tokens) {
+    if (!cfg_.photon_rolling_kv || num_tokens <= 0) return;
+    const int exact_tokens = kv_.seq_len - kv_.compressed_prefix_len;
+    if (exact_tokens < 0 || kv_.logical_seq_len != kv_.compressed_prefix_len * 8 + exact_tokens) {
+        throw std::runtime_error("rolling KV physical/logical layout is invalid");
+    }
+
+    const int tail = cfg_.rolling_kv_tail_tokens;
+    constexpr int batch = QsaPagedKvCache::ROLLING_COMPACT_BATCH;
+    const int compact_tokens = rolling_kv_compaction_batch_count(
+        exact_tokens, kv_.seq_len, num_tokens, kv_.max_tokens, tail, batch) * batch;
+    if (compact_tokens == 0) return;
+    if (compact_tokens > exact_tokens) {
+        throw std::runtime_error("rolling KV cannot preserve the exact tail within physical VRAM capacity");
+    }
+
+    const int old_prefix = kv_.compressed_prefix_len;
+    const int compacted_slots = compact_tokens / 8;
+    const int old_tail_start = old_prefix + compact_tokens;
+    const int new_tail_start = old_prefix + compacted_slots;
+    const int tail_tokens = kv_.seq_len - old_tail_start;
+
+    // Mode B's dequantize-mean-requantize primitive summarizes committed exact KV; it is not the learned L2 adapter path.
+    launch_photon_mode_b_compact_range(kv_, old_prefix, compact_tokens, old_prefix, stream_compute_);
+    launch_photon_mode_b_shift_tail(kv_, old_tail_start, new_tail_start, tail_tokens, stream_compute_);
+    kv_.compressed_prefix_len += compacted_slots;
+    kv_.seq_len -= compact_tokens - compacted_slots;
+    if (kv_.logical_seq_len != kv_.compressed_prefix_len * 8 +
+                                   kv_.seq_len - kv_.compressed_prefix_len) {
+        throw std::runtime_error("rolling KV compaction changed the logical token count");
+    }
+    if (kv_.seq_len + num_tokens > kv_.max_tokens) {
+        throw std::runtime_error("rolling KV compaction did not free enough physical slots");
+    }
 }
 
 void HyperFoldEngine::run_photon_trace_pair(
@@ -2759,6 +2990,9 @@ void HyperFoldEngine::run_photon_trace_pair(
     uint16_t* h_out_exact_gdn_s_f16,
     uint16_t* h_out_coarse_gdn_s_f16
 ) {
+    if (cfg_.photon_rolling_kv) {
+        throw std::runtime_error("run_photon_trace_pair requires exact KV and cannot use --photon-rolling-kv");
+    }
     if (!initialized_ || N_pre <= 0 || (N_pre & 7) != 0 || N_pre > 8192) {
         throw std::runtime_error("run_photon_trace_pair requires 0 < N_pre <= 8192 multiple of 8");
     }
@@ -2956,9 +3190,11 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
     if (!initialized_ || M <= 0 || M > DualSlotRecurrentState::MAX_VERIFY_TOK) {
         throw std::runtime_error("forward_verify_speculative requires 1 <= M <= 8");
     }
-    if (kv_.seq_len + M > total_context_capacity()) {
+    const int current_len = cfg_.photon_rolling_kv ? kv_.logical_seq_len : kv_.seq_len;
+    if (current_len + M > total_context_capacity()) {
         throw std::runtime_error("QSA KV cache capacity exceeded during speculative verify");
     }
+    prepare_rolling_kv_for_append(M);
     last_fwd_computed_argmax_ = false;
     const int past_len = kv_.seq_len;
 
@@ -2968,7 +3204,8 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
     for (int i = 0; i < M; ++i) hist[2 + i] = tokens[i];
 
     // ULTRA-FAST STATIC CUDA GRAPH PATH FOR M=1..8 SPECULATIVE VERIFY (eliminates ~1,000 eager launches!)
-    if (use_m1_cuda_graph_ && host_dma_.has_disjoint_heads() && kv_.seq_len + M <= kv_.max_tokens) {
+    if (use_m1_cuda_graph_ && !cfg_.photon_rolling_kv &&
+        host_dma_.has_disjoint_heads() && kv_.seq_len + M <= kv_.max_tokens) {
         for (int i = 0; i < M; ++i) {
             host_dma_.pack_m1_token_host(
                 hist + i,
@@ -3090,6 +3327,7 @@ void HyperFoldEngine::commit_speculative(const int64_t* verify_tokens, int num_a
                                   cudaMemcpyDeviceToDevice, stream_compute_));
 
     kv_.seq_len += num_accepted;
+    if (cfg_.photon_rolling_kv) kv_.logical_seq_len += num_accepted;
     if (num_accepted == 1) {
         state_.ple_last_ids[0] = state_.ple_last_ids[1];
         state_.ple_last_ids[1] = verify_tokens[0];
@@ -3114,7 +3352,19 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     int64_t verify_tokens[DualSlotRecurrentState::MAX_VERIFY_TOK] = {};
     verify_tokens[0] = pending_token;
 
-    const int mtp_base_pos = mtp_kv_.seq_len;
+    int mtp_base_pos = mtp_kv_.seq_len;
+    if (cfg_.photon_rolling_kv &&
+        (mtp_rolling_saturated_ || mtp_base_pos + draft_k > mtp_kv_.max_tokens)) {
+        // The independent draft cache has no logical/physical rolling map. Stop drafting at saturation;
+        // exact target-only decode below preserves global RoPE positions and cannot read stale draft KV.
+        mtp_rolling_saturated_ = true;
+        const int64_t* pending = &pending_token;
+        forward_tokens(pending, 1, /*compute_logits=*/true, nullptr);
+        SpeculativeAcceptResult result{};
+        result.num_emitted = 1;
+        result.emitted_tokens[0] = sample_token_gpu(params, step_counter);
+        return result;
+    }
     SamplingParams draft_greedy{};
     draft_greedy.temperature = 0.0f;
 

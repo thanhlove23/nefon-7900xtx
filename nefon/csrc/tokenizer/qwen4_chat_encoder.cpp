@@ -245,7 +245,7 @@ static std::string infer_schema_type(const nlohmann::json& schema) {
     return "";
 }
 
-static nlohmann::json find_tool_properties(const nlohmann::json& tools, const std::string& fn_name) {
+static nlohmann::json find_tool_parameters(const nlohmann::json& tools, const std::string& fn_name) {
     if (!tools.is_array()) return nlohmann::json::object();
     for (const auto& tool : tools) {
         if (!tool.is_object()) continue;
@@ -253,14 +253,96 @@ static nlohmann::json find_tool_properties(const nlohmann::json& tools, const st
         if (tool.contains("function") && tool["function"].is_object()) fn = &tool["function"];
         else fn = &tool;
         if (fn->value("name", "") == fn_name) {
-            if (fn->contains("parameters") && (*fn)["parameters"].is_object() &&
-                (*fn)["parameters"].contains("properties") && (*fn)["parameters"]["properties"].is_object()) {
-                return (*fn)["parameters"]["properties"];
-            }
+            if (fn->contains("parameters") && (*fn)["parameters"].is_object()) return (*fn)["parameters"];
             return nlohmann::json::object();
         }
     }
     return nlohmann::json::object();
+}
+
+static bool has_exact_required(const nlohmann::json& schema, const char* first, const char* second) {
+    if (!schema.is_object() || !schema.contains("required") || !schema["required"].is_array() ||
+        schema["required"].size() != 2) return false;
+    bool has_first = false, has_second = false;
+    for (const auto& key : schema["required"]) {
+        if (!key.is_string()) return false;
+        const std::string name = key.get<std::string>();
+        has_first |= name == first;
+        has_second |= name == second;
+    }
+    return has_first && has_second;
+}
+
+static bool has_exact_properties(const nlohmann::json& schema, const char* first, const char* second) {
+    if (!schema.is_object() || !schema.contains("properties") || !schema["properties"].is_object() ||
+        schema["properties"].size() != 2) return false;
+    return schema["properties"].contains(first) && schema["properties"].contains(second);
+}
+
+static bool is_edit_tool_schema(const nlohmann::json& parameters) {
+    if (!has_exact_properties(parameters, "path", "edits") ||
+        !has_exact_required(parameters, "path", "edits")) return false;
+    const auto& props = parameters["properties"];
+    const auto& edits = props["edits"];
+    if (infer_schema_type(props["path"]) != "string" || infer_schema_type(edits) != "array" ||
+        !edits.is_object() || !edits.contains("items") || !edits["items"].is_object()) return false;
+    const auto& item = edits["items"];
+    if (infer_schema_type(item) != "object" || !has_exact_properties(item, "oldText", "newText") ||
+        !has_exact_required(item, "oldText", "newText")) return false;
+    const auto& item_props = item["properties"];
+    return infer_schema_type(item_props["oldText"]) == "string" &&
+           infer_schema_type(item_props["newText"]) == "string";
+}
+
+static bool normalize_edit_arguments(nlohmann::json& args) {
+    if (!args.is_object()) return false;
+    nlohmann::json normalized = args;
+    if (args.size() == 3 && args.contains("path") && args["path"].is_string() && !args.contains("edits")) {
+        const bool snake = args.contains("old_text") && args.contains("new_text");
+        const bool camel = args.contains("oldText") && args.contains("newText");
+        if (snake != camel) {
+            const char* old_key = snake ? "old_text" : "oldText";
+            const char* new_key = snake ? "new_text" : "newText";
+            if (args[old_key].is_string() && args[new_key].is_string()) {
+                normalized = {
+                    {"path", args["path"]},
+                    {"edits", nlohmann::json::array({{
+                        {"oldText", args[old_key]}, {"newText", args[new_key]}
+                    }})}
+                };
+                args = std::move(normalized);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (args.size() != 2 || !args.contains("path") || !args["path"].is_string() ||
+        !args.contains("edits") || !args["edits"].is_array()) return false;
+    bool changed = false;
+    for (auto& item : normalized["edits"]) {
+        if (!item.is_object() || item.size() != 2) return false;
+        const bool camel = item.contains("oldText") && item.contains("newText");
+        const bool snake = item.contains("old_text") && item.contains("new_text");
+        if (camel == snake) return false;
+        const char* old_key = snake ? "old_text" : "oldText";
+        const char* new_key = snake ? "new_text" : "newText";
+        if (!item[old_key].is_string() || !item[new_key].is_string()) return false;
+        if (snake) {
+            item = {{"oldText", item[old_key]}, {"newText", item[new_key]}};
+            changed = true;
+        }
+    }
+    if (changed) args = std::move(normalized);
+    return changed;
+}
+
+static const nlohmann::json* edit_alias_schema(const nlohmann::json& parameters, const std::string& name) {
+    const auto& props = parameters["properties"];
+    const auto& item_props = props["edits"]["items"]["properties"];
+    if (name == "old_text" || name == "oldText") return &item_props["oldText"];
+    if (name == "new_text" || name == "newText") return &item_props["newText"];
+    return nullptr;
 }
 
 // Unquote a JSON string literal; anything else comes back unchanged.
@@ -348,7 +430,10 @@ void Qwen4ChatEncoder::parse_tool_calls(
         size_t fn_end = (fn_pos != std::string::npos) ? block.find('>', fn_pos + 10) : std::string::npos;
         if (fn_pos != std::string::npos && fn_end != std::string::npos) {
             std::string fn_name = strip_ws(block.substr(fn_pos + 10, fn_end - (fn_pos + 10)));
-            nlohmann::json props = find_tool_properties(tools, fn_name);
+            nlohmann::json parameters = find_tool_parameters(tools, fn_name);
+            nlohmann::json props = parameters.contains("properties") && parameters["properties"].is_object()
+                ? parameters["properties"] : nlohmann::json::object();
+            const bool edit_schema = fn_name == "edit" && is_edit_tool_schema(parameters);
             nlohmann::json args = nlohmann::json::object();
             size_t fn_close = block.find("</function>", fn_end + 1);
             std::string body = (fn_close != std::string::npos)
@@ -368,11 +453,15 @@ void Qwen4ChatEncoder::parse_tool_calls(
                 // Strip single leading/trailing newline from XML wrapper
                 if (!pval.empty() && pval.front() == '\n') pval.erase(0, 1);
                 if (!pval.empty() && pval.back() == '\n') pval.pop_back();
-                const nlohmann::json prop_schema =
+                nlohmann::json prop_schema =
                     (props.is_object() && props.contains(pname)) ? props[pname] : nlohmann::json();
+                if (edit_schema) {
+                    if (const auto* alias_schema = edit_alias_schema(parameters, pname)) prop_schema = *alias_schema;
+                }
                 args[pname] = decode_tool_param_value(pval, prop_schema);
                 p = pc + 12;
             }
+            if (edit_schema) normalize_edit_arguments(args);
             if (!fn_name.empty()) {
                 out_tool_calls.push_back({
                     {"id", id_prefix + std::to_string(++call_idx)},
@@ -392,9 +481,25 @@ void Qwen4ChatEncoder::parse_tool_calls(
                     if (j.is_object() && j.contains("name") && j["name"].is_string()) {
                         std::string fn_name = strip_ws(j["name"].get<std::string>());
                         nlohmann::json args = j.contains("arguments") ? j["arguments"] : nlohmann::json::object();
+                        const nlohmann::json parameters = find_tool_parameters(tools, fn_name);
+                        const bool edit_schema = fn_name == "edit" && is_edit_tool_schema(parameters);
                         std::string args_str = args.is_string()
                             ? args.get<std::string>()
                             : args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                        if (edit_schema) {
+                            if (args.is_object()) {
+                                if (normalize_edit_arguments(args)) {
+                                    args_str = args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                                }
+                            } else if (args.is_string()) {
+                                try {
+                                    nlohmann::json parsed_args = nlohmann::json::parse(args_str);
+                                    if (normalize_edit_arguments(parsed_args)) {
+                                        args_str = parsed_args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                                    }
+                                } catch (...) {}
+                            }
+                        }
                         if (!fn_name.empty()) {
                             out_tool_calls.push_back({
                                 {"id", id_prefix + std::to_string(++call_idx)},

@@ -36,6 +36,13 @@ json tools() {
          "recursive":{"type":"boolean"},
          "limit":{"type":"integer"},
          "label":{"type":"string"}}}}},
+      {"type":"function","function":{"name":"edit",
+       "parameters":{"type":"object","properties":{
+         "path":{"type":"string"},
+         "edits":{"type":"array","items":{"type":"object","properties":{
+           "oldText":{"type":"string"},"newText":{"type":"string"}},
+           "required":["oldText","newText"],"additionalProperties":false}}},
+         "required":["path","edits"],"additionalProperties":false}}},
       {"type":"function","function":{"name":"no_schema",
        "parameters":{"type":"object","properties":{}}}}
     ])");
@@ -50,12 +57,16 @@ std::string call(const std::string& fn, const std::vector<std::pair<std::string,
 }
 
 // Arguments of the first parsed call; an empty value when nothing parsed.
-json args_of(const std::string& content) {
+json args_of(const std::string& content, const json& declared_tools = tools()) {
     std::string clean;
     json calls;
-    Qwen4ChatEncoder::parse_tool_calls(content, clean, calls, tools(), "call_");
+    Qwen4ChatEncoder::parse_tool_calls(content, clean, calls, declared_tools, "call_");
     if (!calls.is_array() || calls.empty()) return json();
     return json::parse(calls[0]["function"]["arguments"].get<std::string>());
+}
+
+json json_tool_call(const std::string& name, const json& arguments) {
+    return args_of("<tool_call>" + json{{"name", name}, {"arguments", arguments}}.dump() + "</tool_call>");
 }
 
 bool is_bool(const json& a, const char* key, bool want) {
@@ -103,6 +114,67 @@ int main() {
     const json unschemed = args_of(call("no_schema", {{"flag", "True"}}));
     check(unschemed["flag"].is_string() && unschemed["flag"].get<std::string>() == "True",
           "without a schema nothing is guessed");
+
+    const json legacy_xml = args_of(call("edit", {{"path", "example.txt"},
+                                                    {"old_text", "null"},
+                                                    {"new_text", "123"}}));
+    check(legacy_xml == json{{"path", "example.txt"}, {"edits", json::array({{
+              {"oldText", "null"}, {"newText", "123"}
+          }})}}, "legacy top-level XML edit fields become a typed edit pair");
+
+    const json legacy_snake = json_tool_call("edit", {{"path", "example.txt"},
+                                                       {"old_text", "alpha"},
+                                                       {"new_text", "beta"}});
+    check(legacy_snake == json{{"path", "example.txt"}, {"edits", json::array({{
+              {"oldText", "alpha"}, {"newText", "beta"}
+          }})}}, "legacy JSON edit fields become an edits array");
+
+    const json legacy_camel = json_tool_call("edit", {{"path", "example.txt"},
+                                                       {"oldText", "alpha"},
+                                                       {"newText", "beta"}});
+    check(legacy_camel == json{{"path", "example.txt"}, {"edits", json::array({{
+              {"oldText", "alpha"}, {"newText", "beta"}
+          }})}}, "historical top-level camelCase edit fields become an edits array");
+
+    const json nested_snake = json_tool_call("edit", {{"path", "example.txt"},
+                                                       {"edits", json::array({{{"old_text", "alpha"},
+                                                                               {"new_text", "beta"}}})}});
+    check(nested_snake == json{{"path", "example.txt"}, {"edits", json::array({{
+              {"oldText", "alpha"}, {"newText", "beta"}
+          }})}}, "snake-case fields in the edits array become camelCase");
+
+    const std::string raw_edit = R"({"path":"example.txt","edits":[{"old_text":"alpha\nbeta","new_text":"gamma"}]})";
+    const json string_args_edit = args_of(
+        "<tool_call>" + json{{"name", "edit"}, {"arguments", raw_edit}}.dump() + "</tool_call>");
+    check(string_args_edit == json{{"path", "example.txt"}, {"edits", json::array({{
+              {"oldText", "alpha\nbeta"}, {"newText", "gamma"}
+          }})}}, "a matching raw JSON edit argument is normalized without changing replacement text");
+
+    const json valid_edit = json{{"path", "example.txt"}, {"edits", json::array({{
+        {"oldText", "alpha"}, {"newText", "beta"}
+    }})}};
+    check(json_tool_call("edit", valid_edit) == valid_edit, "a valid edit call is unchanged");
+
+    const json conflicting_edit = {{"path", "example.txt"}, {"edits", json::array({{
+        {"oldText", "alpha"}, {"old_text", "other"}, {"newText", "beta"}
+    }})}};
+    check(json_tool_call("edit", conflicting_edit) == conflicting_edit,
+          "conflicting nested edit keys are left for the caller to reject");
+
+    const json conflicting_legacy = {{"path", "example.txt"}, {"edits", json::array({{
+        {"oldText", "alpha"}, {"newText", "beta"}
+    }})}, {"old_text", "other"}, {"new_text", "value"}};
+    check(json_tool_call("edit", conflicting_legacy) == conflicting_legacy,
+          "top-level legacy fields do not override a supplied edits array");
+
+    const std::string raw_unrelated = R"({"path":"example.txt","old_text":"alpha","new_text":"beta"})";
+    std::string clean;
+    json raw_calls;
+    Qwen4ChatEncoder::parse_tool_calls(
+        "<tool_call>" + json{{"name", "write_file"}, {"arguments", raw_unrelated}}.dump() + "</tool_call>",
+        clean, raw_calls, tools(), "call_");
+    check(raw_calls[0]["function"]["arguments"].get<std::string>() == raw_unrelated,
+          "an unrelated tool's raw JSON string arguments stay untouched");
 
     std::printf("== tool call params: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
