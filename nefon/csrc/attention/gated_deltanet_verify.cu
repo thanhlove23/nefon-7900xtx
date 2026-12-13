@@ -1849,11 +1849,14 @@ void commit_all_conv_states_replay_kernel(
         half cur[S];
         #pragma unroll
         for (int i = 0; i < S; ++i) cur[i] = st[i];
-        #pragma unroll
-        for (int i = 0; i < S; ++i) {
-            int src = num_accepted + i;
-            st[i] = (src < S) ? cur[src] : ple_replay_norm[static_cast<size_t>(src - S) * C + c];
+        // Shift in registers (no dynamic array indexing -> 0 private/scratch memory)
+        for (int t = 0; t < num_accepted; ++t) {
+            #pragma unroll
+            for (int i = 0; i < S - 1; ++i) cur[i] = cur[i + 1];
+            cur[S - 1] = ple_replay_norm[static_cast<size_t>(t) * C + c];
         }
+        #pragma unroll
+        for (int i = 0; i < S; ++i) st[i] = cur[i];
     }
 }
 

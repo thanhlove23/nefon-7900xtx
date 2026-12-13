@@ -310,7 +310,7 @@ void gr_down_inject_m1_128t_kernel(
 
     float acc = 0.0f;
     // 8 coalesced 128-bit passes: 128 threads x 8 halfs = 1024 halfs/pass x 8 = 8192!
-    #pragma unroll
+    #pragma unroll 2
     for (int pass = 0; pass < 8; ++pass) {
         const int col = pass * 1024 + tid * 8;
         const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + col));
@@ -423,7 +423,7 @@ void gr_down_inject_batch_128t_kernel(
     for (int m = 0; m < M_FIXED; ++m) acc[m] = 0.0f;
 
     // 8 coalesced 128-bit passes: 128 threads x 8 halfs = 1024 halfs/pass x 8 = 8192!
-    #pragma unroll
+    #pragma unroll 2
     for (int pass = 0; pass < 8; ++pass) {
         const int col = pass * 1024 + tid * 8;
         const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + col));

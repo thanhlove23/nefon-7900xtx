@@ -397,7 +397,8 @@ void ple_key_val_proj_decode_kernel(
     for (int m = 0; m < M_FIXED; ++m) acc[m] = 0.0f;
 
     // 32 lanes x 8 halfs = 256 elements/iter -> 8 iterations over K=2048, exact FP32 FMA + 0 stack spill!
-    #pragma unroll
+    // Avoid full outer unroll on RDNA3 so M_FIXED=7,8 stays well below 256 VGPRs with 0 spills.
+    #pragma unroll 1
     for (int base = 0; base < K; base += 256) {
         const int col = base + lane * 8;
         const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + col));

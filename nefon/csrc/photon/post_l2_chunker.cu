@@ -166,6 +166,7 @@ void photon_collapse_and_rmspool_c8_fused_kernel(
     float acc0[8] = {0}, acc1[8] = {0}, acc2[8] = {0}, acc3[8] = {0};
     float tsq0 = 0.0f, tsq1 = 0.0f, tsq2 = 0.0f, tsq3 = 0.0f;
 
+    #pragma unroll 1
     for (int r = 0; r < 8; ++r) {
         const int t = m * 8 + r;
         const float* base = streams_in + static_cast<size_t>(t) * 4 * D + d0;

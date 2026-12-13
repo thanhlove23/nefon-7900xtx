@@ -120,18 +120,52 @@ void exl3_transposed_mma_fast_kernel(
                     r0[m] = 0.0f;
                     r2[m] = 0.0f;
                 }
-                for (int kt = k_start; kt < k_end; ++kt) {
-                    uint32_t a0, a1, a2, a3;
-                    dq8_mul1_bits_mma_a<K_BITS>(tile_ptr, lane_id, m5, m6, a0, a1, a2, a3);
-                    #pragma unroll
-                    for (int m = 0; m < MF; ++m) {
-                        const uint32_t b0 = __ldg(xp[m]);
-                        const uint32_t b1 = __ldg(xp[m] + 4);
-                        r0[m] = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, r0[m]));
-                        r2[m] = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, r2[m]));
-                        xp[m] += 8;
+                if constexpr (K_BITS == 4) {
+                    const uint32_t* tp_lane = tile_ptr + lane_id;
+                    const int kt_cnt = k_end - k_start;
+                    auto step4_m = [&](uint32_t w_word) {
+                        uint32_t a0, a1, a2, a3;
+                        dq8_mul1_4bit_reg_mma_a(w_word, lane_id, a0, a1, a2, a3);
+                        #pragma unroll
+                        for (int m = 0; m < MF; ++m) {
+                            const uint32_t b0 = __ldg(xp[m]);
+                            const uint32_t b1 = __ldg(xp[m] + 4);
+                            r0[m] = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, r0[m]));
+                            r2[m] = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, r2[m]));
+                            xp[m] += 8;
+                        }
+                    };
+                    if (kt_cnt >= 2) {
+                        uint32_t w0 = __ldg(tp_lane);
+                        uint32_t w1 = __ldg(tp_lane + kt_stride_u32);
+                        tp_lane += 2 * kt_stride_u32;
+                        #pragma unroll 2
+                        for (int i = 0; i < kt_cnt - 2; ++i) {
+                            uint32_t w2 = __ldg(tp_lane);
+                            tp_lane += kt_stride_u32;
+                            step4_m(w0);
+                            w0 = w1;
+                            w1 = w2;
+                        }
+                        step4_m(w0);
+                        step4_m(w1);
+                    } else if (kt_cnt == 1) {
+                        step4_m(__ldg(tp_lane));
                     }
-                    tile_ptr += kt_stride_u32;
+                } else {
+                    for (int kt = k_start; kt < k_end; ++kt) {
+                        uint32_t a0, a1, a2, a3;
+                        dq8_mul1_bits_mma_a<K_BITS>(tile_ptr, lane_id, m5, m6, a0, a1, a2, a3);
+                        #pragma unroll
+                        for (int m = 0; m < MF; ++m) {
+                            const uint32_t b0 = __ldg(xp[m]);
+                            const uint32_t b1 = __ldg(xp[m] + 4);
+                            r0[m] = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, r0[m]));
+                            r2[m] = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, r2[m]));
+                            xp[m] += 8;
+                        }
+                        tile_ptr += kt_stride_u32;
+                    }
                 }
                 if constexpr (SPLIT_K_PARTIAL) {
                     const int n_lo = n_tile * 16 + group_id;
@@ -2127,9 +2161,9 @@ void moe_down_m1_routed_4bit_kernel(
 #if defined(__HIP_PLATFORM_AMD__)
     (void)valid_b;
     for (int i = 0; i < KT_PER; ++i) {
-        uint32_t cur_w = __ldg(tp_lane);
+        uint32_t p_lo = __ldg(tp_lane);
         uint32_t a0, a1, a2, a3;
-        dq8_mul1_4bit_reg_mma_a(cur_w, lane, a0, a1, a2, a3);
+        dq8_mul1_4bit_reg_mma_a(p_lo, lane, a0, a1, a2, a3);
         const uint32_t b0 = __ldg(x_ptr0);
         const uint32_t b1 = __ldg(x_ptr0 + 4);
         d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
@@ -3135,18 +3169,47 @@ void moe_gate_up_verify_routed_4bit_kernel(
                 d0[c] = 0.0f;
                 d2[c] = 0.0f;
             }
-            for (int i = 0; i < KT_PER; ++i) {
-                uint32_t a0, a1, a2, a3;
-                dq8_mul1_bits_mma_a<BITS>(tile_ptr, lane, m5, m6, a0, a1, a2, a3);
-                #pragma unroll
-                for (int c = 0; c < CF; ++c) {
-                    const uint32_t b0 = __ldg(xp[c]);
-                    const uint32_t b1 = __ldg(xp[c] + 4);
-                    d0[c] = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0[c]));
-                    d2[c] = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2[c]));
-                    xp[c] += 8;
+            if constexpr (BITS == 4) {
+                const uint32_t* tp_lane = tile_ptr + lane;
+                auto step4 = [&](uint32_t w_word) {
+                    uint32_t a0, a1, a2, a3;
+                    dq8_mul1_4bit_reg_mma_a(w_word, lane, a0, a1, a2, a3);
+                    #pragma unroll
+                    for (int c = 0; c < CF; ++c) {
+                        const uint32_t b0 = __ldg(xp[c]);
+                        const uint32_t b1 = __ldg(xp[c] + 4);
+                        d0[c] = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0[c]));
+                        d2[c] = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2[c]));
+                        xp[c] += 8;
+                    }
+                };
+                uint32_t w0 = __ldg(tp_lane);
+                uint32_t w1 = __ldg(tp_lane + kt_stride);
+                tp_lane += 2 * kt_stride;
+                #pragma unroll 2
+                for (int i = 0; i < KT_PER - 2; ++i) {
+                    uint32_t w2 = __ldg(tp_lane);
+                    tp_lane += kt_stride;
+                    step4(w0);
+                    w0 = w1;
+                    w1 = w2;
                 }
-                tile_ptr += kt_stride;
+                step4(w0);
+                step4(w1);
+            } else {
+                for (int i = 0; i < KT_PER; ++i) {
+                    uint32_t a0, a1, a2, a3;
+                    dq8_mul1_bits_mma_a<BITS>(tile_ptr, lane, m5, m6, a0, a1, a2, a3);
+                    #pragma unroll
+                    for (int c = 0; c < CF; ++c) {
+                        const uint32_t b0 = __ldg(xp[c]);
+                        const uint32_t b1 = __ldg(xp[c] + 4);
+                        d0[c] = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0[c]));
+                        d2[c] = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2[c]));
+                        xp[c] += 8;
+                    }
+                    tile_ptr += kt_stride;
+                }
             }
             const int n_lo = n_tile * 16 + group_id;
             #pragma unroll
@@ -3342,18 +3405,47 @@ void moe_down_verify_routed_4bit_splitk_kernel(
                 d0[c] = 0.0f;
                 d2[c] = 0.0f;
             }
-            for (int i = 0; i < KT_PER; ++i) {
-                uint32_t a0, a1, a2, a3;
-                dq8_mul1_bits_mma_a<BITS>(tile_ptr, lane, m5, m6, a0, a1, a2, a3);
-                #pragma unroll
-                for (int c = 0; c < CF; ++c) {
-                    const uint32_t b0 = __ldg(xp[c]);
-                    const uint32_t b1 = __ldg(xp[c] + 4);
-                    d0[c] = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0[c]));
-                    d2[c] = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2[c]));
-                    xp[c] += 8;
+            if constexpr (BITS == 4) {
+                const uint32_t* tp_lane = tile_ptr + lane;
+                auto step4 = [&](uint32_t w_word) {
+                    uint32_t a0, a1, a2, a3;
+                    dq8_mul1_4bit_reg_mma_a(w_word, lane, a0, a1, a2, a3);
+                    #pragma unroll
+                    for (int c = 0; c < CF; ++c) {
+                        const uint32_t b0 = __ldg(xp[c]);
+                        const uint32_t b1 = __ldg(xp[c] + 4);
+                        d0[c] = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0[c]));
+                        d2[c] = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2[c]));
+                        xp[c] += 8;
+                    }
+                };
+                uint32_t w0 = __ldg(tp_lane);
+                uint32_t w1 = __ldg(tp_lane + kt_stride);
+                tp_lane += 2 * kt_stride;
+                #pragma unroll 2
+                for (int i = 0; i < KT_PER - 2; ++i) {
+                    uint32_t w2 = __ldg(tp_lane);
+                    tp_lane += kt_stride;
+                    step4(w0);
+                    w0 = w1;
+                    w1 = w2;
                 }
-                tile_ptr += kt_stride;
+                step4(w0);
+                step4(w1);
+            } else {
+                for (int i = 0; i < KT_PER; ++i) {
+                    uint32_t a0, a1, a2, a3;
+                    dq8_mul1_bits_mma_a<BITS>(tile_ptr, lane, m5, m6, a0, a1, a2, a3);
+                    #pragma unroll
+                    for (int c = 0; c < CF; ++c) {
+                        const uint32_t b0 = __ldg(xp[c]);
+                        const uint32_t b1 = __ldg(xp[c] + 4);
+                        d0[c] = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0[c]));
+                        d2[c] = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2[c]));
+                        xp[c] += 8;
+                    }
+                    tile_ptr += kt_stride;
+                }
             }
             const int n_lo = n_tile * 16 + group_id;
             #pragma unroll
