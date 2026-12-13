@@ -162,7 +162,10 @@ void launch_mtp_single_step(
     float* d_out_logits,
     void* scratch,
     cublasHandle_t cublas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int32_t* active_blocks,
+    const int32_t* num_active_blocks,
+    int grid_blocks
 ) {
     if (!weights.mtp.loaded) return;
     if (mtp_pos >= mtp_kv.max_tokens) return;
@@ -207,11 +210,169 @@ void launch_mtp_single_step(
     launch_moe_forward(d_mixed, l0.moe, d_sub_y, work, 1, stream);
     launch_gated_residual_apply(d_out_streams, d_sub_y, d_post_b, 1, stream);
 
-    // 4. Collapse streams via mtp.final_mixer -> shared 6-bpw lm_head (248,320 vocab)
+    // 4. Collapse streams via mtp.final_mixer -> shared 6/8-bpw lm_head (248,320 vocab or EXL3-blocks128 shortlist)
     launch_gated_residual_mix(
         d_out_streams, weights.mtp.final_mixer, nullptr, nullptr, d_mixed, nullptr, work, cublas, 1, stream);
-    launch_exl3_linear(d_mixed, work, weights.lm_head, d_out_logits, nullptr, 1, stream);
+    if (active_blocks != nullptr && grid_blocks > 0) {
+        launch_exl3_linear_blocks128(
+            d_mixed, work, weights.lm_head, d_out_logits, 1,
+            active_blocks, num_active_blocks, grid_blocks, stream);
+    } else {
+        launch_exl3_linear(d_mixed, work, weights.lm_head, d_out_logits, nullptr, 1, stream);
+    }
 
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ __launch_bounds__(256)
+void mtp_gather_embed_gpu_tok_kernel(
+    const __nv_bfloat16* __restrict__ d_embed_mapped,
+    const int64_t* __restrict__ d_token_id_ptr,
+    __nv_bfloat16* __restrict__ d_emb_out
+) {
+    int64_t tid = *d_token_id_ptr;
+    if (tid < 0 || tid >= ModelConfig::VOCAB_SIZE) tid = 0;
+    const __nv_bfloat16* src = d_embed_mapped + static_cast<size_t>(tid) * ModelConfig::HIDDEN_SIZE;
+    const int i = threadIdx.x;
+    for (int c = i; c < ModelConfig::HIDDEN_SIZE / 4; c += 256) {
+        reinterpret_cast<uint2*>(d_emb_out)[c] = reinterpret_cast<const uint2*>(src)[c];
+    }
+}
+
+void launch_mtp_single_step_gpu_tok(
+    const float* d_in_streams,
+    const __nv_bfloat16* d_embed_mapped,
+    const int64_t* d_token_id_ptr,
+    int mtp_pos,
+    const Qwen4ModelWeights& weights,
+    QsaPagedKvCache& mtp_kv,
+    float* d_out_streams,
+    float* d_out_logits,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    const int32_t* d_mtp_pos_ptr,
+    bool force_sparse_graph,
+    const int32_t* active_blocks,
+    const int32_t* num_active_blocks,
+    int grid_blocks
+) {
+    if (!weights.mtp.loaded) return;
+    if (d_mtp_pos_ptr == nullptr && mtp_pos >= mtp_kv.max_tokens) return;
+
+    ScratchBumpAllocator sb(scratch, 64ULL << 20);
+    auto* d_emb_bf16  = sb.alloc_typed<__nv_bfloat16>(ModelConfig::HIDDEN_SIZE);
+    auto* d_norm_h    = sb.alloc_typed<half>(ModelConfig::HC_FLAT_DIM);
+    auto* d_norm_e    = sb.alloc_typed<half>(ModelConfig::HIDDEN_SIZE);
+    auto* d_fc_h      = sb.alloc_typed<float>(ModelConfig::HC_FLAT_DIM);
+    auto* d_fc_e      = sb.alloc_typed<float>(ModelConfig::HIDDEN_SIZE);
+    auto* d_mixed     = sb.alloc_typed<half>(ModelConfig::HIDDEN_SIZE);
+    auto* d_sub_y     = sb.alloc_typed<float>(ModelConfig::HIDDEN_SIZE);
+    auto* d_post_a    = sb.alloc_typed<float>(ModelConfig::HC_MULT);
+    auto* d_post_b    = sb.alloc_typed<float>(ModelConfig::HC_MULT);
+    void* work        = sb.alloc(32ULL << 20);
+
+    mtp_gather_embed_gpu_tok_kernel<<<1, 256, 0, stream>>>(d_embed_mapped, d_token_id_ptr, d_emb_bf16);
+    mtp_norm_hidden_flat_kernel<<<1, 256, 0, stream>>>(
+        d_in_streams, weights.mtp.pre_fc_norm_hidden_p1, d_norm_h);
+    mtp_norm_embed_kernel<<<1, 256, 0, stream>>>(
+        d_emb_bf16, weights.mtp.pre_fc_norm_embed_p1, d_norm_e);
+
+    launch_exl3_linear(d_norm_h, work, weights.mtp.fc_hidden,    d_fc_h, nullptr, 4, stream);
+    launch_exl3_linear(d_norm_e, work, weights.mtp.fc_embedding, d_fc_e, nullptr, 1, stream);
+    mtp_combine_streams_kernel<<<(ModelConfig::HC_FLAT_DIM + 255) / 256, 256, 0, stream>>>(
+        d_fc_h, d_fc_e, d_out_streams, 1);
+
+    const auto& l0 = weights.mtp.layer0;
+    launch_gated_residual_mix(
+        d_out_streams, l0.attn_hc, nullptr, nullptr, d_mixed, d_post_a, work, cublas, 1, stream);
+    launch_qsa_forward(
+        d_mixed, l0.qsa, /*qsa_ord=*/0, mtp_kv, mtp_pos, d_sub_y, work, 1, stream,
+        d_mtp_pos_ptr, force_sparse_graph);
+    launch_gated_residual_mix(
+        d_out_streams, l0.mlp_hc, d_sub_y, d_post_a, d_mixed, d_post_b, work, cublas, 1, stream);
+    launch_moe_forward(d_mixed, l0.moe, d_sub_y, work, 1, stream);
+    launch_gated_residual_apply(d_out_streams, d_sub_y, d_post_b, 1, stream);
+
+    launch_gated_residual_mix(
+        d_out_streams, weights.mtp.final_mixer, nullptr, nullptr, d_mixed, nullptr, work, cublas, 1, stream);
+    if (active_blocks != nullptr && grid_blocks > 0) {
+        launch_exl3_linear_blocks128(
+            d_mixed, work, weights.lm_head, d_out_logits, 1,
+            active_blocks, num_active_blocks, grid_blocks, stream);
+    } else {
+        launch_exl3_linear(d_mixed, work, weights.lm_head, d_out_logits, nullptr, 1, stream);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ __launch_bounds__(256)
+void mtp_argmax_blocks128_margin_kernel(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ active_blocks,
+    int num_blocks_arg,
+    const int32_t* __restrict__ d_num_blocks,
+    int64_t* __restrict__ argmax_out,
+    float* __restrict__ margin_out
+) {
+    const int tid = threadIdx.x;
+    const int num_blocks = d_num_blocks ? *d_num_blocks : num_blocks_arg;
+    float best1 = -1e30f, best2 = -1e30f;
+    int32_t idx1 = 0;
+    const int total = num_blocks * 128;
+    for (int i = tid; i < total; i += 256) {
+        const int blk = active_blocks[i >> 7];
+        const int tok = (blk << 7) + (i & 127);
+        if (tok < ModelConfig::VOCAB_SIZE) {
+            const float v = logits[tok];
+            if (v > best1) {
+                best2 = best1;
+                best1 = v;
+                idx1 = tok;
+            } else if (v > best2) {
+                best2 = v;
+            }
+        }
+    }
+    __shared__ float s_b1[256], s_b2[256];
+    __shared__ int32_t s_i1[256];
+    s_b1[tid] = best1;
+    s_b2[tid] = best2;
+    s_i1[tid] = idx1;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            float a1 = s_b1[tid], a2 = s_b2[tid];
+            int32_t ai = s_i1[tid];
+            float b1 = s_b1[tid + off], b2 = s_b2[tid + off];
+            int32_t bi = s_i1[tid + off];
+            if (b1 > a1) {
+                s_b2[tid] = fmaxf(a1, b2);
+                s_b1[tid] = b1;
+                s_i1[tid] = bi;
+            } else {
+                s_b2[tid] = fmaxf(a2, b1);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        *argmax_out = static_cast<int64_t>(s_i1[0]);
+        if (margin_out) *margin_out = s_b1[0] - s_b2[0];
+    }
+}
+
+void launch_mtp_argmax_blocks128_margin(
+    const float* d_logits,
+    const int32_t* active_blocks,
+    int num_blocks,
+    int64_t* d_argmax_out,
+    float* d_margin_out,
+    cudaStream_t stream,
+    const int32_t* d_num_blocks
+) {
+    mtp_argmax_blocks128_margin_kernel<<<1, 256, 0, stream>>>(
+        d_logits, active_blocks, num_blocks, d_num_blocks, d_argmax_out, d_margin_out);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

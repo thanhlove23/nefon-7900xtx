@@ -1,5 +1,6 @@
 #include "prefix_ring_cache.cuh"
 #include "arena_allocator.cuh"
+#include "photon_adapter.cuh"
 
 #include <algorithm>
 #include <cstdio>
@@ -77,48 +78,112 @@ void prefix_pack_kv_chunk_kernel(
     uint8_t* __restrict__ packed_dst,
     int max_tokens,
     int max_blocks,
-    int tok_start
+    int tok_start,
+    const int8_t* __restrict__ t2_k = nullptr,
+    const int8_t* __restrict__ t2_v = nullptr,
+    const half* __restrict__ t2_ks = nullptr,
+    const half* __restrict__ t2_vs = nullptr,
+    const half* __restrict__ t2_idx = nullptr,
+    int cold_max_tokens = 0
 ) {
     constexpr int T = PrefixRingCache::BLOCK_TOKENS; // 2048
     constexpr int B = PrefixRingCache::BLOCK_IDX_BLKS; // 512
     const int l = blockIdx.y; // 0..9
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
+    const bool all_vram = (tok_start + T <= max_tokens);
 
-    // 1. K & V int8: per layer T * 512 = 1,048,576 bytes = 65,536 uint4
+    // 1. K & V int8: per layer T * 512 = 1,048,576 bytes = 65,536 uint4 (32 uint4 per token)
     constexpr int KV_U4 = (T * 512) / 16;
     const size_t l_kv_stride = static_cast<size_t>(max_tokens) * 512;
-    const uint4* src_k = reinterpret_cast<const uint4*>(k_int8 + l * l_kv_stride + static_cast<size_t>(tok_start) * 512);
-    const uint4* src_v = reinterpret_cast<const uint4*>(v_int8 + l * l_kv_stride + static_cast<size_t>(tok_start) * 512);
+    const size_t t2_kv_stride = static_cast<size_t>(cold_max_tokens) * 512;
     uint4* dst_k = reinterpret_cast<uint4*>(packed_dst + static_cast<size_t>(l) * T * 512);
     uint4* dst_v = reinterpret_cast<uint4*>(packed_dst + PrefixRingCache::KV_CHUNK_K_BYTES + static_cast<size_t>(l) * T * 512);
-    for (int i = tid; i < KV_U4; i += stride) {
-        dst_k[i] = src_k[i];
-        dst_v[i] = src_v[i];
+    if (all_vram) {
+        const uint4* src_k = reinterpret_cast<const uint4*>(k_int8 + l * l_kv_stride + static_cast<size_t>(tok_start) * 512);
+        const uint4* src_v = reinterpret_cast<const uint4*>(v_int8 + l * l_kv_stride + static_cast<size_t>(tok_start) * 512);
+        for (int i = tid; i < KV_U4; i += stride) {
+            dst_k[i] = src_k[i];
+            dst_v[i] = src_v[i];
+        }
+    } else {
+        const uint4* vram_k = reinterpret_cast<const uint4*>(k_int8 + l * l_kv_stride);
+        const uint4* vram_v = reinterpret_cast<const uint4*>(v_int8 + l * l_kv_stride);
+        const uint4* cold_k = reinterpret_cast<const uint4*>(t2_k + l * t2_kv_stride);
+        const uint4* cold_v = reinterpret_cast<const uint4*>(t2_v + l * t2_kv_stride);
+        for (int i = tid; i < KV_U4; i += stride) {
+            const int pos = tok_start + (i >> 5);
+            const int lane = i & 31;
+            if (pos < max_tokens) {
+                const size_t idx = static_cast<size_t>(pos) * 32 + lane;
+                dst_k[i] = vram_k[idx];
+                dst_v[i] = vram_v[idx];
+            } else {
+                const size_t idx = static_cast<size_t>(pos - max_tokens) * 32 + lane;
+                dst_k[i] = cold_k[idx];
+                dst_v[i] = cold_v[idx];
+            }
+        }
     }
 
-    // 2. K & V scales: per layer T * 16 halfs = 65,536 bytes = 4,096 uint4
+    // 2. K & V scales: per layer T * 16 halfs = 65,536 bytes = 4,096 uint4 (2 uint4 per token)
     constexpr int SC_U4 = (T * 16 * 2) / 16;
     const size_t l_sc_stride = static_cast<size_t>(max_tokens) * 16;
-    const uint4* src_ks = reinterpret_cast<const uint4*>(k_scale + l * l_sc_stride + static_cast<size_t>(tok_start) * 16);
-    const uint4* src_vs = reinterpret_cast<const uint4*>(v_scale + l * l_sc_stride + static_cast<size_t>(tok_start) * 16);
+    const size_t t2_sc_stride = static_cast<size_t>(cold_max_tokens) * 16;
     const size_t sc_base = 2 * PrefixRingCache::KV_CHUNK_K_BYTES;
     uint4* dst_ks = reinterpret_cast<uint4*>(packed_dst + sc_base + static_cast<size_t>(l) * T * 16 * 2);
     uint4* dst_vs = reinterpret_cast<uint4*>(packed_dst + sc_base + PrefixRingCache::KV_CHUNK_SC_BYTES + static_cast<size_t>(l) * T * 16 * 2);
-    for (int i = tid; i < SC_U4; i += stride) {
-        dst_ks[i] = src_ks[i];
-        dst_vs[i] = src_vs[i];
+    if (all_vram) {
+        const uint4* src_ks = reinterpret_cast<const uint4*>(k_scale + l * l_sc_stride + static_cast<size_t>(tok_start) * 16);
+        const uint4* src_vs = reinterpret_cast<const uint4*>(v_scale + l * l_sc_stride + static_cast<size_t>(tok_start) * 16);
+        for (int i = tid; i < SC_U4; i += stride) {
+            dst_ks[i] = src_ks[i];
+            dst_vs[i] = src_vs[i];
+        }
+    } else {
+        const uint4* vram_ks = reinterpret_cast<const uint4*>(k_scale + l * l_sc_stride);
+        const uint4* vram_vs = reinterpret_cast<const uint4*>(v_scale + l * l_sc_stride);
+        const uint4* cold_ks = reinterpret_cast<const uint4*>(t2_ks + l * t2_sc_stride);
+        const uint4* cold_vs = reinterpret_cast<const uint4*>(t2_vs + l * t2_sc_stride);
+        for (int i = tid; i < SC_U4; i += stride) {
+            const int pos = tok_start + (i >> 1);
+            const int lane = i & 1;
+            if (pos < max_tokens) {
+                const size_t idx = static_cast<size_t>(pos) * 2 + lane;
+                dst_ks[i] = vram_ks[idx];
+                dst_vs[i] = vram_vs[idx];
+            } else {
+                const size_t idx = static_cast<size_t>(pos - max_tokens) * 2 + lane;
+                dst_ks[i] = cold_ks[idx];
+                dst_vs[i] = cold_vs[idx];
+            }
+        }
     }
 
-    // 3. Indexer pool: per layer 512 * 128 halfs = 131,072 bytes = 8,192 uint4
+    // 3. Indexer pool: per layer 512 * 128 halfs = 131,072 bytes = 8,192 uint4 (16 uint4 per block)
     constexpr int IDX_U4 = (B * 128 * 2) / 16;
     const size_t l_idx_stride = static_cast<size_t>(max_blocks) * 128;
+    const size_t t2_idx_stride = static_cast<size_t>(cold_max_tokens >> 2) * 128;
     const int blk_start = tok_start >> 2;
-    const uint4* src_idx = reinterpret_cast<const uint4*>(idx_pool + l * l_idx_stride + static_cast<size_t>(blk_start) * 128);
     const size_t idx_base = 2 * PrefixRingCache::KV_CHUNK_K_BYTES + 2 * PrefixRingCache::KV_CHUNK_SC_BYTES;
     uint4* dst_idx = reinterpret_cast<uint4*>(packed_dst + idx_base + static_cast<size_t>(l) * B * 128 * 2);
-    for (int i = tid; i < IDX_U4; i += stride) {
-        dst_idx[i] = src_idx[i];
+    if (all_vram) {
+        const uint4* src_idx = reinterpret_cast<const uint4*>(idx_pool + l * l_idx_stride + static_cast<size_t>(blk_start) * 128);
+        for (int i = tid; i < IDX_U4; i += stride) {
+            dst_idx[i] = src_idx[i];
+        }
+    } else {
+        const uint4* vram_idx = reinterpret_cast<const uint4*>(idx_pool + l * l_idx_stride);
+        const uint4* cold_idx = reinterpret_cast<const uint4*>(t2_idx + l * t2_idx_stride);
+        for (int i = tid; i < IDX_U4; i += stride) {
+            const int blk = blk_start + (i >> 4);
+            const int lane = i & 15;
+            if (blk < max_blocks) {
+                dst_idx[i] = vram_idx[static_cast<size_t>(blk) * 16 + lane];
+            } else {
+                dst_idx[i] = cold_idx[static_cast<size_t>(blk - max_blocks) * 16 + lane];
+            }
+        }
     }
 }
 
@@ -132,44 +197,210 @@ void prefix_unpack_kv_chunk_kernel(
     half* __restrict__ idx_pool,
     int max_tokens,
     int max_blocks,
-    int tok_start
+    int tok_start,
+    int8_t* __restrict__ t2_k = nullptr,
+    int8_t* __restrict__ t2_v = nullptr,
+    half* __restrict__ t2_ks = nullptr,
+    half* __restrict__ t2_vs = nullptr,
+    half* __restrict__ t2_idx = nullptr,
+    int cold_max_tokens = 0
 ) {
     constexpr int T = PrefixRingCache::BLOCK_TOKENS;
     constexpr int B = PrefixRingCache::BLOCK_IDX_BLKS;
     const int l = blockIdx.y; // 0..9
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
+    const bool all_vram = (tok_start + T <= max_tokens);
 
     constexpr int KV_U4 = (T * 512) / 16;
     const size_t l_kv_stride = static_cast<size_t>(max_tokens) * 512;
+    const size_t t2_kv_stride = static_cast<size_t>(cold_max_tokens) * 512;
     const uint4* src_k = reinterpret_cast<const uint4*>(packed_src + static_cast<size_t>(l) * T * 512);
     const uint4* src_v = reinterpret_cast<const uint4*>(packed_src + PrefixRingCache::KV_CHUNK_K_BYTES + static_cast<size_t>(l) * T * 512);
-    uint4* dst_k = reinterpret_cast<uint4*>(k_int8 + l * l_kv_stride + static_cast<size_t>(tok_start) * 512);
-    uint4* dst_v = reinterpret_cast<uint4*>(v_int8 + l * l_kv_stride + static_cast<size_t>(tok_start) * 512);
-    for (int i = tid; i < KV_U4; i += stride) {
-        dst_k[i] = src_k[i];
-        dst_v[i] = src_v[i];
+    if (all_vram) {
+        uint4* dst_k = reinterpret_cast<uint4*>(k_int8 + l * l_kv_stride + static_cast<size_t>(tok_start) * 512);
+        uint4* dst_v = reinterpret_cast<uint4*>(v_int8 + l * l_kv_stride + static_cast<size_t>(tok_start) * 512);
+        for (int i = tid; i < KV_U4; i += stride) {
+            dst_k[i] = src_k[i];
+            dst_v[i] = src_v[i];
+        }
+    } else {
+        uint4* vram_k = reinterpret_cast<uint4*>(k_int8 + l * l_kv_stride);
+        uint4* vram_v = reinterpret_cast<uint4*>(v_int8 + l * l_kv_stride);
+        uint4* cold_k = reinterpret_cast<uint4*>(t2_k + l * t2_kv_stride);
+        uint4* cold_v = reinterpret_cast<uint4*>(t2_v + l * t2_kv_stride);
+        for (int i = tid; i < KV_U4; i += stride) {
+            const int pos = tok_start + (i >> 5);
+            const int lane = i & 31;
+            if (pos < max_tokens) {
+                const size_t idx = static_cast<size_t>(pos) * 32 + lane;
+                vram_k[idx] = src_k[i];
+                vram_v[idx] = src_v[i];
+            } else {
+                const size_t idx = static_cast<size_t>(pos - max_tokens) * 32 + lane;
+                cold_k[idx] = src_k[i];
+                cold_v[idx] = src_v[i];
+            }
+        }
     }
 
     constexpr int SC_U4 = (T * 16 * 2) / 16;
     const size_t l_sc_stride = static_cast<size_t>(max_tokens) * 16;
+    const size_t t2_sc_stride = static_cast<size_t>(cold_max_tokens) * 16;
     const size_t sc_base = 2 * PrefixRingCache::KV_CHUNK_K_BYTES;
     const uint4* src_ks = reinterpret_cast<const uint4*>(packed_src + sc_base + static_cast<size_t>(l) * T * 16 * 2);
     const uint4* src_vs = reinterpret_cast<const uint4*>(packed_src + sc_base + PrefixRingCache::KV_CHUNK_SC_BYTES + static_cast<size_t>(l) * T * 16 * 2);
-    uint4* dst_ks = reinterpret_cast<uint4*>(k_scale + l * l_sc_stride + static_cast<size_t>(tok_start) * 16);
-    uint4* dst_vs = reinterpret_cast<uint4*>(v_scale + l * l_sc_stride + static_cast<size_t>(tok_start) * 16);
-    for (int i = tid; i < SC_U4; i += stride) {
-        dst_ks[i] = src_ks[i];
-        dst_vs[i] = src_vs[i];
+    if (all_vram) {
+        uint4* dst_ks = reinterpret_cast<uint4*>(k_scale + l * l_sc_stride + static_cast<size_t>(tok_start) * 16);
+        uint4* dst_vs = reinterpret_cast<uint4*>(v_scale + l * l_sc_stride + static_cast<size_t>(tok_start) * 16);
+        for (int i = tid; i < SC_U4; i += stride) {
+            dst_ks[i] = src_ks[i];
+            dst_vs[i] = src_vs[i];
+        }
+    } else {
+        uint4* vram_ks = reinterpret_cast<uint4*>(k_scale + l * l_sc_stride);
+        uint4* vram_vs = reinterpret_cast<uint4*>(v_scale + l * l_sc_stride);
+        uint4* cold_ks = reinterpret_cast<uint4*>(t2_ks + l * t2_sc_stride);
+        uint4* cold_vs = reinterpret_cast<uint4*>(t2_vs + l * t2_sc_stride);
+        for (int i = tid; i < SC_U4; i += stride) {
+            const int pos = tok_start + (i >> 1);
+            const int lane = i & 1;
+            if (pos < max_tokens) {
+                const size_t idx = static_cast<size_t>(pos) * 2 + lane;
+                vram_ks[idx] = src_ks[i];
+                vram_vs[idx] = src_vs[i];
+            } else {
+                const size_t idx = static_cast<size_t>(pos - max_tokens) * 2 + lane;
+                cold_ks[idx] = src_ks[i];
+                cold_vs[idx] = src_vs[i];
+            }
+        }
     }
 
     constexpr int IDX_U4 = (B * 128 * 2) / 16;
     const size_t l_idx_stride = static_cast<size_t>(max_blocks) * 128;
+    const size_t t2_idx_stride = static_cast<size_t>(cold_max_tokens >> 2) * 128;
     const int blk_start = tok_start >> 2;
     const size_t idx_base = 2 * PrefixRingCache::KV_CHUNK_K_BYTES + 2 * PrefixRingCache::KV_CHUNK_SC_BYTES;
     const uint4* src_idx = reinterpret_cast<const uint4*>(packed_src + idx_base + static_cast<size_t>(l) * B * 128 * 2);
-    uint4* dst_idx = reinterpret_cast<uint4*>(idx_pool + l * l_idx_stride + static_cast<size_t>(blk_start) * 128);
-    for (int i = tid; i < IDX_U4; i += stride) {
+    if (all_vram) {
+        uint4* dst_idx = reinterpret_cast<uint4*>(idx_pool + l * l_idx_stride + static_cast<size_t>(blk_start) * 128);
+        for (int i = tid; i < IDX_U4; i += stride) {
+            dst_idx[i] = src_idx[i];
+        }
+    } else {
+        uint4* vram_idx = reinterpret_cast<uint4*>(idx_pool + l * l_idx_stride);
+        uint4* cold_idx = reinterpret_cast<uint4*>(t2_idx + l * t2_idx_stride);
+        for (int i = tid; i < IDX_U4; i += stride) {
+            const int blk = blk_start + (i >> 4);
+            const int lane = i & 15;
+            if (blk < max_blocks) {
+                vram_idx[static_cast<size_t>(blk) * 16 + lane] = src_idx[i];
+            } else {
+                cold_idx[static_cast<size_t>(blk - max_blocks) * 16 + lane] = src_idx[i];
+            }
+        }
+    }
+}
+
+// 1-layer MTP QSA KV pack/unpack (2.25 MiB per 2048-token chunk).
+// Note the exact off-by-1 shift: at prefix_len = 2048*k, mtp_kv holds tokens [0 .. 2048*k - 2]
+// and idx blocks [0 .. 512*k - 2]. Chunk 0 packs [0..2046] / [0..510]; chunk c>=1 packs
+// [2048*c - 1 .. 2048*(c+1) - 2] / [512*c - 1 .. 512*(c+1) - 2].
+__global__ __launch_bounds__(256)
+void prefix_pack_mtp_chunk_kernel(
+    const int8_t* __restrict__ k_int8,
+    const int8_t* __restrict__ v_int8,
+    const half* __restrict__ k_scale,
+    const half* __restrict__ v_scale,
+    const half* __restrict__ idx_pool,
+    uint8_t* __restrict__ packed_dst,
+    int tok_start
+) {
+    constexpr int T = PrefixRingCache::BLOCK_TOKENS;   // 2048
+    constexpr int B = PrefixRingCache::BLOCK_IDX_BLKS; // 512
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+
+    const int tok_base = (tok_start == 0) ? 0 : (tok_start - 1);
+    const int n_tok    = (tok_start == 0) ? (T - 1) : T;
+    const int kv_u4    = (n_tok * 512) / 16;
+    const uint4* src_k = reinterpret_cast<const uint4*>(k_int8 + static_cast<size_t>(tok_base) * 512);
+    const uint4* src_v = reinterpret_cast<const uint4*>(v_int8 + static_cast<size_t>(tok_base) * 512);
+    uint4* dst_k = reinterpret_cast<uint4*>(packed_dst);
+    uint4* dst_v = reinterpret_cast<uint4*>(packed_dst + PrefixRingCache::MTP_CHUNK_K_BYTES);
+    for (int i = tid; i < kv_u4; i += stride) {
+        dst_k[i] = src_k[i];
+        dst_v[i] = src_v[i];
+    }
+
+    const int sc_u4 = (n_tok * 16 * 2) / 16;
+    const size_t sc_base = 2 * PrefixRingCache::MTP_CHUNK_K_BYTES;
+    const uint4* src_ks = reinterpret_cast<const uint4*>(k_scale + static_cast<size_t>(tok_base) * 16);
+    const uint4* src_vs = reinterpret_cast<const uint4*>(v_scale + static_cast<size_t>(tok_base) * 16);
+    uint4* dst_ks = reinterpret_cast<uint4*>(packed_dst + sc_base);
+    uint4* dst_vs = reinterpret_cast<uint4*>(packed_dst + sc_base + PrefixRingCache::MTP_CHUNK_SC_BYTES);
+    for (int i = tid; i < sc_u4; i += stride) {
+        dst_ks[i] = src_ks[i];
+        dst_vs[i] = src_vs[i];
+    }
+
+    const int blk_base = (tok_start == 0) ? 0 : ((tok_start >> 2) - 1);
+    const int n_blk    = (tok_start == 0) ? (B - 1) : B;
+    const int idx_u4   = (n_blk * 128 * 2) / 16;
+    const size_t idx_base = sc_base + 2 * PrefixRingCache::MTP_CHUNK_SC_BYTES;
+    const uint4* src_idx = reinterpret_cast<const uint4*>(idx_pool + static_cast<size_t>(blk_base) * 128);
+    uint4* dst_idx = reinterpret_cast<uint4*>(packed_dst + idx_base);
+    for (int i = tid; i < idx_u4; i += stride) {
+        dst_idx[i] = src_idx[i];
+    }
+}
+
+__global__ __launch_bounds__(256)
+void prefix_unpack_mtp_chunk_kernel(
+    const uint8_t* __restrict__ packed_src,
+    int8_t* __restrict__ k_int8,
+    int8_t* __restrict__ v_int8,
+    half* __restrict__ k_scale,
+    half* __restrict__ v_scale,
+    half* __restrict__ idx_pool,
+    int tok_start
+) {
+    constexpr int T = PrefixRingCache::BLOCK_TOKENS;   // 2048
+    constexpr int B = PrefixRingCache::BLOCK_IDX_BLKS; // 512
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+
+    const int tok_base = (tok_start == 0) ? 0 : (tok_start - 1);
+    const int n_tok    = (tok_start == 0) ? (T - 1) : T;
+    const int kv_u4    = (n_tok * 512) / 16;
+    const uint4* src_k = reinterpret_cast<const uint4*>(packed_src);
+    const uint4* src_v = reinterpret_cast<const uint4*>(packed_src + PrefixRingCache::MTP_CHUNK_K_BYTES);
+    uint4* dst_k = reinterpret_cast<uint4*>(k_int8 + static_cast<size_t>(tok_base) * 512);
+    uint4* dst_v = reinterpret_cast<uint4*>(v_int8 + static_cast<size_t>(tok_base) * 512);
+    for (int i = tid; i < kv_u4; i += stride) {
+        dst_k[i] = src_k[i];
+        dst_v[i] = src_v[i];
+    }
+
+    const int sc_u4 = (n_tok * 16 * 2) / 16;
+    const size_t sc_base = 2 * PrefixRingCache::MTP_CHUNK_K_BYTES;
+    const uint4* src_ks = reinterpret_cast<const uint4*>(packed_src + sc_base);
+    const uint4* src_vs = reinterpret_cast<const uint4*>(packed_src + sc_base + PrefixRingCache::MTP_CHUNK_SC_BYTES);
+    uint4* dst_ks = reinterpret_cast<uint4*>(k_scale + static_cast<size_t>(tok_base) * 16);
+    uint4* dst_vs = reinterpret_cast<uint4*>(v_scale + static_cast<size_t>(tok_base) * 16);
+    for (int i = tid; i < sc_u4; i += stride) {
+        dst_ks[i] = src_ks[i];
+        dst_vs[i] = src_vs[i];
+    }
+
+    const int blk_base = (tok_start == 0) ? 0 : ((tok_start >> 2) - 1);
+    const int n_blk    = (tok_start == 0) ? (B - 1) : B;
+    const int idx_u4   = (n_blk * 128 * 2) / 16;
+    const size_t idx_base = sc_base + 2 * PrefixRingCache::MTP_CHUNK_SC_BYTES;
+    const uint4* src_idx = reinterpret_cast<const uint4*>(packed_src + idx_base);
+    uint4* dst_idx = reinterpret_cast<uint4*>(idx_pool + static_cast<size_t>(blk_base) * 128);
+    for (int i = tid; i < idx_u4; i += stride) {
         dst_idx[i] = src_idx[i];
     }
 }
@@ -284,6 +515,7 @@ void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct) 
     kv_slot_hits_.assign(num_kv_slots_, 0);
     kv_slot_pinned_.assign(num_kv_slots_, 0);
     kv_slot_has_exact_mask_.assign(num_kv_slots_, 0);
+    kv_slot_has_mtp_.assign(num_kv_slots_, 0);
     kv_slot_exact_mask_.assign(static_cast<size_t>(num_kv_slots_) * 8, ~0ULL);
 
     state_slot_gen_.assign(num_state_slots_, 0);
@@ -374,6 +606,7 @@ void PrefixRingCache::clear(bool clear_disk) {
     std::fill(kv_slot_hits_.begin(), kv_slot_hits_.end(), 0);
     std::fill(kv_slot_pinned_.begin(), kv_slot_pinned_.end(), 0);
     std::fill(kv_slot_has_exact_mask_.begin(), kv_slot_has_exact_mask_.end(), 0);
+    std::fill(kv_slot_has_mtp_.begin(), kv_slot_has_mtp_.end(), 0);
     std::fill(kv_slot_exact_mask_.begin(), kv_slot_exact_mask_.end(), ~0ULL);
 
     std::fill(state_slot_gen_.begin(), state_slot_gen_.end(), 0);
@@ -726,7 +959,8 @@ int PrefixRingCache::restore_prefix(
         }
     }
 
-    if (leaf_meta.prefix_len <= 0 || (leaf_meta.prefix_len % BLOCK_TOKENS) != 0 || leaf_meta.prefix_len > kv.max_tokens) {
+    const int total_cap = kv.max_tokens + ((tier2_kv_ && tier2_kv_->enabled) ? tier2_kv_->cold_max_tokens : 0);
+    if (leaf_meta.prefix_len <= 0 || (leaf_meta.prefix_len % BLOCK_TOKENS) != 0 || leaf_meta.prefix_len > total_cap) {
         return 0;
     }
 
@@ -769,6 +1003,7 @@ int PrefixRingCache::restore_prefix(
         kv_slot_hits_[ks] = 1;
         kv_slot_pinned_[ks] = 0;
         kv_slot_has_exact_mask_[ks] = km.has_exact_mask ? 1 : 0;
+        kv_slot_has_mtp_[ks] = 0;
         std::memcpy(&kv_slot_exact_mask_[static_cast<size_t>(ks) * 8], km.exact_mask, 8 * sizeof(uint64_t));
 
         ImprintEntry& ce = entries_[ch];
@@ -781,15 +1016,31 @@ int PrefixRingCache::restore_prefix(
     }
 
     // 4. Blast 61.56 MiB recurrent state directly into GPU committed slot on stream_dma!
+    bool restore_mtp = (mtp_kv_ != nullptr && mtp_kv_->max_tokens > 0 && d_prev_streams_ != nullptr &&
+                        leaf_meta.has_mtp_kv && leaf_meta.prefix_len <= mtp_kv_->max_tokens);
+    if (restore_mtp) {
+        for (int c = 0; c < num_chunks; ++c) {
+            if (!kv_slot_has_mtp_[kv_slots[static_cast<size_t>(c)]]) {
+                restore_mtp = false;
+                break;
+            }
+        }
+    }
     const uint8_t* st_src = state_pool_base_ + static_cast<size_t>(leaf_state_slot) * STATE_TOTAL_BYTES;
-    const size_t off_gdn_conv = STATE_GDN_BYTES;
-    const size_t off_ple_conv = off_gdn_conv + STATE_GDN_CONV_BYTES;
-    const size_t off_idx_raw  = off_ple_conv + STATE_PLE_CONV_BYTES;
+    const size_t off_gdn_conv     = STATE_GDN_BYTES;
+    const size_t off_ple_conv     = off_gdn_conv + STATE_GDN_CONV_BYTES;
+    const size_t off_idx_raw      = off_ple_conv + STATE_PLE_CONV_BYTES;
+    const size_t off_mtp_idx_raw  = off_idx_raw  + STATE_IDX_RAW_BYTES;
+    const size_t off_prev_streams = off_mtp_idx_raw + STATE_MTP_IDX_RAW_BYTES;
 
     HF_CUDA_CHECK(cudaMemcpyAsync(state.gdn_state[state.committed], st_src, STATE_GDN_BYTES, cudaMemcpyHostToDevice, stream_dma));
     HF_CUDA_CHECK(cudaMemcpyAsync(state.gdn_conv[state.committed],  st_src + off_gdn_conv, STATE_GDN_CONV_BYTES, cudaMemcpyHostToDevice, stream_dma));
     HF_CUDA_CHECK(cudaMemcpyAsync(state.ple_conv[state.committed],  st_src + off_ple_conv, STATE_PLE_CONV_BYTES, cudaMemcpyHostToDevice, stream_dma));
     HF_CUDA_CHECK(cudaMemcpyAsync(kv.idx_raw,                       st_src + off_idx_raw,  STATE_IDX_RAW_BYTES,  cudaMemcpyHostToDevice, stream_dma));
+    if (restore_mtp) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(mtp_kv_->idx_raw, st_src + off_mtp_idx_raw,  STATE_MTP_IDX_RAW_BYTES,  cudaMemcpyHostToDevice, stream_dma));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_prev_streams_,  st_src + off_prev_streams, STATE_PREV_STREAMS_BYTES, cudaMemcpyHostToDevice, stream_dma));
+    }
 
     // 5. Double-buffered 22.5 MiB contiguous DMA + GPU unpack for all KV chunks (100% PCIe wire speed!)
     ScratchBumpAllocator sb(gpu_scratch, 64ULL << 20);
@@ -826,9 +1077,22 @@ int PrefixRingCache::restore_prefix(
         }
 
         HF_CUDA_CHECK(cudaStreamWaitEvent(stream_compute, ev_dma_done[buf], 0));
+        const bool use_t2 = (tier2_kv_ && tier2_kv_->enabled);
         prefix_unpack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream_compute>>>(
             stage[buf], kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
-            kv.max_tokens, max_blocks, c * BLOCK_TOKENS);
+            kv.max_tokens, max_blocks, c * BLOCK_TOKENS,
+            use_t2 ? tier2_kv_->d_k_int8 : nullptr,
+            use_t2 ? tier2_kv_->d_v_int8 : nullptr,
+            use_t2 ? tier2_kv_->d_k_scale : nullptr,
+            use_t2 ? tier2_kv_->d_v_scale : nullptr,
+            use_t2 ? tier2_kv_->d_idx_pool : nullptr,
+            use_t2 ? tier2_kv_->cold_max_tokens : 0);
+        if (restore_mtp) {
+            prefix_unpack_mtp_chunk_kernel<<<64, 256, 0, stream_compute>>>(
+                stage[buf] + MAIN_KV_CHUNK_BYTES,
+                mtp_kv_->k_int8, mtp_kv_->v_int8, mtp_kv_->k_scale, mtp_kv_->v_scale, mtp_kv_->idx_pool,
+                c * BLOCK_TOKENS);
+        }
         HF_CUDA_CHECK(cudaEventRecord(ev_gpu_done[buf], stream_compute));
     }
 
@@ -845,6 +1109,9 @@ int PrefixRingCache::restore_prefix(
     }
 
     kv.seq_len = leaf_meta.prefix_len;
+    if (mtp_kv_) {
+        mtp_kv_->seq_len = restore_mtp ? (leaf_meta.prefix_len - 1) : 0;
+    }
     state.ple_last_ids[0] = leaf_meta.ple_last_ids[0];
     state.ple_last_ids[1] = leaf_meta.ple_last_ids[1];
     if (out_info) {
@@ -882,7 +1149,8 @@ bool PrefixRingCache::update_kv_chunk_exact(
     cudaStream_t stream_compute
 ) {
     if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return false;
-    if (prefix_len > kv.max_tokens) return false;
+    const int total_cap = kv.max_tokens + ((tier2_kv_ && tier2_kv_->enabled) ? tier2_kv_->cold_max_tokens : 0);
+    if (prefix_len > total_cap) return false;
     auto it = entries_.find(chunk_hash);
     if (it == entries_.end() || !kv_slot_live(it->second)) return false;
 
@@ -890,9 +1158,16 @@ bool PrefixRingCache::update_kv_chunk_exact(
     ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
     uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
     const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+    const bool use_t2 = (tier2_kv_ && tier2_kv_->enabled);
     prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream_compute>>>(
         kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
-        stage, kv.max_tokens, max_blocks, prefix_len - BLOCK_TOKENS);
+        stage, kv.max_tokens, max_blocks, prefix_len - BLOCK_TOKENS,
+        use_t2 ? tier2_kv_->d_k_int8 : nullptr,
+        use_t2 ? tier2_kv_->d_v_int8 : nullptr,
+        use_t2 ? tier2_kv_->d_k_scale : nullptr,
+        use_t2 ? tier2_kv_->d_v_scale : nullptr,
+        use_t2 ? tier2_kv_->d_idx_pool : nullptr,
+        use_t2 ? tier2_kv_->cold_max_tokens : 0);
 
     uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * KV_CHUNK_BYTES;
     HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
@@ -1012,7 +1287,8 @@ void PrefixRingCache::capture_boundary(
     const uint8_t* chunk_exact_blk_mask_512
 ) {
     if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return;
-    if (prefix_len > kv.max_tokens) return; // Tier-2 cold KV chunks stay outside VRAM ring
+    const int total_cap = kv.max_tokens + ((tier2_kv_ && tier2_kv_->enabled) ? tier2_kv_->cold_max_tokens : 0);
+    if (prefix_len > total_cap) return;
 
     // Prune evicted stale entries periodically so long multi-day sessions never grow entries_ unbounded
     if (entries_.size() > 4096) {
@@ -1054,32 +1330,53 @@ void PrefixRingCache::capture_boundary(
     state_slot_hits_[st_slot] = 0;
     state_slot_pinned_[st_slot] = 0;
 
+    const bool cap_mtp = (mtp_kv_ != nullptr && mtp_kv_->max_tokens > 0 && d_prev_streams_ != nullptr &&
+                          prefix_len <= mtp_kv_->max_tokens && mtp_kv_->seq_len == prefix_len - 1);
     if (!reuse_live_kv) {
-        // Pack the newest 2,048-token QSA KV chunk into contiguous 22.5 MiB GPU staging -> D2H
+        // Pack the newest 2,048-token QSA KV chunk (+ optional 1-layer MTP KV) -> D2H
         ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
         uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
         const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+        const bool use_t2 = (tier2_kv_ && tier2_kv_->enabled);
         prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream_compute>>>(
             kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
-            stage, kv.max_tokens, max_blocks, prefix_len - BLOCK_TOKENS);
+            stage, kv.max_tokens, max_blocks, prefix_len - BLOCK_TOKENS,
+            use_t2 ? tier2_kv_->d_k_int8 : nullptr,
+            use_t2 ? tier2_kv_->d_v_int8 : nullptr,
+            use_t2 ? tier2_kv_->d_k_scale : nullptr,
+            use_t2 ? tier2_kv_->d_v_scale : nullptr,
+            use_t2 ? tier2_kv_->d_idx_pool : nullptr,
+            use_t2 ? tier2_kv_->cold_max_tokens : 0);
+        if (cap_mtp) {
+            prefix_pack_mtp_chunk_kernel<<<64, 256, 0, stream_compute>>>(
+                mtp_kv_->k_int8, mtp_kv_->v_int8, mtp_kv_->k_scale, mtp_kv_->v_scale, mtp_kv_->idx_pool,
+                stage + MAIN_KV_CHUNK_BYTES, prefix_len - BLOCK_TOKENS);
+        }
 
         uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * KV_CHUNK_BYTES;
         HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
 
         pack_exact_mask_512(chunk_exact_blk_mask_512, &kv_slot_exact_mask_[static_cast<size_t>(kv_slot) * 8]);
         kv_slot_has_exact_mask_[kv_slot] = (chunk_exact_blk_mask_512 != nullptr) ? 1 : 0;
+        kv_slot_has_mtp_[kv_slot] = cap_mtp ? 1 : 0;
     }
 
-    // Copy 61.56 MiB recurrent state -> HugePage state slot
+    // Copy recurrent state (+ MTP idx_raw & prev_streams) -> HugePage state slot
     uint8_t* h_st = state_pool_base_ + static_cast<size_t>(st_slot) * STATE_TOTAL_BYTES;
-    const size_t off_gdn_conv = STATE_GDN_BYTES;
-    const size_t off_ple_conv = off_gdn_conv + STATE_GDN_CONV_BYTES;
-    const size_t off_idx_raw  = off_ple_conv + STATE_PLE_CONV_BYTES;
+    const size_t off_gdn_conv     = STATE_GDN_BYTES;
+    const size_t off_ple_conv     = off_gdn_conv + STATE_GDN_CONV_BYTES;
+    const size_t off_idx_raw      = off_ple_conv + STATE_PLE_CONV_BYTES;
+    const size_t off_mtp_idx_raw  = off_idx_raw  + STATE_IDX_RAW_BYTES;
+    const size_t off_prev_streams = off_mtp_idx_raw + STATE_MTP_IDX_RAW_BYTES;
 
     HF_CUDA_CHECK(cudaMemcpyAsync(h_st,                state.gdn_state[state.committed], STATE_GDN_BYTES,      cudaMemcpyDeviceToHost, stream_compute));
     HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_gdn_conv, state.gdn_conv[state.committed],  STATE_GDN_CONV_BYTES, cudaMemcpyDeviceToHost, stream_compute));
     HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_ple_conv, state.ple_conv[state.committed],  STATE_PLE_CONV_BYTES, cudaMemcpyDeviceToHost, stream_compute));
     HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_idx_raw,  kv.idx_raw,                       STATE_IDX_RAW_BYTES,  cudaMemcpyDeviceToHost, stream_compute));
+    if (cap_mtp) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_mtp_idx_raw,  mtp_kv_->idx_raw, STATE_MTP_IDX_RAW_BYTES,  cudaMemcpyDeviceToHost, stream_compute));
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_prev_streams, d_prev_streams_,  STATE_PREV_STREAMS_BYTES, cudaMemcpyDeviceToHost, stream_compute));
+    }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute));
 
     ImprintEntry e{};
@@ -1090,6 +1387,7 @@ void PrefixRingCache::capture_boundary(
     e.state_gen = st_gen;
     e.kv_slot = kv_slot;
     e.kv_gen = kv_gen;
+    e.has_mtp_kv = cap_mtp && kv_slot_has_mtp_[kv_slot];
     e.ple_last_ids[0] = state.ple_last_ids[0];
     e.ple_last_ids[1] = state.ple_last_ids[1];
     e.comp_start = comp_start;
@@ -1110,7 +1408,8 @@ void PrefixRingCache::capture_kv_only_boundary(
     const uint8_t* chunk_exact_blk_mask_512
 ) {
     if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return;
-    if (prefix_len > kv.max_tokens) return;
+    const int total_cap = kv.max_tokens + ((tier2_kv_ && tier2_kv_->enabled) ? tier2_kv_->cold_max_tokens : 0);
+    if (prefix_len > total_cap) return;
 
     auto existing = entries_.find(boundary_hash);
     if (existing != entries_.end()) {
@@ -1132,9 +1431,23 @@ void PrefixRingCache::capture_kv_only_boundary(
     ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
     uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
     const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+    const bool use_t2 = (tier2_kv_ && tier2_kv_->enabled);
+    const bool cap_mtp = (mtp_kv_ != nullptr && mtp_kv_->max_tokens > 0 && d_prev_streams_ != nullptr &&
+                          prefix_len <= mtp_kv_->max_tokens && mtp_kv_->seq_len == prefix_len - 1);
     prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream_compute>>>(
         kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
-        stage, kv.max_tokens, max_blocks, prefix_len - BLOCK_TOKENS);
+        stage, kv.max_tokens, max_blocks, prefix_len - BLOCK_TOKENS,
+        use_t2 ? tier2_kv_->d_k_int8 : nullptr,
+        use_t2 ? tier2_kv_->d_v_int8 : nullptr,
+        use_t2 ? tier2_kv_->d_k_scale : nullptr,
+        use_t2 ? tier2_kv_->d_v_scale : nullptr,
+        use_t2 ? tier2_kv_->d_idx_pool : nullptr,
+        use_t2 ? tier2_kv_->cold_max_tokens : 0);
+    if (cap_mtp) {
+        prefix_pack_mtp_chunk_kernel<<<64, 256, 0, stream_compute>>>(
+            mtp_kv_->k_int8, mtp_kv_->v_int8, mtp_kv_->k_scale, mtp_kv_->v_scale, mtp_kv_->idx_pool,
+            stage + MAIN_KV_CHUNK_BYTES, prefix_len - BLOCK_TOKENS);
+    }
 
     uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * KV_CHUNK_BYTES;
     HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
@@ -1142,6 +1455,7 @@ void PrefixRingCache::capture_kv_only_boundary(
 
     pack_exact_mask_512(chunk_exact_blk_mask_512, &kv_slot_exact_mask_[static_cast<size_t>(kv_slot) * 8]);
     kv_slot_has_exact_mask_[kv_slot] = (chunk_exact_blk_mask_512 != nullptr) ? 1 : 0;
+    kv_slot_has_mtp_[kv_slot] = cap_mtp ? 1 : 0;
 
     ImprintEntry e{};
     e.hash = boundary_hash;

@@ -73,6 +73,14 @@ struct ModelConfig {
     static constexpr int64_t PLE_TOTAL_ROWS    = PLE_NGRAM_SHARDS * PLE_SHARD_ROWS;          // 160,003,584
     static constexpr int PLE_ROW_WORDS         = 33; // 1 scale word + 32 trellis words (4 bpw * 128 / 16)
     static constexpr int PLE_ROW_BYTES         = PLE_ROW_WORDS * 2;                          // 66 B
+    static constexpr int PLE_Q8_ROW_WORDS      = 66; // 1 fp16 scale + 1 pad + 128 int8 (64 u16) = 132 B (4B aligned)
+    static constexpr int PLE_Q8_ROW_BYTES      = PLE_Q8_ROW_WORDS * 2;                       // 132 B
+    static constexpr int PLE_K8_ROW_WORDS      = 65; // 1 fp16 scale + 128 8-bit mul1 ring symbols
+    static constexpr int PLE_K8_ROW_BYTES      = PLE_K8_ROW_WORDS * 2;                       // 130 B
+    static constexpr int PLE_BF16_ROW_WORDS    = PLE_HEAD_DIM;                               // 128 bf16 words
+    static constexpr int PLE_BF16_ROW_BYTES    = PLE_BF16_ROW_WORDS * 2;                     // 256 B
+    static constexpr int PLE_MAX_ROW_WORDS     = PLE_BF16_ROW_WORDS;                         // 128 words
+    static constexpr int PLE_MAX_ROW_BYTES     = PLE_BF16_ROW_BYTES;                         // 256 B
 
     static constexpr float RMS_NORM_EPS        = 1e-6f;
     static constexpr int KV_PAGE_SIZE          = 256;
@@ -109,12 +117,15 @@ struct EngineRuntimeConfig {
     bool alloc_prefix_ring = true;       // HugePage DRAM Prefix Imprint Ring
     size_t prefix_ring_gib = 24;         // Configurable PrefixRing size in GiB
     std::string prefix_ring_file;        // Optional sparse SSD-backed mmap file for PrefixRing (0 GiB locked RAM)
-    bool mmap_ngram = false;             // Read-only mmap of 128 PLE ngram shards directly from SSD (~9.8 GiB RAM saved)
+    bool mmap_ngram = false;             // Read-only mmap of 128 PLE ngram shards directly from SSD (~9.8..38.2 GiB RAM saved)
+    std::string ple_dir;                 // Optional external model dir to load/mmap 128 PLE ngram shards from (e.g. BF16 PLE)
     int prefix_kv_pct = 67;              // % of PrefixRing bytes allocated to KV chunks (67 = 2/3 default, 85 recommended for 200K+ multi-user)
     std::string prefix_spill_dir;        // Optional L3 NVMe cold spillover directory (empty = disabled)
     size_t prefix_spill_gib = 64;        // L3 NVMe disk budget in GiB when prefix_spill_dir is set
-    bool alloc_tier2_cold_kv = false;    // 20 GiB HugePage Tier-2 Cold QSA KV spillover
+    bool alloc_tier2_cold_kv = false;    // HugePage Tier-2 Cold QSA KV spillover
+    size_t tier2_kv_gib = 4;             // Configurable Tier-2 Cold KV size in GiB (default 4 GiB ≈ +372K tok)
     int vram_kv_cap_override = 0;        // Optional artificial VRAM KV cap (tokens) for Tier-2 spillover testing
+    int mtp_kv_cap = 262144;             // MTP 1-layer QSA KV capacity in tokens (256K ≈ 288 MiB)
     bool strict_hugepages = false;       // Prefer MAP_HUGETLB (2MB HugePages); auto-fallback to THP if unreserved
     int max_prefill_chunk = 1024;
     int photon_threshold = 8192;         // Exact 1x if N <= 4096, PHOTON if N >= 8192

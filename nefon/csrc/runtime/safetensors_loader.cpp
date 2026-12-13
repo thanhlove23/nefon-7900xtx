@@ -33,6 +33,7 @@ void SafetensorsLoader::close() {
             munmap(f.addr, f.size);
         }
         if (f.fd >= 0) {
+            ::posix_fadvise(f.fd, 0, 0, POSIX_FADV_DONTNEED);
             ::close(f.fd);
         }
     }
@@ -159,9 +160,10 @@ void SafetensorsLoader::copy_to_gpu(const std::string& name, void* d_dst, size_t
 
 void SafetensorsLoader::load_ngram_shards_to_host(int16_t* dst_base, size_t dst_bytes) const {
     const std::string pfx = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_";
+    const char* sfx = has_tensor(pfx + "0.weight") ? ".weight" : ".trellis";
     size_t total_copied = 0;
     for (int s = 0; s < ModelConfig::PLE_NGRAM_SHARDS; ++s) {
-        std::string key = pfx + std::to_string(s) + ".trellis";
+        std::string key = pfx + std::to_string(s) + sfx;
         const auto& info = get_info(key);
         if (total_copied + info.nbytes > dst_bytes) {
             throw std::runtime_error("SafetensorsLoader: ngram_table HugePage buffer too small");
@@ -169,16 +171,17 @@ void SafetensorsLoader::load_ngram_shards_to_host(int16_t* dst_base, size_t dst_
         std::memcpy(reinterpret_cast<uint8_t*>(dst_base) + total_copied, raw_ptr(key), info.nbytes);
         total_copied += info.nbytes;
     }
-    std::fprintf(stderr, "[Loader] Loaded 128 EXL3-4bpw ngram shards (%.2f GiB) into 2MB HugePages\n",
+    std::fprintf(stderr, "[Loader] Loaded 128 ngram shards (%.2f GiB) into 2MB HugePages\n",
                  double(total_copied) / double(1ULL << 30));
 }
 
 std::vector<SafetensorsLoader::NgramShardLocation> SafetensorsLoader::get_ngram_shard_locations() const {
     const std::string pfx = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_";
+    const char* sfx = has_tensor(pfx + "0.weight") ? ".weight" : ".trellis";
     std::vector<NgramShardLocation> out;
     out.reserve(ModelConfig::PLE_NGRAM_SHARDS);
     for (int s = 0; s < ModelConfig::PLE_NGRAM_SHARDS; ++s) {
-        std::string key = pfx + std::to_string(s) + ".trellis";
+        std::string key = pfx + std::to_string(s) + sfx;
         const auto& info = get_info(key);
         NgramShardLocation loc;
         loc.path        = files_[static_cast<size_t>(info.file_idx)].path;

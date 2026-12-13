@@ -51,6 +51,7 @@ int main(int argc, char** argv) {
         engine.init(opt.model_dir, opt.ecfg);
 
         opt.scfg.model_dir = opt.model_dir;  // enables the vision tower for multimodal requests
+        opt.scfg.vision_fallback_dir = opt.ecfg.ple_dir;
         OpenAiHttpServer server(engine, tok, opt.scfg);
         g_server = &server;
         std::signal(SIGPIPE, SIG_IGN);

@@ -128,6 +128,18 @@ void launch_exl3_linear(
     cudaStream_t stream
 );
 
+void launch_exl3_linear_blocks128(
+    const half* x,
+    void* scratch,
+    const Exl3Linear& w,
+    float* y_f32,
+    int M,
+    const int32_t* active_blocks,
+    const int32_t* num_active_blocks,
+    int grid_blocks,
+    cudaStream_t stream
+);
+
 // Regime B (M >= 32) Smem-staged 142-TFLOPS EXL3 mul1 Prefill GEMM with fused WHT-128 + svh epilogue.
 void launch_exl3_linear_prefill(
     const half* x,
@@ -342,7 +354,37 @@ void launch_mtp_single_step(
     float* d_out_logits,
     void* scratch,
     cublasHandle_t cublas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int32_t* active_blocks = nullptr,
+    const int32_t* num_active_blocks = nullptr,
+    int grid_blocks = 0
+);
+void launch_mtp_single_step_gpu_tok(
+    const float* d_in_streams,
+    const __nv_bfloat16* d_embed_mapped,
+    const int64_t* d_token_id_ptr,
+    int mtp_pos,
+    const Qwen4ModelWeights& weights,
+    QsaPagedKvCache& mtp_kv,
+    float* d_out_streams,
+    float* d_out_logits,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    const int32_t* d_mtp_pos_ptr = nullptr,
+    bool force_sparse_graph = false,
+    const int32_t* active_blocks = nullptr,
+    const int32_t* num_active_blocks = nullptr,
+    int grid_blocks = 0
+);
+void launch_mtp_argmax_blocks128_margin(
+    const float* d_logits,
+    const int32_t* active_blocks,
+    int num_blocks,
+    int64_t* d_argmax_out,
+    float* d_margin_out,
+    cudaStream_t stream,
+    const int32_t* d_num_blocks = nullptr
 );
 void launch_mtp_prefill_chunk(
     const float* d_in_streams,   // [M, 8192] FP32 backbone streams for positions mtp_pos..mtp_pos+M-1

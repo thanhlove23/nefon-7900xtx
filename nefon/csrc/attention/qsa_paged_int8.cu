@@ -2994,6 +2994,46 @@ void launch_commit_qsa_indexer_state(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+__global__ void qsa_dense_index_qk_f16_kernel(
+    const half* __restrict__ x,
+    const half* __restrict__ weight,
+    float* __restrict__ y,
+    int M
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(M) * ModelConfig::QSA_IDX_OUT_DIM;
+    if (idx >= total) return;
+    const int m = static_cast<int>(idx / ModelConfig::QSA_IDX_OUT_DIM);
+    const int n = static_cast<int>(idx % ModelConfig::QSA_IDX_OUT_DIM);
+    const half* x_row = x + static_cast<size_t>(m) * ModelConfig::HIDDEN_SIZE;
+    const half* w_row = weight + static_cast<size_t>(n) * ModelConfig::HIDDEN_SIZE;
+    float sum = 0.0f;
+    for (int k = 0; k < ModelConfig::HIDDEN_SIZE; ++k) {
+        sum = fmaf(__half2float(x_row[k]), __half2float(w_row[k]), sum);
+    }
+    y[idx] = sum;
+}
+
+static void launch_qsa_dense_index_qk_f16(
+    const half* x, const half* weight, float* y, int M,
+    cublasHandle_t cublas, cudaStream_t stream
+) {
+    if (cublas) {
+        cublasSetStream(cublas, stream);
+        const float alpha = 1.0f, beta = 0.0f;
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ModelConfig::QSA_IDX_OUT_DIM, M, ModelConfig::HIDDEN_SIZE,
+                     &alpha, weight, CUDA_R_16F, ModelConfig::HIDDEN_SIZE,
+                     x, CUDA_R_16F, ModelConfig::HIDDEN_SIZE,
+                     &beta, y, CUDA_R_32F, ModelConfig::QSA_IDX_OUT_DIM,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    } else {
+        const size_t total = static_cast<size_t>(M) * ModelConfig::QSA_IDX_OUT_DIM;
+        qsa_dense_index_qk_f16_kernel<<<(total + 127) / 128, 128, 0, stream>>>(x, weight, y, M);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void launch_qsa_forward(
     const half* x_f16,
     const QSAWeights& qsa,
@@ -3038,19 +3078,28 @@ void launch_qsa_forward(
     auto* attn_f16   = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::QSA_O_IN_DIM);
     void* lin_scratch = sb.alloc((M > 1024) ? (96ULL << 20) : (64ULL << 20));
 
-    // 1. Fused EXL3 6-bpw projections: Q(+gate), K, V, and Indexer QK in 3 launches (not 12!)
+    // 1. Fused EXL3 6/8-bpw projections: Q(+gate), K, V, and optional Indexer QK
+    bool index_fused = false;
     if (M <= 8) {
         Exl3MultiProj6 spec{};
-        spec.count = 4;
+        spec.count = 3;
         spec.w[0] = &qsa.q_proj;        spec.y_f32[0] = qg_f32;
         spec.w[1] = &qsa.k_proj;        spec.y_f32[1] = k_f32;
         spec.w[2] = &qsa.v_proj;        spec.y_f32[2] = v_f32;
-        spec.w[3] = &qsa.index_qk_proj; spec.y_f32[3] = idx_qk_f32;
+        if (qsa.index_qk_proj_f16 == nullptr && qsa.index_qk_proj.bits == qsa.q_proj.bits) {
+            spec.count = 4;
+            spec.w[3] = &qsa.index_qk_proj; spec.y_f32[3] = idx_qk_f32;
+            index_fused = true;
+        }
         launch_exl3_multi_linear_6bit(x_f16, lin_scratch, spec, M, stream);
     } else {
         launch_exl3_linear(x_f16, lin_scratch, qsa.q_proj,        qg_f32,     nullptr, M, stream);
         launch_exl3_linear(x_f16, lin_scratch, qsa.k_proj,        k_f32,      nullptr, M, stream);
         launch_exl3_linear(x_f16, lin_scratch, qsa.v_proj,        v_f32,      nullptr, M, stream);
+    }
+    if (qsa.index_qk_proj_f16 != nullptr) {
+        launch_qsa_dense_index_qk_f16(x_f16, qsa.index_qk_proj_f16, idx_qk_f32, M, cublas, stream);
+    } else if (!index_fused) {
         launch_exl3_linear(x_f16, lin_scratch, qsa.index_qk_proj, idx_qk_f32, nullptr, M, stream);
     }
 
@@ -3368,9 +3417,12 @@ void launch_qsa_forward(
         ? (photon_comp_bias_l3 ? (qsa_ord >= 3 ? photon_comp_bias : photon_comp_bias * 0.25f) : photon_comp_bias)
         : 0.0f;
     if (M <= 8 && !coarse_8x) {
-        if (use_sparse) {
-            // 64..128 CTA GQA-8 Shared-KV Split-KV FlashDecoding (8x less KV DRAM + 4x higher SM occupancy!)
-            const int S_SPLITS = (M == 1) ? 32 : ((M <= 3) ? 16 : 8);
+        const bool use_splitkv = use_sparse || (d_past_len != nullptr) || (past_len >= 256);
+        if (use_splitkv) {
+            // 32..128 CTA GQA-8 Shared-KV Split-KV FlashDecoding (8x less KV DRAM + 4x higher SM occupancy!)
+            const int S_SPLITS = use_sparse
+                ? ((M == 1) ? 32 : ((M <= 3) ? 16 : 8))
+                : ((M == 1) ? 16 : 8);
             const size_t n_slots = static_cast<size_t>(M) * 16 * S_SPLITS;
             auto* p_max = sb.alloc_typed<float>(n_slots);
             auto* p_sum = sb.alloc_typed<float>(n_slots);
@@ -3378,7 +3430,7 @@ void launch_qsa_forward(
             qsa_gqa8_splitkv_attend_kernel<<<dim3(S_SPLITS, 2, M), 256, 0, stream>>>(
                 q_f32, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
                 sel_blks, sel_cnts, p_max, p_sum, p_acc,
-                past_len, d_past_len, M, S_SPLITS, true,
+                past_len, d_past_len, M, S_SPLITS, use_sparse,
                 kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l,
                 kv.d_exact_blk_mask, kv.d_lazy_max_blk, eff_comp_bias);
             qsa_gqa8_splitkv_merge_gate_wht_kernel<<<dim3(M, 16), 256, 0, stream>>>(

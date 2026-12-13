@@ -117,6 +117,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--prefix-ring-gib") opt.ecfg.prefix_ring_gib = static_cast<size_t>(std::stoull(next()));
         else if (a == "--prefix-ring-file") { opt.ecfg.prefix_ring_file = next(); opt.ecfg.alloc_prefix_ring = true; }
         else if (a == "--mmap-ngram") opt.ecfg.mmap_ngram = true;
+        else if (a == "--ple-dir") opt.ecfg.ple_dir = next();
         else if (a == "--prefix-kv-pct") {
             int pct = std::stoi(next());
             if (pct < 50 || pct > 92) throw std::invalid_argument("--prefix-kv-pct must be in [50, 92]");
@@ -129,7 +130,18 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.ecfg.prefix_spill_gib = gib;
         }
         else if (a == "--tier2-kv") opt.ecfg.alloc_tier2_cold_kv = true;
+        else if (a == "--tier2-kv-gib") {
+            size_t gib = static_cast<size_t>(std::stoull(next()));
+            if (gib < 1) throw std::invalid_argument("--tier2-kv-gib must be >= 1");
+            opt.ecfg.tier2_kv_gib = gib;
+            opt.ecfg.alloc_tier2_cold_kv = true;
+        }
         else if (a == "--mtp") opt.ecfg.load_mtp = true;
+        else if (a == "--mtp-kv-cap") {
+            int cap = std::stoi(next());
+            if (cap < 256) throw std::invalid_argument("--mtp-kv-cap must be >= 256");
+            opt.ecfg.mtp_kv_cap = cap;
+        }
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
         else if (a == "--draft-k") { opt.ecfg.dfly2_draft_k = std::stoi(next()); opt.ecfg.dfly2_draft_k_explicit = true; }
         else if (a == "--no-ngram-draft") { opt.ecfg.ngram_draft = false; opt.scfg.ngram_draft = false; }
@@ -271,7 +283,7 @@ inline void print_serve_usage() {
     std::printf("Usage: nefon-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
                 "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
-                "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] [--tier2-kv] [--mtp] [--no-ngram-draft] "
+                "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] [--ple-dir <dir>] [--tier2-kv] [--tier2-kv-gib 4] [--mtp] [--no-ngram-draft] "
                 "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon-dsa|photon-dsa-fast>] "

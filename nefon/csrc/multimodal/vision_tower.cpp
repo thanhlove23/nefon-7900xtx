@@ -72,6 +72,35 @@ void bf16_to_f32(const uint16_t* src, float* dst, size_t n) {
     }
 }
 
+// IEEE 754 binary16 (FP16) -> FP32, element-wise.
+void f16_to_f32(const uint16_t* src, float* dst, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t h = src[i];
+        uint32_t sign = (h & 0x8000u) << 16;
+        uint32_t exp  = (h >> 10) & 0x1Fu;
+        uint32_t mant = h & 0x03FFu;
+        uint32_t u;
+        if (exp == 0) {
+            if (mant == 0) {
+                u = sign;
+            } else {
+                // Subnormal
+                exp = 1;
+                while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
+                mant &= 0x03FFu;
+                u = sign | ((exp + 112u) << 23) | (mant << 13);
+            }
+        } else if (exp == 31) {
+            u = sign | 0x7F800000u | (mant << 13);
+        } else {
+            u = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float f;
+        std::memcpy(&f, &u, sizeof(f));
+        dst[i] = f;
+    }
+}
+
 // out[m, n] = bias[n] + sum_k A[m, k] * B[k, n], row-major.
 //
 // B is stored transposed at load time (one row per input element k), so the
@@ -364,13 +393,22 @@ void VisionTower::load_from_model_dir(const std::string& model_dir) {
         if (!loader.has_tensor(name))
             throw std::runtime_error("vision tower: missing tensor " + name);
         const auto& info = loader.get_info(name);
-        if (info.dtype != "BF16")
-            throw std::runtime_error("vision tower: expected a BF16 tensor for '" + name +
+        if (info.dtype == "F32") {
+            std::vector<float> f32(expect);
+            loader.copy_to_host(name, f32.data(), expect * sizeof(float));
+            return f32;
+        }
+        if (info.dtype != "BF16" && info.dtype != "F16")
+            throw std::runtime_error("vision tower: expected a BF16/F16/F32 tensor for '" + name +
                                      "', found " + info.dtype);
         std::vector<uint16_t> raw(expect);
         loader.copy_to_host(name, raw.data(), expect * sizeof(uint16_t));
         std::vector<float> f32(expect);
-        bf16_to_f32(raw.data(), f32.data(), expect);
+        if (info.dtype == "BF16") {
+            bf16_to_f32(raw.data(), f32.data(), expect);
+        } else {
+            f16_to_f32(raw.data(), f32.data(), expect);
+        }
         return f32;
     };
 

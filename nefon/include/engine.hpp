@@ -335,7 +335,7 @@ private:
     // Single-packet M=1 Static CUDA Graph subsystem (1 H2D 5KB DMA + 1 cudaGraphLaunch per token!)
     struct alignas(256) M1InputPacket {
         __nv_bfloat16 embed[ModelConfig::HIDDEN_SIZE];
-        int16_t       ngram_rows[ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS];
+        int16_t       ngram_rows[ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_MAX_ROW_WORDS];
         int32_t       past_len;
         int32_t       _pad[15];
     };
@@ -350,7 +350,7 @@ private:
     // Static CUDA Graph for M=2..8 Speculative Target Verify (eliminates ~1,000 eager kernel launches!)
     struct alignas(256) VerifyInputPacket {
         __nv_bfloat16 embed[8 * ModelConfig::HIDDEN_SIZE];
-        int16_t       ngram_rows[8 * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS];
+        int16_t       ngram_rows[8 * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_MAX_ROW_WORDS];
         int32_t       past_len;
         int32_t       _pad[15];
     };
@@ -362,6 +362,22 @@ private:
 
     bool last_fwd_computed_argmax_ = false;
     bool use_m1_cuda_graph_ = true;
+
+    // EXL3-blocks128 MTP shortlist + Margin Gate + Zero-Sync MTP HIP Graph
+    struct alignas(64) MtpDraftPacket {
+        int64_t pending_token;
+        int32_t pos[8];
+        int32_t num_sl_blocks;
+    };
+    MtpDraftPacket* h_mtp_pkt_ = nullptr;
+    MtpDraftPacket* d_mtp_pkt_ = nullptr;
+    cudaGraphExec_t graph_mtp_exec_[6][2] = {}; // [draft_k in 1..5][is_sparse]
+    void capture_mtp_graph(int draft_k, int is_sparse);
+
+    int32_t* d_mtp_shortlist_blocks_ = nullptr; // up to 1940 128-row blocks
+    float*   d_mtp_margin_out_       = nullptr; // scalar top1 - top2 margin
+    bool     mtp_shortlist_enabled_  = false;
+    float    mtp_margin_threshold_   = 0.0f;
 
     void capture_m1_graph(int slot, int is_sparse);
     void capture_verify_graph(int slot, int M, int is_sparse);

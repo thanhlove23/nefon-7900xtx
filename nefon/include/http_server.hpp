@@ -22,6 +22,7 @@ struct ServerConfig {
     int cap_max_tokens = 32768;
     int max_context_override = 0; // 0 = use engine_.total_context_capacity()
     std::string model_dir;        // model weights dir; enables the vision tower
+    std::string vision_fallback_dir; // optional fallback dir (e.g. --ple-dir) if primary vision tower is EXL3-quantized
     // --- Multimodal (image/video) requests ---
     // --no-vision: never load the vision tower; a request that carries an image
     // or video block then fails with HTTP 400 instead of silently running the

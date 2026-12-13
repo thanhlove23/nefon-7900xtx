@@ -18,7 +18,8 @@ struct Exl3Linear {
     const half* svh = nullptr;         // [N] fp16 output Hadamard sign/scale
     int in_features = 0;
     int out_features = 0;
-    int bits = 4;                      // 4 (routed MoE / MTP) or 6 (GDN / QSA / shared / lm_head)
+    int bits = 4;                      // 3/4/5/6/8 bpw EXL3
+    bool is_mcg = false;               // true when codebook is MCG (cb=1) instead of MUL1 (cb=2)
 };
 
 struct GatedResidualWeights {
@@ -37,6 +38,9 @@ struct PLEWeights {
     const float* norm_conv_p1 = nullptr;  // [8192] fp32 pre-added (raw + 1.0)
     const half* conv1d = nullptr;         // [8192, 4] fp16
     const half* head_bias = nullptr;      // [16, 128] fp16 (from ngram_embedding.safetensors)
+    bool is_bf16 = false;                 // true if ngram shards are raw BF16 [N, 128]
+    bool is_q8 = false;                   // true if ngram shards are Q8 [N, 66] int16
+    bool is_k8 = false;                   // true if ngram shards are EXL3-8bpw mul1 [N, 65] int16
 };
 
 struct GDNWeights {
@@ -56,7 +60,8 @@ struct QSAWeights {
     Exl3Linear k_proj;                   // 2048 -> 512  (6 bpw)
     Exl3Linear v_proj;                   // 2048 -> 512  (6 bpw)
     Exl3Linear o_proj;                   // 4096 -> 2048 (6 bpw)
-    Exl3Linear index_qk_proj;            // 2048 -> 640  (6 bpw)
+    Exl3Linear index_qk_proj;            // 2048 -> 640  (6/8 bpw EXL3, or nullptr if dense FP16)
+    const half* index_qk_proj_f16 = nullptr; // [640, 2048] fp16 (MACaQ dense indexer)
     const float* q_norm_p1 = nullptr;    // [256] fp32 pre-added (+1.0)
     const float* k_norm_p1 = nullptr;    // [256] fp32 pre-added (+1.0)
     const float* idx_q_norm_p1 = nullptr;// [128] fp32 pre-added (+1.0)
@@ -85,6 +90,14 @@ struct MoEWeights {
     const uint16_t* down_trellis = nullptr;   // [256, 32, 128, 64]
     const half* down_suh = nullptr;           // [256, 512]
     const half* down_svh = nullptr;           // [256, 2048]
+
+    int gate_bits = 4;
+    int up_bits = 4;
+    int down_bits = 4;
+    size_t gate_trellis_stride = EXPERT_TRELLIS_U16_STRIDE;
+    size_t up_trellis_stride   = EXPERT_TRELLIS_U16_STRIDE;
+    size_t down_trellis_stride = EXPERT_TRELLIS_U16_STRIDE;
+    bool is_mcg = false;
 
     static constexpr size_t EXPERT_TRELLIS_U16_STRIDE = 128ULL * 32ULL * 64ULL; // 262,144 u16
 };
@@ -122,7 +135,8 @@ struct Qwen4ModelWeights {
               StaticGpuArena& arena,
               HostHugePageDma& host_dma,
               bool load_mtp = false,
-              cudaStream_t stream = nullptr);
+              cudaStream_t stream = nullptr,
+              const std::string& ple_dir = "");
 };
 
 } // namespace hf

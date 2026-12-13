@@ -124,45 +124,54 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
                                        ModelConfig::SHARED_INTERMEDIATE, ModelConfig::HIDDEN_SIZE, stream);
 
     constexpr int E = ModelConfig::NUM_EXPERTS;
-    constexpr size_t TS = MoEWeights::EXPERT_TRELLIS_U16_STRIDE; // 262,144 u16 = 512 KiB
     constexpr size_t H  = ModelConfig::HIDDEN_SIZE;              // 2048
     constexpr size_t I  = ModelConfig::MOE_INTERMEDIATE;         // 512
 
-    uint16_t* g_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.gate.trellis");
+    auto detect_family = [&](const char* proj, size_t in_f, size_t out_f, int& bits, size_t& stride) {
+        const std::string ep0 = prefix + ".experts.0." + proj + ".trellis";
+        const auto& info0 = loader.get_info(ep0);
+        if (info0.shape.size() != 3 || info0.shape[0] != static_cast<int64_t>(in_f / 16) ||
+            info0.shape[1] != static_cast<int64_t>(out_f / 16) || (info0.shape[2] % 16) != 0) {
+            throw std::runtime_error("Unexpected routed EXL3 trellis shape for " + ep0);
+        }
+        bits = static_cast<int>(info0.shape[2] / 16);
+        stride = static_cast<size_t>(info0.nbytes / sizeof(uint16_t));
+    };
+    detect_family("gate_proj", H, I, moe.gate_bits, moe.gate_trellis_stride);
+    detect_family("up_proj",   H, I, moe.up_bits,   moe.up_trellis_stride);
+    detect_family("down_proj", I, H, moe.down_bits, moe.down_trellis_stride);
+
+    uint16_t* g_tr = arena.alloc_typed<uint16_t>(E * moe.gate_trellis_stride, "moe.gate.trellis");
     half* g_su     = arena.alloc_typed<half>(E * H, "moe.gate.suh");
     half* g_sv     = arena.alloc_typed<half>(E * I, "moe.gate.svh");
 
-    uint16_t* u_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.up.trellis");
+    uint16_t* u_tr = arena.alloc_typed<uint16_t>(E * moe.up_trellis_stride, "moe.up.trellis");
     half* u_su     = arena.alloc_typed<half>(E * H, "moe.up.suh");
     half* u_sv     = arena.alloc_typed<half>(E * I, "moe.up.svh");
 
-    uint16_t* d_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.down.trellis");
+    uint16_t* d_tr = arena.alloc_typed<uint16_t>(E * moe.down_trellis_stride, "moe.down.trellis");
     half* d_su     = arena.alloc_typed<half>(E * I, "moe.down.suh");
     half* d_sv     = arena.alloc_typed<half>(E * H, "moe.down.svh");
 
-    // Batch-copy contiguous host buffer -> single GPU memcpy per tensor family (zero repacking, fast load!)
-    std::vector<uint16_t> h_tr(E * TS);
-    std::vector<half> h_h(E * H);
-    std::vector<half> h_i(E * I);
-
-    auto load_family = [&](const char* proj, uint16_t* d_t, half* d_s1, half* d_s2, size_t s1_dim, size_t s2_dim) {
+    auto load_family = [&](const char* proj, size_t ts, uint16_t* d_t, half* d_s1, half* d_s2, size_t s1_dim, size_t s2_dim) {
+        std::vector<uint16_t> h_tr(E * ts);
         std::vector<half> hb1(E * s1_dim);
         std::vector<half> hb2(E * s2_dim);
         for (int e = 0; e < E; ++e) {
             std::string ep = prefix + ".experts." + std::to_string(e) + "." + proj;
-            loader.copy_to_host(ep + ".trellis", h_tr.data() + static_cast<size_t>(e) * TS, TS * 2);
+            loader.copy_to_host(ep + ".trellis", h_tr.data() + static_cast<size_t>(e) * ts, ts * 2);
             loader.copy_to_host(ep + ".suh", hb1.data() + static_cast<size_t>(e) * s1_dim, s1_dim * 2);
             loader.copy_to_host(ep + ".svh", hb2.data() + static_cast<size_t>(e) * s2_dim, s2_dim * 2);
         }
-        HF_CUDA_CHECK(cudaMemcpyAsync(d_t, h_tr.data(), E * TS * 2, cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_t, h_tr.data(), E * ts * 2, cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaMemcpyAsync(d_s1, hb1.data(), E * s1_dim * 2, cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaMemcpyAsync(d_s2, hb2.data(), E * s2_dim * 2, cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     };
 
-    load_family("gate_proj", g_tr, g_su, g_sv, H, I);
-    load_family("up_proj",   u_tr, u_su, u_sv, H, I);
-    load_family("down_proj", d_tr, d_su, d_sv, I, H);
+    load_family("gate_proj", moe.gate_trellis_stride, g_tr, g_su, g_sv, H, I);
+    load_family("up_proj",   moe.up_trellis_stride,   u_tr, u_su, u_sv, H, I);
+    load_family("down_proj", moe.down_trellis_stride, d_tr, d_su, d_sv, I, H);
 
     moe.gate_trellis = g_tr; moe.gate_suh = g_su; moe.gate_svh = g_sv;
     moe.up_trellis   = u_tr; moe.up_suh   = u_su; moe.up_svh   = u_sv;
@@ -175,8 +184,15 @@ void load_qsa_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
     qsa.k_proj = load_exl3_linear(loader, arena, prefix + ".k_proj", ModelConfig::HIDDEN_SIZE, ModelConfig::QSA_KV_OUT_DIM, stream);
     qsa.v_proj = load_exl3_linear(loader, arena, prefix + ".v_proj", ModelConfig::HIDDEN_SIZE, ModelConfig::QSA_KV_OUT_DIM, stream);
     qsa.o_proj = load_exl3_linear(loader, arena, prefix + ".o_proj", ModelConfig::QSA_O_IN_DIM, ModelConfig::HIDDEN_SIZE, stream);
-    qsa.index_qk_proj = load_exl3_linear(loader, arena, prefix + ".indexer.index_qk_proj",
-                                         ModelConfig::HIDDEN_SIZE, ModelConfig::QSA_IDX_OUT_DIM, stream);
+    const std::string idx_prefix = prefix + ".indexer.index_qk_proj";
+    qsa.index_qk_proj_f16 = nullptr;
+    qsa.index_qk_proj = Exl3Linear{};
+    if (loader.has_tensor(idx_prefix + ".weight")) {
+        qsa.index_qk_proj_f16 = load_f16(loader, arena, idx_prefix + ".weight", 0.0f, stream);
+    } else {
+        qsa.index_qk_proj = load_exl3_linear(loader, arena, idx_prefix,
+                                             ModelConfig::HIDDEN_SIZE, ModelConfig::QSA_IDX_OUT_DIM, stream);
+    }
     qsa.q_norm_p1     = load_norm_f32(loader, arena, prefix + ".q_norm.weight", 1.0f, stream);
     qsa.k_norm_p1     = load_norm_f32(loader, arena, prefix + ".k_norm.weight", 1.0f, stream);
     qsa.idx_q_norm_p1 = load_norm_f32(loader, arena, prefix + ".indexer.q_layernorm.weight", 1.0f, stream);
@@ -202,7 +218,8 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
                              StaticGpuArena& arena,
                              HostHugePageDma& host_dma,
                              bool load_mtp,
-                             cudaStream_t stream) {
+                             cudaStream_t stream,
+                             const std::string& ple_dir) {
     auto t0 = std::chrono::steady_clock::now();
     SafetensorsLoader loader;
     loader.open_directory(model_dir);
@@ -214,16 +231,39 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
                         host_dma.embed_table_ptr(),
                         static_cast<size_t>(ModelConfig::VOCAB_SIZE) * ModelConfig::HIDDEN_SIZE * 2);
 
-    const std::string ng_pfx = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
+    const std::string ple_emb_pfx = "model.language_model.layers.1.ple.ple_embedding.";
+    const std::string ng_pfx      = ple_emb_pfx + "ngram_embedding.";
+    SafetensorsLoader ext_ple_loader;
+    const SafetensorsLoader* ple_src = &loader;
+    if (!ple_dir.empty()) {
+        ext_ple_loader.open_directory(ple_dir);
+        ple_src = &ext_ple_loader;
+    }
     int64_t offs[ModelConfig::PLE_NUM_HEADS]{};
     int64_t szs[ModelConfig::PLE_NUM_HEADS]{};
     int64_t mults[ModelConfig::PLE_NGRAM_SIZE]{};
-    loader.copy_to_host(ng_pfx + "head_offsets", offs, sizeof(offs));
-    loader.copy_to_host(ng_pfx + "head_vocab_sizes", szs, sizeof(szs));
-    loader.copy_to_host(ng_pfx + "layer_multipliers", mults, sizeof(mults));
+    auto copy_meta = [&](const std::string& a, const std::string& b, void* dst, size_t nbytes) {
+        if (ple_src->has_tensor(a)) ple_src->copy_to_host(a, dst, nbytes);
+        else if (ple_src->has_tensor(b)) ple_src->copy_to_host(b, dst, nbytes);
+        else if (loader.has_tensor(a)) loader.copy_to_host(a, dst, nbytes);
+        else loader.copy_to_host(b, dst, nbytes);
+    };
+    copy_meta(ng_pfx + "head_offsets",      ple_emb_pfx + "ngram_heads_offsets",     offs,  sizeof(offs));
+    copy_meta(ng_pfx + "head_vocab_sizes",  ple_emb_pfx + "ngram_heads_vocab_sizes", szs,   sizeof(szs));
+    copy_meta(ng_pfx + "layer_multipliers", ple_emb_pfx + "layer_multipliers",       mults, sizeof(mults));
     host_dma.set_ngram_metadata(offs, szs, mults);
+    const bool is_bf16 = ple_src->has_tensor(ng_pfx + "shard_0.weight");
+    bool is_k8 = false;
+    if (!is_bf16) {
+        const auto& sh0 = ple_src->get_info(ng_pfx + "shard_0.trellis");
+        is_k8 = (sh0.shape.size() == 2 && sh0.shape[1] == ModelConfig::PLE_K8_ROW_WORDS);
+    }
+    const int ple_fmt = is_bf16 ? 1 : (is_k8 ? 3 : 0);
+    ple.is_bf16 = is_bf16;
+    ple.is_k8   = is_k8;
+    host_dma.set_ngram_format(ple_fmt);
     if (host_dma.uses_mmap_ngram()) {
-        auto locs = loader.get_ngram_shard_locations();
+        auto locs = ple_src->get_ngram_shard_locations();
         std::vector<HostHugePageDma::NgramMmapShardDesc> descs;
         descs.reserve(locs.size());
         for (auto& l : locs) {
@@ -231,7 +271,8 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
         }
         host_dma.mount_mmap_ngram_shards(descs);
     } else {
-        loader.load_ngram_shards_to_host(host_dma.ngram_table_ptr(), host_dma.ngram_table_bytes());
+        host_dma.ensure_ngram_table(ple_fmt);
+        ple_src->load_ngram_shards_to_host(host_dma.ngram_table_ptr(), host_dma.ngram_table_bytes());
     }
 
     // 2. GPU PLE weights (layers.1.ple)
@@ -242,7 +283,7 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
     ple.norm_query_p1 = load_norm_f32(loader, arena, ple_pfx + ".norm_query.weight", 1.0f, stream);
     ple.norm_conv_p1  = load_norm_f32(loader, arena, ple_pfx + ".norm_conv.weight", 1.0f, stream);
     ple.conv1d        = load_f16(loader, arena, ple_pfx + ".conv1d.weight", 0.0f, stream);
-    ple.head_bias     = load_f16(loader, arena, ng_pfx + "head_bias", 0.0f, stream);
+    ple.head_bias     = is_bf16 ? nullptr : load_f16(*ple_src, arena, ng_pfx + "head_bias", 0.0f, stream);
 
     // 3. 40 Backbone Layers (30x GDN + 10x QSA + 40x MoE + 80x GatedResidual)
     for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {

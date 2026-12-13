@@ -14,6 +14,8 @@
 
 namespace hf {
 
+struct Tier2ColdKvPool;
+
 // Pure C++20 BLAKE3-128 rolling prefix hash over 2,048-token blocks
 Hash128 blake3_128_chain(const Hash128& parent, const int64_t* tokens, int count);
 
@@ -37,14 +39,24 @@ public:
     static constexpr size_t KV_CHUNK_K_BYTES   = 10ULL * BLOCK_TOKENS * 2 * 256;
     static constexpr size_t KV_CHUNK_SC_BYTES  = 10ULL * BLOCK_TOKENS * 2 * 8 * sizeof(half);
     static constexpr size_t KV_CHUNK_IDX_BYTES = 10ULL * BLOCK_IDX_BLKS * 128 * sizeof(half);
-    static constexpr size_t KV_CHUNK_BYTES     = 2 * KV_CHUNK_K_BYTES + 2 * KV_CHUNK_SC_BYTES + KV_CHUNK_IDX_BYTES; // 23,592,960 B
+    static constexpr size_t MAIN_KV_CHUNK_BYTES= 2 * KV_CHUNK_K_BYTES + 2 * KV_CHUNK_SC_BYTES + KV_CHUNK_IDX_BYTES; // 23,592,960 B (22.50 MiB)
+
+    // Per-2048-token 1-layer MTP QSA KV packed blob (+2.25 MiB per chunk):
+    static constexpr size_t MTP_CHUNK_K_BYTES  = 1ULL * BLOCK_TOKENS * 2 * 256;
+    static constexpr size_t MTP_CHUNK_SC_BYTES = 1ULL * BLOCK_TOKENS * 2 * 8 * sizeof(half);
+    static constexpr size_t MTP_CHUNK_IDX_BYTES= 1ULL * BLOCK_IDX_BLKS * 128 * sizeof(half);
+    static constexpr size_t MTP_CHUNK_BYTES    = 2 * MTP_CHUNK_K_BYTES + 2 * MTP_CHUNK_SC_BYTES + MTP_CHUNK_IDX_BYTES; // 2,359,296 B (2.25 MiB)
+    static constexpr size_t KV_CHUNK_BYTES     = MAIN_KV_CHUNK_BYTES + MTP_CHUNK_BYTES; // 25,952,256 B (24.75 MiB)
 
     // Recurrent imprint blob at a 2048-token boundary:
-    static constexpr size_t STATE_GDN_BYTES     = ModelConfig::NUM_GDN_LAYERS * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS * sizeof(float);
-    static constexpr size_t STATE_GDN_CONV_BYTES= ModelConfig::NUM_GDN_LAYERS * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS * sizeof(half);
-    static constexpr size_t STATE_PLE_CONV_BYTES= DualSlotRecurrentState::PLE_CONV_HALFS * sizeof(half);
-    static constexpr size_t STATE_IDX_RAW_BYTES = ModelConfig::NUM_QSA_LAYERS * 4 * ModelConfig::QSA_IDX_HEAD_DIM * sizeof(half);
-    static constexpr size_t STATE_TOTAL_BYTES   = STATE_GDN_BYTES + STATE_GDN_CONV_BYTES + STATE_PLE_CONV_BYTES + STATE_IDX_RAW_BYTES;
+    static constexpr size_t STATE_GDN_BYTES          = ModelConfig::NUM_GDN_LAYERS * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS * sizeof(float);
+    static constexpr size_t STATE_GDN_CONV_BYTES     = ModelConfig::NUM_GDN_LAYERS * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS * sizeof(half);
+    static constexpr size_t STATE_PLE_CONV_BYTES     = DualSlotRecurrentState::PLE_CONV_HALFS * sizeof(half);
+    static constexpr size_t STATE_IDX_RAW_BYTES      = ModelConfig::NUM_QSA_LAYERS * 4 * ModelConfig::QSA_IDX_HEAD_DIM * sizeof(half);
+    static constexpr size_t STATE_MTP_IDX_RAW_BYTES  = 4ULL * ModelConfig::QSA_IDX_HEAD_DIM * sizeof(half);
+    static constexpr size_t STATE_PREV_STREAMS_BYTES = static_cast<size_t>(ModelConfig::HC_FLAT_DIM) * sizeof(float);
+    static constexpr size_t STATE_TOTAL_BYTES        = STATE_GDN_BYTES + STATE_GDN_CONV_BYTES + STATE_PLE_CONV_BYTES +
+                                                       STATE_IDX_RAW_BYTES + STATE_MTP_IDX_RAW_BYTES + STATE_PREV_STREAMS_BYTES;
 
     PrefixRingCache() = default;
     ~PrefixRingCache() = default;
@@ -96,6 +108,12 @@ public:
         // all exact refined spans for [comp_start, comp_end) (no replay_spans needed!).
         bool kv_has_exact_mask = false;
     };
+
+    void attach_tier2_kv(const Tier2ColdKvPool* t2) { tier2_kv_ = t2; }
+    void attach_mtp_kv(QsaPagedKvCache* mtp_kv, float* d_prev_streams) {
+        mtp_kv_ = mtp_kv;
+        d_prev_streams_ = d_prev_streams;
+    }
 
     // Remember the exact tiles in front of a leaf (ascending, clamped to MAX_LEAF_TILES).
     // No-op for an unknown leaf.
@@ -187,6 +205,7 @@ private:
         int n_tiles    = 0; // exact tiles of that range (see LeafInfo)
         int tiles[MAX_LEAF_TILES] = {};
         bool kv_has_exact_mask = false;
+        bool has_mtp_kv = false;
         int64_t ple_last_ids[2] = {ModelConfig::PLE_EOS_TOKEN_ID, ModelConfig::PLE_EOS_TOKEN_ID};
     };
 
@@ -215,6 +234,7 @@ private:
     mutable std::vector<uint32_t> kv_slot_hits_;
     mutable std::vector<uint8_t>  kv_slot_pinned_;
     mutable std::vector<uint8_t>  kv_slot_has_exact_mask_;
+    mutable std::vector<uint8_t>  kv_slot_has_mtp_;
     mutable std::vector<uint64_t> kv_slot_exact_mask_; // [num_kv_slots_ * 8]
 
     mutable std::vector<uint64_t> state_slot_gen_;
@@ -225,6 +245,9 @@ private:
 
     mutable std::unordered_map<Hash128, ImprintEntry, Hash128Hasher> entries_;
     mutable PrefixDiskSpill spill_;
+    const Tier2ColdKvPool* tier2_kv_ = nullptr;
+    QsaPagedKvCache* mtp_kv_ = nullptr;
+    float* d_prev_streams_ = nullptr;
 };
 
 // Pack / unpack the 2,048-token QSA KV chunk starting at `tok_start` (multiple of BLOCK_TOKENS) to / from a

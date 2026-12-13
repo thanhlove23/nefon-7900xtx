@@ -41,8 +41,17 @@ public:
 
     void init(int device_id, int max_batch_tokens, bool strict_hugepages,
               bool alloc_prefix_ring, bool alloc_tier2_cold_kv, size_t prefix_ring_gib = 24,
-              bool mmap_ngram = false, const std::string& prefix_ring_file = "");
+              bool mmap_ngram = false, const std::string& prefix_ring_file = "",
+              size_t tier2_kv_gib = 4);
     void release();
+    void set_ngram_format(int ple_format); // 0 = EXL3-4bpw (66B), 1 = BF16 (256B), 3 = EXL3-8bpw mul1 (130B)
+    void ensure_ngram_table(int ple_format);
+    int ngram_row_words() const {
+        if (ple_format_ == 1) return ModelConfig::PLE_BF16_ROW_WORDS;
+        if (ple_format_ == 3) return ModelConfig::PLE_K8_ROW_WORDS;
+        return ModelConfig::PLE_ROW_WORDS;
+    }
+    size_t ngram_row_bytes() const { return static_cast<size_t>(ngram_row_words()) * 2; }
 
     struct NgramMmapShardDesc {
         std::string path;
@@ -148,6 +157,8 @@ public:
 private:
     int device_id_ = 0;
     int max_tokens_ = 512;
+    bool strict_hugepages_ = false;
+    int ple_format_ = 0;
 
     HugePageRegion ngram_region_;
     HugePageRegion embed_region_;

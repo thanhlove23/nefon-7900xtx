@@ -17,7 +17,9 @@ void ngram_dequant_mul1_kernel(
     const int32_t* __restrict__ row_heads,   // [U] int32 (0..15)
     const half* __restrict__ head_bias,      // [16, 128] fp16
     half* __restrict__ unique_out,           // [U, 128] fp16
-    int num_unique
+    int num_unique,
+    int row_words,
+    bool k8
 ) {
     const int u = blockIdx.x;
     if (u >= num_unique) return;
@@ -27,32 +29,50 @@ void ngram_dequant_mul1_kernel(
     __shared__ float s_scale;
     __shared__ int s_head;
 
-    const uint16_t* row = reinterpret_cast<const uint16_t*>(packed_rows + static_cast<size_t>(u) * ModelConfig::PLE_ROW_WORDS);
+    const uint16_t* row = reinterpret_cast<const uint16_t*>(packed_rows + static_cast<size_t>(u) * row_words);
     if (i == 0) {
         s_scale = __half2float(__ushort_as_half(row[0]));
         s_head = row_heads[u];
     }
-    if (i < 32) {
+    if (!k8 && i < 32) {
         s_words[i] = row[1 + i];
     }
     __syncthreads();
 
-    // Extract 4-bit symbol at ring position pos (mod 128)
-    auto sym_at = [&](int pos) -> uint32_t {
-        int p = pos & 127;
-        uint16_t w = s_words[p >> 2];
-        return (static_cast<uint32_t>(w) >> ((p & 3) * 4)) & 0xFu;
-    };
+    half decoded;
+    if (k8) {
+        const uint8_t* ring = reinterpret_cast<const uint8_t*>(row + 1);
+        decoded = decode_mul1_k8_ring(ring, i);
+    } else {
+        auto sym_at = [&](int pos) -> uint32_t {
+            int p = pos & 127;
+            uint16_t w = s_words[p >> 2];
+            return (static_cast<uint32_t>(w) >> ((p & 3) * 4)) & 0xFu;
+        };
+        uint32_t state = sym_at(i)
+                       | (sym_at(i - 1) << 4)
+                       | (sym_at(i - 2) << 8)
+                       | (sym_at(i - 3) << 12);
+        decoded = decode_mul1_1(state);
+    }
 
-    // State i stacks symbols of i, i-1, i-2, i-3 from bit 0 up (K=4)
-    uint32_t state = sym_at(i)
-                   | (sym_at(i - 1) << 4)
-                   | (sym_at(i - 2) << 8)
-                   | (sym_at(i - 3) << 12);
-
-    float val = __half2float(decode_mul1_1(state)) * s_scale
+    float val = __half2float(decoded) * s_scale
               + __half2float(head_bias[s_head * 128 + i]);
     unique_out[static_cast<size_t>(u) * 128 + i] = __float2half(val);
+}
+
+__global__ __launch_bounds__(128)
+void ngram_bf16_to_f16_kernel(
+    const int16_t* __restrict__ bf16_rows, // [U, 128] bf16
+    half* __restrict__ unique_out,         // [U, 128] fp16
+    int num_unique
+) {
+    const int u = blockIdx.x;
+    if (u >= num_unique) return;
+    const int i = threadIdx.x;
+    const __nv_bfloat16* row = reinterpret_cast<const __nv_bfloat16*>(
+        bf16_rows + static_cast<size_t>(u) * ModelConfig::PLE_BF16_ROW_WORDS);
+    unique_out[static_cast<size_t>(u) * 128 + i] = __float2half(__bfloat162float(row[i]));
 }
 
 // Gather unique decoded rows -> contiguous emb [M, 2048] fp16 via inverse map [M, 16]
@@ -433,9 +453,15 @@ void launch_ple_engram_forward(
     auto* gated_f32   = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM);
     auto* normed_conv = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM);
 
-    // 1. Dequant unique EXL3-4bpw ngram rings & gather into emb [M, 2048]
-    ngram_dequant_mul1_kernel<<<num_unique, 128, 0, stream>>>(
-        d_ngram_rows, d_ngram_heads, ple.head_bias, unique_f16, num_unique);
+    // 1. Dequant unique EXL3-4bpw/8bpw or convert raw BF16 ngram rows & gather into emb [M, 2048]
+    if (ple.is_bf16) {
+        ngram_bf16_to_f16_kernel<<<num_unique, 128, 0, stream>>>(
+            d_ngram_rows, unique_f16, num_unique);
+    } else {
+        ngram_dequant_mul1_kernel<<<num_unique, 128, 0, stream>>>(
+            d_ngram_rows, d_ngram_heads, ple.head_bias, unique_f16, num_unique,
+            ple.is_k8 ? ModelConfig::PLE_K8_ROW_WORDS : ModelConfig::PLE_ROW_WORDS, ple.is_k8);
+    }
     int emb_n = M * ModelConfig::PLE_EMBED_DIM;
     ngram_gather_emb_kernel<<<(emb_n + 255) / 256, 256, 0, stream>>>(
         unique_f16, d_ngram_inv, emb_f16, M);

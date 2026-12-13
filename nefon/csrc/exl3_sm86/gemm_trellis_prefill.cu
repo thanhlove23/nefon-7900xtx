@@ -108,6 +108,7 @@ void exl3_prefill_gemm_142t_kernel(
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
     const int n_tiles_total = N >> 4;
     const int nt_base = bn >> 4;
+    const Dq5LaneMeta m5(lane_id);
     const Dq6LaneMeta m6(lane_id);
 
     const int n_loc0 = group_id;
@@ -149,6 +150,18 @@ void exl3_prefill_gemm_142t_kernel(
             for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
                 uint32_t a0, a1, a2, a3;
                 dq8_mul1_4bit_reg_mma_a(bws[kt_loc], lane_id, a0, a1, a2, a3);
+                const int bk0 = kt_loc * 16 + k_loc0;
+                const int bk1 = kt_loc * 16 + k_loc1;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk0]) = a0;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk0]) = a1;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk1]) = a2;
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk1]) = a3;
+            }
+        } else if constexpr (K_BITS == 5 || K_BITS == 8) {
+            #pragma unroll
+            for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_bits_mma_a<K_BITS>(tp + static_cast<size_t>(kt_loc) * kt_stride_u32, lane_id, m5, m6, a0, a1, a2, a3);
                 const int bk0 = kt_loc * 16 + k_loc0;
                 const int bk1 = kt_loc * 16 + k_loc1;
                 *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk0]) = a0;
@@ -339,6 +352,7 @@ void exl3_dequant_wht_svh_f16_kernel(
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
     const int n_tiles_total = N >> 4;
     const int nt_base = bn >> 4;
+    const Dq5LaneMeta m5(lane_id);
     const Dq6LaneMeta m6(lane_id);
 
     const int n_loc0 = group_id;
@@ -363,6 +377,18 @@ void exl3_dequant_wht_svh_f16_kernel(
         for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
             uint32_t a0, a1, a2, a3;
             dq8_mul1_4bit_reg_mma_a(bws[kt_loc], lane_id, a0, a1, a2, a3);
+            const int bk0 = kt_loc * 16 + k_loc0;
+            const int bk1 = kt_loc * 16 + k_loc1;
+            *reinterpret_cast<uint32_t*>(&s_B[bn0][bk0]) = a0;
+            *reinterpret_cast<uint32_t*>(&s_B[bn1][bk0]) = a1;
+            *reinterpret_cast<uint32_t*>(&s_B[bn0][bk1]) = a2;
+            *reinterpret_cast<uint32_t*>(&s_B[bn1][bk1]) = a3;
+        }
+    } else if constexpr (K_BITS == 5 || K_BITS == 8) {
+        #pragma unroll
+        for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_bits_mma_a<K_BITS>(tp + static_cast<size_t>(kt_loc) * kt_stride_u32, lane_id, m5, m6, a0, a1, a2, a3);
             const int bk0 = kt_loc * 16 + k_loc0;
             const int bk1 = kt_loc * 16 + k_loc1;
             *reinterpret_cast<uint32_t*>(&s_B[bn0][bk0]) = a0;
@@ -542,13 +568,14 @@ void launch_exl3_linear_prefill(
             // Mode 3 (Bit-Exact Lossless): raw FP16 W_raw -> FP32-accum cuBLAS -> FP32 WHT128 + svh!
             float* y_rot_f32 = out_fp32 ? y_f32
                 : sb.alloc_typed<float>(static_cast<size_t>(M) * w.out_features);
-            if (w.bits == 4) {
-                exl3_dequant_wht_svh_f16_kernel<4, false><<<dq_grid, 256, 0, stream>>>(
+            auto launch_dq = [&]<int B>() {
+                exl3_dequant_wht_svh_f16_kernel<B, false><<<dq_grid, 256, 0, stream>>>(
                     w.trellis, w.svh, w_eff, w.in_features, w.out_features);
-            } else {
-                exl3_dequant_wht_svh_f16_kernel<6, false><<<dq_grid, 256, 0, stream>>>(
-                    w.trellis, w.svh, w_eff, w.in_features, w.out_features);
-            }
+            };
+            if (w.bits == 4)      launch_dq.template operator()<4>();
+            else if (w.bits == 5) launch_dq.template operator()<5>();
+            else if (w.bits == 8) launch_dq.template operator()<8>();
+            else                  launch_dq.template operator()<6>();
             cublasSetStream(g_exl3_prefill_cublas, stream);
             const float alpha = 1.0f, beta = 0.0f;
             cublasGemmEx(
@@ -573,13 +600,14 @@ void launch_exl3_linear_prefill(
         }
 
         half* y_tmp = (ytmp_bytes > 0) ? sb.alloc_typed<half>(static_cast<size_t>(M) * w.out_features) : nullptr;
-        if (w.bits == 4) {
-            exl3_dequant_wht_svh_f16_kernel<4, true><<<dq_grid, 256, 0, stream>>>(
+        auto launch_dq_wht = [&]<int B>() {
+            exl3_dequant_wht_svh_f16_kernel<B, true><<<dq_grid, 256, 0, stream>>>(
                 w.trellis, w.svh, w_eff, w.in_features, w.out_features);
-        } else {
-            exl3_dequant_wht_svh_f16_kernel<6, true><<<dq_grid, 256, 0, stream>>>(
-                w.trellis, w.svh, w_eff, w.in_features, w.out_features);
-        }
+        };
+        if (w.bits == 4)      launch_dq_wht.template operator()<4>();
+        else if (w.bits == 5) launch_dq_wht.template operator()<5>();
+        else if (w.bits == 8) launch_dq_wht.template operator()<8>();
+        else                  launch_dq_wht.template operator()<6>();
 
         cublasSetStream(g_exl3_prefill_cublas, stream);
         if (cublas_mode == 2) {
@@ -616,7 +644,7 @@ void launch_exl3_linear_prefill(
         return;
     }
 
-    ScratchBumpAllocator sb(scratch, 64ULL << 20);
+    ScratchBumpAllocator sb(scratch, (M > 1024) ? (128ULL << 20) : (64ULL << 20));
     auto* x_rot = sb.alloc_typed<half>(static_cast<size_t>(M) * w.in_features);
     launch_wht128_in_f16(x, w.suh, x_rot, M, w.in_features, stream);
 
@@ -624,17 +652,16 @@ void launch_exl3_linear_prefill(
 
     // BM=64 uses 96 regs (2 CTAs/SM -> 2x occupancy over BM=128's 166 regs!) with 1-phase epilogue!
     dim3 grid(n_blocks, (M + 63) / 64);
-    if (w.bits == 4) {
-        if (out_fp32) exl3_prefill_gemm_142t_kernel<4, 64, true><<<grid, 256, 0, stream>>>(
+    auto launch_142t = [&]<int B>() {
+        if (out_fp32) exl3_prefill_gemm_142t_kernel<B, 64, true><<<grid, 256, 0, stream>>>(
             x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features);
-        else          exl3_prefill_gemm_142t_kernel<4, 64, false><<<grid, 256, 0, stream>>>(
+        else          exl3_prefill_gemm_142t_kernel<B, 64, false><<<grid, 256, 0, stream>>>(
             x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features);
-    } else {
-        if (out_fp32) exl3_prefill_gemm_142t_kernel<6, 64, true><<<grid, 256, 0, stream>>>(
-            x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features);
-        else          exl3_prefill_gemm_142t_kernel<6, 64, false><<<grid, 256, 0, stream>>>(
-            x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features);
-    }
+    };
+    if (w.bits == 4)      launch_142t.template operator()<4>();
+    else if (w.bits == 5) launch_142t.template operator()<5>();
+    else if (w.bits == 8) launch_142t.template operator()<8>();
+    else                  launch_142t.template operator()<6>();
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -1630,18 +1657,21 @@ void moe_prefill_gather_rotate_kernel(
 // Upgraded with 2-stage cp.async Smem staging (18.4 KiB overlaid on 32 KiB epilogue -> ZERO extra Smem,
 // 64x less activation cache-line traffic!) + GA102 FULL-RATE 142-TFLOPS FP16-accum MMA!
 // Grid: (max_tasks, 4) where blockIdx.y = 0..3 selects the 128-col block of N=512!
+template <int BITS = 4>
 __global__ __launch_bounds__(256)
 void moe_prefill_grouped_gate_up_swiglu_kernel(
     const MoEPrefillTask* __restrict__ tasks,
     const int32_t* __restrict__ num_tasks,
     const half* __restrict__ x_gate_rot,       // [M*8, 2048]
     const half* __restrict__ x_up_rot,         // [M*8, 2048]
-    const uint16_t* __restrict__ gate_trellis, // [256, 128, 32, 64]
-    const uint16_t* __restrict__ up_trellis,   // [256, 128, 32, 64]
+    const uint16_t* __restrict__ gate_trellis,
+    const uint16_t* __restrict__ up_trellis,
     const half* __restrict__ gate_svh,         // [256, 512]
     const half* __restrict__ up_svh,           // [256, 512]
     const half* __restrict__ down_suh,         // [256, 512]
-    half* __restrict__ h_down_rot              // [M*8, 512] pre-rotated for down_proj!
+    half* __restrict__ h_down_rot,             // [M*8, 512] pre-rotated for down_proj!
+    size_t gate_stride = MoEWeights::EXPERT_TRELLIS_U16_STRIDE,
+    size_t up_stride   = MoEWeights::EXPERT_TRELLIS_U16_STRIDE
 ) {
     const int t_idx = blockIdx.y;
     if (t_idx >= *num_tasks) return;
@@ -1664,7 +1694,7 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8; // 72 halfs = 144 B (16B-aligned + ZERO Smem bank conflicts!)
     constexpr int NUM_STEPS = ModelConfig::HIDDEN_SIZE / BK; // 32
-    constexpr int TILE_U32 = 32; // 4-bpw
+    constexpr int TILE_U32 = 8 * BITS;
 
     union SharedMem {
         struct {
@@ -1679,10 +1709,12 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
     __shared__ SharedMem smem;
 
     const uint32_t* g_tr = reinterpret_cast<const uint32_t*>(
-        gate_trellis + static_cast<size_t>(e) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE) + n_tile * TILE_U32;
+        gate_trellis + static_cast<size_t>(e) * gate_stride) + n_tile * TILE_U32;
     const uint32_t* u_tr = reinterpret_cast<const uint32_t*>(
-        up_trellis + static_cast<size_t>(e) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE) + n_tile * TILE_U32;
+        up_trellis + static_cast<size_t>(e) * up_stride) + n_tile * TILE_U32;
     constexpr size_t KT_STRIDE_U32 = static_cast<size_t>(N_TILES) * TILE_U32;
+    const Dq5LaneMeta m5(lane);
+    const Dq6LaneMeta m6(lane);
 
     const half* xg_base = x_gate_rot + static_cast<size_t>(off) * ModelConfig::HIDDEN_SIZE;
     const half* xu_base = x_up_rot   + static_cast<size_t>(off) * ModelConfig::HIDDEN_SIZE;
@@ -1726,20 +1758,20 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
         #pragma unroll 1
         for (int ks = 0; ks < 4; ++ks) {
             const int k_base = ks * 16;
-            uint32_t gw = __ldg(g_tr + lane);
-            uint32_t uw = __ldg(u_tr + lane);
+            const uint32_t* gt = g_tr;
+            const uint32_t* ut = u_tr;
             g_tr += KT_STRIDE_U32;
             u_tr += KT_STRIDE_U32;
 
             uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(gw, lane, a0, a1, a2, a3);
+            dq8_mul1_bits_mma_a<BITS>(gt, lane, m5, m6, a0, a1, a2, a3);
             const wmma_hv_t wg = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
             wgd[0] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.xg[cur][l16][k_base], hi), wg, wgd[0]);
             if (cnt > 16) {
                 wgd[1] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.xg[cur][16 + l16][k_base], hi), wg, wgd[1]);
             }
 
-            dq8_mul1_4bit_reg_mma_a(uw, lane, a0, a1, a2, a3);
+            dq8_mul1_bits_mma_a<BITS>(ut, lane, m5, m6, a0, a1, a2, a3);
             const wmma_hv_t wu = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
             wud[0] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.xu[cur][l16][k_base], hi), wu, wud[0]);
             if (cnt > 16) {
@@ -1886,6 +1918,7 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
 // Grouped 4-bpw Down + WHT128 + down_svh -> FP16 deterministic per-(tok, slot) buffer (2x less DRAM traffic!)
 // Upgraded with 2-stage cp.async Smem staging (9.2 KiB overlaid on 16 KiB epilogue!) + 142-TFLOPS FP16-accum MMA!
 // Grid: (max_tasks, 16) where blockIdx.y = 0..15 selects the 128-col block of N=2048!
+template <int BITS = 4>
 __global__ __launch_bounds__(256)
 void moe_prefill_grouped_down_store_kernel(
     const MoEPrefillTask* __restrict__ tasks,
@@ -1893,9 +1926,10 @@ void moe_prefill_grouped_down_store_kernel(
     const int32_t* __restrict__ sorted_pair_idx,
     const float* __restrict__ sorted_w,
     const half* __restrict__ h_down_rot,       // [M*8, 512]
-    const uint16_t* __restrict__ down_trellis, // [256, 32, 128, 64]
+    const uint16_t* __restrict__ down_trellis,
     const half* __restrict__ down_svh,         // [256, 2048]
-    half* __restrict__ pair_out_f16            // [M, 8, 2048] FP16 (halves DRAM traffic!)
+    half* __restrict__ pair_out_f16,           // [M, 8, 2048] FP16 (halves DRAM traffic!)
+    size_t down_stride = MoEWeights::EXPERT_TRELLIS_U16_STRIDE
 ) {
     const int t_idx = blockIdx.y;
     if (t_idx >= *num_tasks) return;
@@ -1918,7 +1952,7 @@ void moe_prefill_grouped_down_store_kernel(
     constexpr int BK = 64;
     constexpr int STRIDE_K = BK + 8; // 72 halfs = 144 B
     constexpr int NUM_STEPS = ModelConfig::MOE_INTERMEDIATE / BK; // 8
-    constexpr int TILE_U32 = 32;
+    constexpr int TILE_U32 = 8 * BITS;
 
     union SharedMem {
         half h[2][32][STRIDE_K]; // 9,216 B
@@ -1927,8 +1961,10 @@ void moe_prefill_grouped_down_store_kernel(
     __shared__ SharedMem smem;
 
     const uint32_t* d_tr = reinterpret_cast<const uint32_t*>(
-        down_trellis + static_cast<size_t>(e) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE) + n_tile * TILE_U32;
+        down_trellis + static_cast<size_t>(e) * down_stride) + n_tile * TILE_U32;
     constexpr size_t KT_STRIDE_U32 = static_cast<size_t>(N_TILES) * TILE_U32;
+    const Dq5LaneMeta m5(lane);
+    const Dq6LaneMeta m6(lane);
 
     const half* h_base = h_down_rot + static_cast<size_t>(off) * ModelConfig::MOE_INTERMEDIATE;
     const int n_chunks8 = (cnt + 7) >> 3;
@@ -1966,10 +2002,10 @@ void moe_prefill_grouped_down_store_kernel(
         #pragma unroll 1
         for (int ks = 0; ks < 4; ++ks) {
             const int k_base = ks * 16;
-            uint32_t dw = __ldg(d_tr + lane);
+            const uint32_t* dt = d_tr;
             d_tr += KT_STRIDE_U32;
             uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(dw, lane, a0, a1, a2, a3);
+            dq8_mul1_bits_mma_a<BITS>(dt, lane, m5, m6, a0, a1, a2, a3);
             const wmma_hv_t wmat = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
             wd[0] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.h[cur][l16][k_base], hi), wmat, wd[0]);
             if (cnt > 16) {
@@ -2437,7 +2473,8 @@ void launch_moe_prefill(
     auto* x_gate_rot     = sb.alloc_typed<half>(static_cast<size_t>(total_pairs) * ModelConfig::HIDDEN_SIZE);
     auto* x_up_rot       = sb.alloc_typed<half>(static_cast<size_t>(total_pairs) * ModelConfig::HIDDEN_SIZE);
     auto* h_down_rot     = sb.alloc_typed<half>(static_cast<size_t>(total_pairs) * ModelConfig::MOE_INTERMEDIATE);
-    auto* pair_out_f16   = sb.alloc_typed<half>(static_cast<size_t>(total_pairs) * ModelConfig::HIDDEN_SIZE);
+    // Reuse x_gate_rot as pair_out_f16 (disjoint lifetimes -> saves 64 MiB VRAM scratch at M=2048!)
+    auto* pair_out_f16   = x_gate_rot;
 
     auto* sh_gate_f32    = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
     auto* sh_up_f32      = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
@@ -2468,18 +2505,31 @@ void launch_moe_prefill(
         moe_prefill_gather_rotate_kernel<<<dim3(max_tasks, 2), 256, 0, stream>>>(
             x, tasks, num_tasks, sorted_tok, moe.gate_suh, moe.up_suh, x_gate_rot, x_up_rot);
     }
-    if (moe_tile_m == 64) {
+    if (moe_tile_m == 64 && moe.gate_bits == 4 && moe.up_bits == 4 && moe.down_bits == 4) {
         moe_prefill_grouped_gate_up_swiglu_t_kernel<64><<<dim3(ModelConfig::MOE_INTERMEDIATE / 128, max_tasks), 256, 0, stream>>>(
             tasks, num_tasks, x_gate_rot, x_up_rot,
             moe.gate_trellis, moe.up_trellis, moe.gate_svh, moe.up_svh, moe.down_suh, h_down_rot);
         moe_prefill_grouped_down_store_t_kernel<64><<<dim3(ModelConfig::HIDDEN_SIZE / 128, max_tasks), 256, 0, stream>>>(
             tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16);
     } else {
-        moe_prefill_grouped_gate_up_swiglu_kernel<<<dim3(ModelConfig::MOE_INTERMEDIATE / 128, max_tasks), 256, 0, stream>>>(
-            tasks, num_tasks, x_gate_rot, x_up_rot,
-            moe.gate_trellis, moe.up_trellis, moe.gate_svh, moe.up_svh, moe.down_suh, h_down_rot);
-        moe_prefill_grouped_down_store_kernel<<<dim3(ModelConfig::HIDDEN_SIZE / 128, max_tasks), 256, 0, stream>>>(
-            tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16);
+        auto run_gu = [&]<int B>() {
+            moe_prefill_grouped_gate_up_swiglu_kernel<B><<<dim3(ModelConfig::MOE_INTERMEDIATE / 128, max_tasks), 256, 0, stream>>>(
+                tasks, num_tasks, x_gate_rot, x_up_rot,
+                moe.gate_trellis, moe.up_trellis, moe.gate_svh, moe.up_svh, moe.down_suh, h_down_rot,
+                moe.gate_trellis_stride, moe.up_trellis_stride);
+        };
+        if (moe.gate_bits == 5)      run_gu.template operator()<5>();
+        else if (moe.gate_bits == 6) run_gu.template operator()<6>();
+        else                         run_gu.template operator()<4>();
+
+        auto run_dn = [&]<int B>() {
+            moe_prefill_grouped_down_store_kernel<B><<<dim3(ModelConfig::HIDDEN_SIZE / 128, max_tasks), 256, 0, stream>>>(
+                tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16,
+                moe.down_trellis_stride);
+        };
+        if (moe.down_bits == 5)      run_dn.template operator()<5>();
+        else if (moe.down_bits == 6) run_dn.template operator()<6>();
+        else                         run_dn.template operator()<4>();
     }
 
     // 4. Shared Expert (6-bpw) via 142-TFLOPS Regime B GEMM (for M >= 32) or fast decode (for 9..31)
@@ -2494,15 +2544,15 @@ void launch_moe_prefill(
         moe_prefill_shared_swiglu_wht128_kernel<<<(M + 1) / 2, 256, 0, stream>>>(
             sh_gate_f32, sh_up_f32, moe.shared_down.suh, sh_interm_f16, M);
         dim3 grid_sh(moe.shared_down.out_features >> 7, (M + 63) / 64);
-        if (moe.shared_down.bits == 4) {
-            exl3_prefill_gemm_142t_kernel<4, 64, true><<<grid_sh, 256, 0, stream>>>(
+        auto launch_sh = [&]<int B>() {
+            exl3_prefill_gemm_142t_kernel<B, 64, true><<<grid_sh, 256, 0, stream>>>(
                 sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
                 sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
-        } else {
-            exl3_prefill_gemm_142t_kernel<6, 64, true><<<grid_sh, 256, 0, stream>>>(
-                sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
-                sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
-        }
+        };
+        if (moe.shared_down.bits == 4)      launch_sh.template operator()<4>();
+        else if (moe.shared_down.bits == 5) launch_sh.template operator()<5>();
+        else if (moe.shared_down.bits == 8) launch_sh.template operator()<8>();
+        else                                launch_sh.template operator()<6>();
     } else {
         const int sh_interm_n = M * ModelConfig::SHARED_INTERMEDIATE;
         moe_prefill_shared_swiglu_kernel<<<(sh_interm_n + 255) / 256, 256, 0, stream>>>(

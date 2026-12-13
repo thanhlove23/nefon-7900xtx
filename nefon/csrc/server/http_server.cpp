@@ -274,23 +274,38 @@ OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
     // carries image/video blocks is answered with HTTP 400 (vision_unavailable)
     // instead of running bare placeholder tokens through a text-only model.
     if (cfg_.vision_enabled && !cfg_.model_dir.empty()) {
-        try {
-            vision_ = std::make_unique<VisionTower>();
-            vision_->load_from_model_dir(cfg_.model_dir);
-            if (static_cast<int>(vision_->config().out_hidden_size) != ModelConfig::HIDDEN_SIZE) {
+        auto try_load_vision = [&](const std::string& dir) {
+            auto vt = std::make_unique<VisionTower>();
+            vt->load_from_model_dir(dir);
+            if (static_cast<int>(vt->config().out_hidden_size) != ModelConfig::HIDDEN_SIZE) {
                 throw std::runtime_error("vision out_hidden_size " +
-                                         std::to_string(vision_->config().out_hidden_size) +
+                                         std::to_string(vt->config().out_hidden_size) +
                                          " != language hidden size " +
                                          std::to_string(ModelConfig::HIDDEN_SIZE));
             }
-            std::fprintf(stderr, "[nefon-serve] vision tower loaded from %s\n",
-                         cfg_.model_dir.c_str());
+            vision_ = std::move(vt);
+            std::fprintf(stderr, "[nefon-serve] vision tower loaded from %s\n", dir.c_str());
+        };
+        try {
+            try_load_vision(cfg_.model_dir);
         } catch (const std::exception& e) {
-            std::fprintf(stderr,
-                         "[nefon-serve] vision tower load failed (%s); "
-                         "image/video requests will be rejected with HTTP 400\n",
-                         e.what());
-            vision_.reset();
+            if (!cfg_.vision_fallback_dir.empty() && cfg_.vision_fallback_dir != cfg_.model_dir) {
+                try {
+                    try_load_vision(cfg_.vision_fallback_dir);
+                } catch (const std::exception& e2) {
+                    std::fprintf(stderr,
+                                 "[nefon-serve] vision tower load failed (%s; fallback %s); "
+                                 "image/video requests will be rejected with HTTP 400\n",
+                                 e.what(), e2.what());
+                    vision_.reset();
+                }
+            } else {
+                std::fprintf(stderr,
+                             "[nefon-serve] vision tower load failed (%s); "
+                             "image/video requests will be rejected with HTTP 400\n",
+                             e.what());
+                vision_.reset();
+            }
         }
     }
 }
