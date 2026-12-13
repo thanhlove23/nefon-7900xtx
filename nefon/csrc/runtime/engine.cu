@@ -1176,8 +1176,53 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
             mtp_margin_threshold_ = std::max(0.0f, std::strtof(mg, nullptr));
         }
         if (mtp_shortlist_enabled_ && weights_.mtp.loaded) {
-            std::fprintf(stderr, "[MTP shortlist] enabled (EXL3-blocks128): static=32768+special recent_window=4096 margin=%.2f\n",
-                         mtp_margin_threshold_);
+            // Auto-index Hangul tokens from tiktoken.model (<15ms): when Korean is active,
+            // MTP automatically uses full 248K vocab HIP Graph (100% of 6,807 Hangul tokens).
+            mtp_is_ko_tok_.assign(ModelConfig::VOCAB_SIZE, 0);
+            size_t ko_tok_cnt = 0;
+            if (std::FILE* tf = std::fopen((model_dir + "/tiktoken.model").c_str(), "rb")) {
+                auto b64val = [](unsigned char c) -> int {
+                    if (c >= 'A' && c <= 'Z') return c - 'A';
+                    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+                    if (c >= '0' && c <= '9') return c - '0' + 52;
+                    if (c == '+') return 62;
+                    if (c == '/') return 63;
+                    return -1;
+                };
+                char line[1024];
+                uint8_t bytes[512];
+                while (std::fgets(line, sizeof(line), tf)) {
+                    const char* sp = std::strchr(line, ' ');
+                    if (!sp) continue;
+                    int tid = std::atoi(sp + 1);
+                    if (tid < 0 || tid >= ModelConfig::VOCAB_SIZE) continue;
+                    size_t nbytes = 0;
+                    int val = 0, valb = -8;
+                    for (const char* p = line; p < sp && nbytes < sizeof(bytes); ++p) {
+                        int d = b64val(static_cast<unsigned char>(*p));
+                        if (d < 0) break;
+                        val = (val << 6) + d;
+                        valb += 6;
+                        if (valb >= 0) {
+                            bytes[nbytes++] = static_cast<uint8_t>((val >> valb) & 0xFF);
+                            valb -= 8;
+                        }
+                    }
+                    for (size_t i = 0; i + 2 < nbytes; ++i) {
+                        uint8_t b0 = bytes[i], b1 = bytes[i + 1], b2 = bytes[i + 2];
+                        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+                            if ((b0 == 0xEA && b1 >= 0xB0) || b0 == 0xEB || b0 == 0xEC || (b0 == 0xED && b1 <= 0x9E)) {
+                                mtp_is_ko_tok_[tid] = 1;
+                                ++ko_tok_cnt;
+                                break;
+                            }
+                        }
+                    }
+                }
+                std::fclose(tf);
+            }
+            std::fprintf(stderr, "[MTP shortlist] enabled (EXL3-blocks128): static=32768+special ko_full248k_auto=%zu_toks recent_window=4096 margin=%.2f\n",
+                         ko_tok_cnt, mtp_margin_threshold_);
         }
     }
     d_spec_draft_    = sb.alloc_typed<int64_t>(8);
@@ -1282,9 +1327,11 @@ void HyperFoldEngine::destroy_m1_graphs() {
             graph_dfly2_exec_[k] = nullptr;
         }
         for (int sp = 0; sp < 2; ++sp) {
-            if (graph_mtp_exec_[k][sp]) {
-                cudaGraphExecDestroy(graph_mtp_exec_[k][sp]);
-                graph_mtp_exec_[k][sp] = nullptr;
+            for (int sl = 0; sl < 2; ++sl) {
+                if (graph_mtp_exec_[k][sp][sl]) {
+                    cudaGraphExecDestroy(graph_mtp_exec_[k][sp][sl]);
+                    graph_mtp_exec_[k][sp][sl] = nullptr;
+                }
             }
         }
     }
@@ -4699,9 +4746,9 @@ void HyperFoldEngine::commit_speculative(const int64_t* verify_tokens, int num_a
     }
 }
 
-void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse) {
+void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse, int use_sl) {
     if (draft_k < 1 || draft_k > 5) return;
-    if (graph_mtp_exec_[draft_k][is_sparse] != nullptr) return;
+    if (graph_mtp_exec_[draft_k][is_sparse][use_sl] != nullptr) return;
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
     cudaGraph_t graph = nullptr;
     HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
@@ -4712,6 +4759,7 @@ void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse) {
     SamplingParams draft_greedy{};
     draft_greedy.temperature = 0.0f;
     constexpr int MAX_SL_GRID = 768; // covers 256 static + special + up to ~511 unique recent blocks
+    const bool sl_on = (use_sl != 0);
 
     for (int k = 0; k < draft_k; ++k) {
         const int64_t* tok_ptr = (k == 0) ? &d_mtp_pkt_->pending_token : (d_spec_draft_ + (k - 1));
@@ -4720,10 +4768,10 @@ void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse) {
             weights_, mtp_kv_,
             next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_,
             &d_mtp_pkt_->pos[k], (is_sparse != 0),
-            mtp_shortlist_enabled_ ? d_mtp_shortlist_blocks_ : nullptr,
-            mtp_shortlist_enabled_ ? &d_mtp_pkt_->num_sl_blocks : nullptr,
-            mtp_shortlist_enabled_ ? MAX_SL_GRID : 0);
-        if (mtp_shortlist_enabled_) {
+            sl_on ? d_mtp_shortlist_blocks_ : nullptr,
+            sl_on ? &d_mtp_pkt_->num_sl_blocks : nullptr,
+            sl_on ? MAX_SL_GRID : 0);
+        if (sl_on) {
             launch_mtp_argmax_blocks128_margin(
                 d_mtp_logits_, d_mtp_shortlist_blocks_, 0,
                 d_spec_draft_ + k, nullptr, stream_compute_, &d_mtp_pkt_->num_sl_blocks);
@@ -4736,7 +4784,7 @@ void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse) {
     }
 
     HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
-    HF_CUDA_CHECK(cudaGraphInstantiate(&graph_mtp_exec_[draft_k][is_sparse], graph, nullptr, nullptr, 0));
+    HF_CUDA_CHECK(cudaGraphInstantiate(&graph_mtp_exec_[draft_k][is_sparse][use_sl], graph, nullptr, nullptr, 0));
     HF_CUDA_CHECK(cudaGraphDestroy(graph));
     last_step_had_overhead_ = true;
 }
@@ -4765,8 +4813,25 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     SamplingParams draft_greedy{};
     draft_greedy.temperature = 0.0f;
 
+    bool has_ko_ctx = false;
+    if (mtp_shortlist_enabled_ && !mtp_is_ko_tok_.empty()) {
+        if (pending_token >= 0 && pending_token < ModelConfig::VOCAB_SIZE && mtp_is_ko_tok_[pending_token] != 0) {
+            has_ko_ctx = true;
+        } else {
+            const size_t hist_n = recent_tokens_.size();
+            const size_t ko_check_start = (hist_n > 256) ? (hist_n - 256) : 0;
+            for (size_t i = ko_check_start; i < hist_n; ++i) {
+                const int64_t tok = recent_tokens_[i];
+                if (tok >= 0 && tok < ModelConfig::VOCAB_SIZE && mtp_is_ko_tok_[tok] != 0) {
+                    has_ko_ctx = true;
+                    break;
+                }
+            }
+        }
+    }
+    const bool use_sl_now = mtp_shortlist_enabled_ && !has_ko_ctx && (d_mtp_shortlist_blocks_ != nullptr);
     int num_sl_blocks = 0;
-    if (mtp_shortlist_enabled_ && d_mtp_shortlist_blocks_ != nullptr) {
+    if (use_sl_now) {
         constexpr int MAX_BLKS = (ModelConfig::VOCAB_SIZE + 127) / 128; // 1940
         uint8_t seen[MAX_BLKS] = {};
         int32_t h_blks[MAX_BLKS];
@@ -4796,21 +4861,22 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     }
 
     int actual_draft_k = 0;
+    const int sl_idx = use_sl_now ? 1 : 0;
     const bool use_mtp_graph = use_m1_cuda_graph_ && (mtp_margin_threshold_ == 0.0f) &&
                                (draft_k >= 1 && draft_k <= 5) &&
                                (mtp_base_pos + draft_k <= mtp_kv_.max_tokens) &&
-                               (!mtp_shortlist_enabled_ || num_sl_blocks <= 768);
+                               (!use_sl_now || num_sl_blocks <= 768);
     if (use_mtp_graph) {
         const int is_sparse = ((mtp_base_pos + draft_k - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
-        if (graph_mtp_exec_[draft_k][is_sparse] == nullptr) {
-            capture_mtp_graph(draft_k, is_sparse);
+        if (graph_mtp_exec_[draft_k][is_sparse][sl_idx] == nullptr) {
+            capture_mtp_graph(draft_k, is_sparse, sl_idx);
         }
         h_mtp_pkt_->pending_token = pending_token;
         for (int k = 0; k < draft_k; ++k) h_mtp_pkt_->pos[k] = mtp_base_pos + k;
         h_mtp_pkt_->num_sl_blocks = num_sl_blocks;
         HF_CUDA_CHECK(cudaMemcpyAsync(
             d_mtp_pkt_, h_mtp_pkt_, sizeof(MtpDraftPacket), cudaMemcpyHostToDevice, stream_compute_));
-        HF_CUDA_CHECK(cudaGraphLaunch(graph_mtp_exec_[draft_k][is_sparse], stream_compute_));
+        HF_CUDA_CHECK(cudaGraphLaunch(graph_mtp_exec_[draft_k][is_sparse][sl_idx], stream_compute_));
         HF_CUDA_CHECK(cudaMemcpyAsync(
             verify_tokens + 1, d_spec_draft_, static_cast<size_t>(draft_k) * sizeof(int64_t),
             cudaMemcpyDeviceToHost, stream_compute_));

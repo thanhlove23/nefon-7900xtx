@@ -322,6 +322,7 @@ private:
     float*         d_mtp_streams_a_ = nullptr; // [1, 4, 2048] FP32 MTP chain buffer A
     float*         d_mtp_streams_b_ = nullptr; // [1, 4, 2048] FP32 MTP chain buffer B
     float*         d_mtp_logits_    = nullptr; // [1, 248320] FP32 MTP draft logits
+    std::vector<uint8_t> mtp_is_ko_tok_;       // [VOCAB_SIZE] 1 if token contains Hangul UTF-8
     int64_t*       d_spec_draft_    = nullptr; // [8] draft token IDs on GPU
     int64_t*       d_spec_emitted_  = nullptr; // [8] emitted token IDs on GPU
     int32_t*       d_spec_acc_      = nullptr; // [1] accepted draft count on GPU
@@ -371,8 +372,8 @@ private:
     };
     MtpDraftPacket* h_mtp_pkt_ = nullptr;
     MtpDraftPacket* d_mtp_pkt_ = nullptr;
-    cudaGraphExec_t graph_mtp_exec_[6][2] = {}; // [draft_k in 1..5][is_sparse]
-    void capture_mtp_graph(int draft_k, int is_sparse);
+    cudaGraphExec_t graph_mtp_exec_[6][2][2] = {}; // [draft_k in 1..5][is_sparse][use_shortlist]
+    void capture_mtp_graph(int draft_k, int is_sparse, int use_sl);
 
     int32_t* d_mtp_shortlist_blocks_ = nullptr; // up to 1940 128-row blocks
     float*   d_mtp_margin_out_       = nullptr; // scalar top1 - top2 margin
