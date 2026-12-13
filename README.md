@@ -1,11 +1,11 @@
 # Nefon — RX 7900 XTX / MACaQ-R-EXL3 Fork (`v0.4.0-macaq-opt`)
 
-Fork of [catonooka/nefon](https://github.com/catonooka/nefon) (`v0.4.0`) tuned for **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB VRAM)** and **[janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3)**.
+Fork of [catonooka/nefon](https://github.com/catonooka/nefon) (`v0.4.0`) tuned for **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB VRAM)**, officially supporting **[janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3)** (`mul1`).
 
 ## What This Fork Adds (`v0.4.0-macaq-opt`)
 
 - **Mixed-bit `mul1` EXL3 (4/5/6/8-bit) on AMD HIP (`gfx1100`)**: compile-time bit specialization for routed MoE decode/prefill, 8-bit multi-output fused `K_GRID=1` WMMA+WHT+svh, dense FP16 QSA indexer, and `M=1` dual-stream decode.
-- **Lossless BF16 N-gram PLE & Vision Tower**: native support for standard Qwen4/Mia AI BF16 PLE shards (in host RAM or via `--mmap-ngram`), optional `--ple-dir <dir>` override, F16/F32/BF16 vision tower loading, and `POSIX_FADV_DONTNEED` page-cache cleanup after load.
+- **Lossless BF16 N-gram PLE & Vision Tower**: native support for standard Qwen4 BF16 PLE shards (in host RAM or via `--mmap-ngram`), F16/F32/BF16 vision tower loading, and `POSIX_FADV_DONTNEED` page-cache cleanup after load.
 - **Full-Range MTP Speculative Decoding**:
   - `EXL3-blocks128` 36K shortlist (`NEFON_MTP_SHORTLIST=auto`) + Zero-sync **MTP HIP Graph** + optional Margin Gate (`NEFON_MTP_MARGIN`).
   - **256K MTP KV cache** (`--mtp-kv-cap 262144`, `288 MiB`, replacing upstream's 16K cap).
