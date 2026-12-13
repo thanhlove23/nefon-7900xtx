@@ -6,7 +6,7 @@ Fork of [catonooka/nefon](https://github.com/catonooka/nefon) (`v0.4.0`) tuned f
 
 ## What This Fork Adds (`v0.4.0-macaq-opt`)
 
-- **Mixed-bit `mul1` EXL3 (4/5/6/8-bit) on AMD HIP (`gfx1100`)**: compile-time bit specialization for routed MoE decode/prefill, 8-bit multi-output fused `K_GRID=1` WMMA+WHT+svh, dense FP16 QSA indexer, and `M=1` dual-stream decode.
+- **Mixed-bit `mul1` EXL3 (4/5/6/8-bit) on AMD HIP (`gfx1100`)**: compile-time bit specialization for routed MoE decode/prefill, zero-shuffle RDNA3 `fdot2` register-reuse kernels for `M=2..4` speculative verify (Routed MoE + Dense EXL3 + coalesced `uint4` Gated Residual), 8-bit multi-output fused `K_GRID=1` WMMA+WHT+svh, dense FP16 QSA indexer, and `M=1` dual-stream decode.
 - **Lossless BF16 N-gram PLE & Vision Tower**: native support for standard Qwen4 BF16 PLE shards (in host RAM or via `--mmap-ngram`), F16/F32/BF16 vision tower loading, and `POSIX_FADV_DONTNEED` page-cache cleanup after load.
 - **Full-Range MTP Speculative Decoding**:
   - `EXL3-blocks128` 36K shortlist (`NEFON_MTP_SHORTLIST=auto`) + Zero-sync **MTP HIP Graph** + optional Margin Gate (`NEFON_MTP_MARGIN`).
@@ -48,15 +48,19 @@ NEFON_MTP_SHORTLIST=auto ./nefon/build/nefon-serve \
 ## Verified Results (RX 7900 XTX, `Qwen4-35B-A3B-MACaQ-R-EXL3` BF16 PLE)
 
 - **32K BF16 KLD (`32,752` tokens)**: Mean KLD **`0.000991`**, P95 **`0.000488`**, Max **`0.7985`**, Top-1 **`99.737%`**, PPL **`1.06190`** (BF16 `1.06176`, ΔPPL `+0.000138`).
-- **Throughput (BF16 PLE in RAM, `RSS 51.35 GiB`, `vision=ON`, `VRAM 131K + Tier-2 2 GiB = 317K`)**:
+- **Throughput (BF16 PLE in RAM, `RSS 51.35 GiB`, `vision=ON`, `VRAM 131K + Tier-2 2 GiB = 317K`, `T=0.0`)**:
 
 | Workload | Input (Prefix Hit) | Prefill | Decode | MTP (`acc`, `m1`) | E2E |
 |---|---:|---:|---:|---|---:|
-| Short-128 | 44 (`hit=0`) | 75 ms | **166.4 tok/s** | `acc=1.50, m1=0` | 1.61 s |
-| 4.2K Cold | 4,221 (`hit=0`) | 1,163 ms | **143.6 tok/s** | `acc=1.54, m1=0` | 2.05 s |
-| 4.2K Warm | 4,221 (`hit=4,096`) | **115 ms** | **143.9 tok/s** | `acc=1.49, m1=0` | **1.00 s** |
-| 42.7K Cold | 42,689 (`hit=0`) | 13.49 s | **141.6 tok/s** | `acc=1.58, m1=0` | 14.40 s |
-| 42.7K Warm | 42,689 (`hit=40,960`) | **627 ms** | **156.2 tok/s** | `acc=1.76, m1=0` | **1.44 s** |
+| Short Math (`thinking=high`, 256 tok) | 66 (`hit=0`) | 85 ms | **238.5 tok/s** | `acc=2.11, m1=0` | 1.15 s |
+| Short Code (LRU Cache, 256 tok) | 42 (`hit=0`) | 75 ms | **220.6 tok/s** | `acc=1.93, m1=0` | 1.23 s |
+| Short Korean (256 tok) | 61 (`hit=0`) | 78 ms | **149.8 tok/s** | `acc=0.99, m1=40` | 1.78 s |
+| 4.2K Cold (128 tok) | 4,221 (`hit=0`) | 1,162 ms (3.63K t/s) | **185.5 tok/s** | `acc=1.91, m1=0` | 1.85 s |
+| 4.2K Warm (128 tok) | 4,221 (`hit=4,096`) | **115 ms** | **195.3 tok/s** | `acc=2.10, m1=0` | **0.77 s** |
+| 35.4K Cold (128 tok) | 35,412 (`hit=0`) | 11.08 s (3.20K t/s) | **180.7 tok/s** | `acc=2.02, m1=0` | 11.78 s |
+| 35.4K Warm (128 tok) | 35,412 (`hit=34,816`) | **272 ms** | **169.1 tok/s** | `acc=1.67, m1=0` | **1.03 s** |
+| 67.6K Cold (128 tok) | 67,646 (`hit=0`) | 22.24 s (3.04K t/s) | **131.5 tok/s** | `acc=1.17, m1=0` | 23.21 s |
+| 67.6K Warm (94 tok) | 67,646 (`hit=67,584`) | **146 ms** | **133.8 tok/s** | `acc=1.24, m1=0` | **0.85 s** |
 
 ---
 

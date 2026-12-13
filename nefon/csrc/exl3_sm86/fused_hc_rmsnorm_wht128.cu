@@ -398,6 +398,120 @@ void gr_up_m1_512cta_1sync_kernel(
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+template <int M_FIXED>
+__global__ __launch_bounds__(128)
+void gr_down_inject_batch_128t_kernel(
+    const half* __restrict__ normed_f16, // [M_FIXED, 8192]
+    const half* __restrict__ down_w,     // [256, 8192]
+    const half* __restrict__ inject_w,   // [4, 8192] or nullptr
+    half* __restrict__ t_out_f16,        // [M_FIXED, 256]
+    float* __restrict__ post_out_f32     // [M_FIXED, 4] or nullptr
+) {
+    constexpr int K = ModelConfig::HC_FLAT_DIM; // 8192
+    const int row  = blockIdx.x;  // 0..255 = down, 256..259 = inject
+    const int tid  = threadIdx.x; // 0..127
+    const int warp = tid >> 5;    // 0..3
+    const int lane = tid & 31;
+
+    const half* w_row = (row < 256)
+        ? (down_w + static_cast<size_t>(row) * K)
+        : (inject_w + static_cast<size_t>(row - 256) * K);
+
+    float acc[M_FIXED];
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) acc[m] = 0.0f;
+
+    // 8 coalesced 128-bit passes: 128 threads x 8 halfs = 1024 halfs/pass x 8 = 8192!
+    #pragma unroll
+    for (int pass = 0; pass < 8; ++pass) {
+        const int col = pass * 1024 + tid * 8;
+        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + col));
+        #pragma unroll
+        for (int m = 0; m < M_FIXED; ++m) {
+            const uint4 xv = __ldg(reinterpret_cast<const uint4*>(normed_f16 + static_cast<size_t>(m) * K + col));
+            acc[m] = dot2_f16_acc(wv.x, xv.x, acc[m]);
+            acc[m] = dot2_f16_acc(wv.y, xv.y, acc[m]);
+            acc[m] = dot2_f16_acc(wv.z, xv.z, acc[m]);
+            acc[m] = dot2_f16_acc(wv.w, xv.w, acc[m]);
+        }
+    }
+
+    __shared__ float s_red[M_FIXED][4];
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc[m] += __shfl_down_sync(0xFFFFFFFFu, acc[m], off);
+        if (lane == 0) s_red[m][warp] = acc[m];
+    }
+    __syncthreads();
+
+    if (tid < M_FIXED) {
+        const int m = tid;
+        const float scaled = (s_red[m][0] + s_red[m][1] + s_red[m][2] + s_red[m][3]) * 0.25f;
+        if (row < 256) {
+            t_out_f16[m * 256 + row] = __float2half(scaled / (1.0f + __expf(-scaled)));
+        } else if (post_out_f32 != nullptr) {
+            post_out_f32[m * 4 + (row - 256)] = 2.0f / (1.0f + __expf(-scaled));
+        }
+    }
+}
+
+template <int M_FIXED>
+__global__ __launch_bounds__(256)
+void gr_up_batch_512cta_1sync_kernel(
+    const half* __restrict__ t_f16,      // [M_FIXED, 256]
+    const half* __restrict__ up_w,       // [4, 2048, 256]
+    const float* __restrict__ normed_f32,// [M_FIXED, 4, 2048]
+    half* __restrict__ mixed_f16         // [M_FIXED, 2048]
+) {
+    constexpr int D = ModelConfig::HIDDEN_SIZE; // 2048
+    constexpr int R = ModelConfig::HC_RANK;     // 256
+
+    const int d_base = blockIdx.x * 4;
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int d_loc  = warp >> 1; // 0..3
+    const int h_pair = warp & 1;  // 0 -> streams 0,1; 1 -> streams 2,3
+    const int d      = d_base + d_loc;
+    const int r0     = lane * 8;
+
+    const uint4 wv0 = __ldg(reinterpret_cast<const uint4*>(up_w + (static_cast<size_t>(h_pair * 2 + 0) * D + d) * R + r0));
+    const uint4 wv1 = __ldg(reinterpret_cast<const uint4*>(up_w + (static_cast<size_t>(h_pair * 2 + 1) * D + d) * R + r0));
+
+    __shared__ float s_gate[M_FIXED][4][4];
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) {
+        const uint4 tv = __ldg(reinterpret_cast<const uint4*>(t_f16 + static_cast<size_t>(m) * R + r0));
+        float g0 = dot2_f16_acc(wv0.w, tv.w, dot2_f16_acc(wv0.z, tv.z, dot2_f16_acc(wv0.y, tv.y, dot2_f16_acc(wv0.x, tv.x, 0.0f))));
+        float g1 = dot2_f16_acc(wv1.w, tv.w, dot2_f16_acc(wv1.z, tv.z, dot2_f16_acc(wv1.y, tv.y, dot2_f16_acc(wv1.x, tv.x, 0.0f))));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            g0 += __shfl_down_sync(0xFFFFFFFFu, g0, off);
+            g1 += __shfl_down_sync(0xFFFFFFFFu, g1, off);
+        }
+        if (lane == 0) {
+            s_gate[m][d_loc][h_pair * 2 + 0] = 1.0f / (1.0f + __expf(-g0));
+            s_gate[m][d_loc][h_pair * 2 + 1] = 1.0f / (1.0f + __expf(-g1));
+        }
+    }
+    __syncthreads();
+
+    if (tid < M_FIXED * 4) {
+        const int m  = tid >> 2;
+        const int dl = tid & 3;
+        const int dc = d_base + dl;
+        const float* nf = normed_f32 + static_cast<size_t>(m) * (4 * D) + dc;
+        float mix = s_gate[m][dl][0] * __ldg(nf + 0 * D)
+                  + s_gate[m][dl][1] * __ldg(nf + 1 * D)
+                  + s_gate[m][dl][2] * __ldg(nf + 2 * D)
+                  + s_gate[m][dl][3] * __ldg(nf + 3 * D);
+        mixed_f16[static_cast<size_t>(m) * D + dc] = __float2half(mix * 0.25f);
+    }
+}
+#endif
+
 // Tensor Core MMA m16n8k16_f32_f16 gr_down + inject for M in [2, 8] (exact FP32 accum, 0 loop barriers!)
 template <int M_FIXED, int K_SPLITS>
 __global__ __launch_bounds__(128)
@@ -742,6 +856,24 @@ void launch_gated_residual_mix(
         gr_up_m1_512cta_1sync_kernel<<<ModelConfig::HIDDEN_SIZE / 4, 256, 0, stream>>>(
             t_f16, gr.up, normed_f32, out_mixed_f16);
     } else if (M <= 8) {
+#if defined(__HIP_PLATFORM_AMD__)
+        const int down_rows = gr.has_inject ? (ModelConfig::HC_RANK + 4) : ModelConfig::HC_RANK;
+        auto dispatch_hip = [&]<int MF>() {
+            gr_down_inject_batch_128t_kernel<MF><<<down_rows, 128, 0, stream>>>(
+                normed_f16, gr.down, gr.inject, t_f16, out_post_f32);
+            gr_up_batch_512cta_1sync_kernel<MF><<<ModelConfig::HIDDEN_SIZE / 4, 256, 0, stream>>>(
+                t_f16, gr.up, normed_f32, out_mixed_f16);
+        };
+        switch (M) {
+            case 2: dispatch_hip.template operator()<2>(); break;
+            case 3: dispatch_hip.template operator()<3>(); break;
+            case 4: dispatch_hip.template operator()<4>(); break;
+            case 5: dispatch_hip.template operator()<5>(); break;
+            case 6: dispatch_hip.template operator()<6>(); break;
+            case 7: dispatch_hip.template operator()<7>(); break;
+            default: dispatch_hip.template operator()<8>(); break;
+        }
+#else
         // Tensor Core MMA m16n8k16_f32_f16 decode/verify path (exact FP32 accum, 0 loop barriers!)
         constexpr int K_SPLITS = 32;
         const int down_tiles = gr.has_inject ? 17 : 16;
@@ -764,6 +896,7 @@ void launch_gated_residual_mix(
             case 7: dispatch_m.template operator()<7>(); break;
             default: dispatch_m.template operator()<8>(); break;
         }
+#endif
     } else {
         // Step 2 (Prefill): FP32-accum down/inject (K=8192 precision!) + 142-TFLOPS FP16-accum up (K=256) + uint4 vec8 sigmoid-mean!
         cublasSetStream(cublas, stream);

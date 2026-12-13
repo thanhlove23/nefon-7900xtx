@@ -7,7 +7,7 @@
 ## 주요 변경점 (`v0.4.0-macaq-opt`)
 
 - **AMD HIP (`gfx1100`) 혼합 비트 `mul1` EXL3 (4/5/6/8-bit) 최적화**:
-  - Routed MoE 디코드·프리필 컴파일 타임 비트 특화 (`4/5/6-bit`), 8-bit 다중 출력 융합 `K_GRID=1` WMMA+WHT+svh, Dense FP16 QSA Indexer, `M=1` 듀얼 스트림 디코드
+  - Routed MoE 디코드·프리필 컴파일 타임 비트 특화 (`4/5/6-bit`), `M=2..4` 검증 전용 제로-셔플 RDNA3 `fdot2` 레지스터 재사용 커널(Routed MoE + Dense EXL3 + 병합 `uint4` Gated Residual), 8-bit 다중 출력 융합 `K_GRID=1` WMMA+WHT+svh, Dense FP16 QSA Indexer, `M=1` 듀얼 스트림 디코드
 - **무손실 BF16 N-gram PLE & 비전 타워**:
   - 표준 Qwen4 BF16 PLE 샤드(RAM 상주 또는 `--mmap-ngram` SSD 스트리밍) 네이티브 지원
   - CPU OpenMP 비전 타워(`BF16`/`F16`/`F32`) 로드 지원 + 모델 로딩 직후 `POSIX_FADV_DONTNEED`로 OS 페이지 캐시 자동 정리
@@ -55,10 +55,14 @@ NEFON_MTP_SHORTLIST=auto ./nefon/build/nefon-serve \
 
 | 워크로드 | 입력 (캐시 히트) | 프리필 | 디코드 | MTP (`acc`, `m1`) | E2E |
 |---|---:|---:|---:|---|---:|
-| Short-128 | 44 (`hit=0`) | 75 ms | **166.4 tok/s** | `acc=1.50, m1=0` | 1.61 s |
-| 4.2K Cold | 4,221 (`hit=0`) | 1,163 ms | **143.6 tok/s** | `acc=1.54, m1=0` | 2.05 s |
-| 4.2K Warm | 4,221 (`hit=4,096`) | **115 ms** | **143.9 tok/s** | `acc=1.49, m1=0` | **1.00 s** |
-| 42.7K Cold | 42,689 (`hit=0`) | 13.49 s | **141.6 tok/s** | `acc=1.58, m1=0` | 14.40 s |
-| 42.7K Warm | 42,689 (`hit=40,960`) | **627 ms** | **156.2 tok/s** | `acc=1.76, m1=0` | **1.44 s** |
+| Short 수학 (`thinking=high`, 256 tok) | 66 (`hit=0`) | 85 ms | **238.5 tok/s** | `acc=2.11, m1=0` | 1.15 s |
+| Short 코드 (LRU Cache, 256 tok) | 42 (`hit=0`) | 75 ms | **220.6 tok/s** | `acc=1.93, m1=0` | 1.23 s |
+| Short 한국어 (256 tok) | 61 (`hit=0`) | 78 ms | **149.8 tok/s** | `acc=0.99, m1=40` | 1.78 s |
+| 4.2K Cold (128 tok) | 4,221 (`hit=0`) | 1,162 ms (3.63K t/s) | **185.5 tok/s** | `acc=1.91, m1=0` | 1.85 s |
+| 4.2K Warm (128 tok) | 4,221 (`hit=4,096`) | **115 ms** | **195.3 tok/s** | `acc=2.10, m1=0` | **0.77 s** |
+| 35.4K Cold (128 tok) | 35,412 (`hit=0`) | 11.08 s (3.20K t/s) | **180.7 tok/s** | `acc=2.02, m1=0` | 11.78 s |
+| 35.4K Warm (128 tok) | 35,412 (`hit=34,816`) | **272 ms** | **169.1 tok/s** | `acc=1.67, m1=0` | **1.03 s** |
+| 67.6K Cold (128 tok) | 67,646 (`hit=0`) | 22.24 s (3.04K t/s) | **131.5 tok/s** | `acc=1.17, m1=0` | 23.21 s |
+| 67.6K Warm (94 tok) | 67,646 (`hit=67,584`) | **146 ms** | **133.8 tok/s** | `acc=1.24, m1=0` | **0.85 s** |
 
 *(이전 v0.3.0 기반 코드는 `v0.3.0-legacy` 브랜치에 보관되어 있습니다.)*
