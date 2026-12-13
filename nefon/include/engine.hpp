@@ -323,6 +323,8 @@ private:
     float*         d_mtp_streams_b_ = nullptr; // [1, 4, 2048] FP32 MTP chain buffer B
     float*         d_mtp_logits_    = nullptr; // [1, 248320] FP32 MTP draft logits
     std::vector<uint8_t> mtp_is_ko_tok_;       // [VOCAB_SIZE] 1 if token contains Hangul UTF-8
+    std::vector<int32_t> mtp_ko_static_blocks_;// unique 128-tok blocks (>=256) containing Hangul tokens
+    bool           mtp_ko_force_248k_ = false; // NEFON_MTP_KO_248K=1 -> legacy full 248K on Korean ctx
     int64_t*       d_spec_draft_    = nullptr; // [8] draft token IDs on GPU
     int64_t*       d_spec_emitted_  = nullptr; // [8] emitted token IDs on GPU
     int32_t*       d_spec_acc_      = nullptr; // [1] accepted draft count on GPU
@@ -372,8 +374,8 @@ private:
     };
     MtpDraftPacket* h_mtp_pkt_ = nullptr;
     MtpDraftPacket* d_mtp_pkt_ = nullptr;
-    cudaGraphExec_t graph_mtp_exec_[6][2][2] = {}; // [draft_k in 1..5][is_sparse][use_shortlist]
-    void capture_mtp_graph(int draft_k, int is_sparse, int use_sl);
+    cudaGraphExec_t graph_mtp_exec_[6][2][3] = {}; // [draft_k in 1..5][is_sparse][sl_mode: 0=248K, 1=sl768, 2=sl1536]
+    void capture_mtp_graph(int draft_k, int is_sparse, int sl_mode);
 
     int32_t* d_mtp_shortlist_blocks_ = nullptr; // up to 1940 128-row blocks
     float*   d_mtp_margin_out_       = nullptr; // scalar top1 - top2 margin

@@ -892,8 +892,8 @@ void OpenAiHttpServer::run() {
                                  static_cast<int>(prompt_ids.size()) + max_tokens + 16);
                 const int restored = engine_.prefill_with_prefix_cache(
                     prompt_ids.data(), static_cast<int>(prompt_ids.size()),
-                    /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
-                    /*use_prefix_cache=*/!has_visuals,
+                    /*compute_logits=*/true, /*save_imprints=*/true,
+                    /*use_prefix_cache=*/true,
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
                 vguard.clear();
 
@@ -1130,8 +1130,8 @@ void OpenAiHttpServer::run() {
                                      static_cast<int>(pids.size()) + max_tokens + 16);
                     const int restored = engine_.prefill_with_prefix_cache(
                         pids.data(), static_cast<int>(pids.size()),
-                        /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
-                        /*use_prefix_cache=*/!has_visuals_stream,
+                        /*compute_logits=*/true, /*save_imprints=*/true,
+                        /*use_prefix_cache=*/true,
                         static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
                     vguard.clear();
                     t_prefill = std::chrono::steady_clock::now();
@@ -1523,8 +1523,8 @@ void OpenAiHttpServer::run() {
                                  static_cast<int>(prompt_ids.size()) + max_tokens + 16);
                 const int restored = engine_.prefill_with_prefix_cache(
                     prompt_ids.data(), static_cast<int>(prompt_ids.size()),
-                    /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
-                    /*use_prefix_cache=*/!has_visuals,
+                    /*compute_logits=*/true, /*save_imprints=*/true,
+                    /*use_prefix_cache=*/true,
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
                 vguard.clear();
 
@@ -1765,8 +1765,8 @@ void OpenAiHttpServer::run() {
                                      static_cast<int>(pids.size()) + max_tokens + 16);
                     const int restored = engine_.prefill_with_prefix_cache(
                         pids.data(), static_cast<int>(pids.size()),
-                        /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
-                        /*use_prefix_cache=*/!has_visuals_stream,
+                        /*compute_logits=*/true, /*save_imprints=*/true,
+                        /*use_prefix_cache=*/true,
                         static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
                     vguard.clear();
                     auto t_prefill = std::chrono::steady_clock::now();

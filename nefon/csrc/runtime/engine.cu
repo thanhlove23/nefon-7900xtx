@@ -1176,9 +1176,19 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
             mtp_margin_threshold_ = std::max(0.0f, std::strtof(mg, nullptr));
         }
         if (mtp_shortlist_enabled_ && weights_.mtp.loaded) {
-            // Auto-index Hangul tokens from tiktoken.model (<15ms): when Korean is active,
-            // MTP automatically uses full 248K vocab HIP Graph (100% of 6,807 Hangul tokens).
+            // Auto-index Hangul tokens & their 128-tok EXL3 blocks from tiktoken.model (<15ms).
+            // Default: include all Hangul blocks in the Korean-ctx shortlist (1,206/1,940 blocks = -37.8% LM head)
+            // while keeping English/code at 256 static blocks. Set NEFON_MTP_KO_248K=1 to force full 248K on Korean.
+            const char* ko248 = std::getenv("NEFON_MTP_KO_248K");
+            mtp_ko_force_248k_ = (ko248 != nullptr && std::strcmp(ko248, "1") == 0);
+            int ko_max_blks = 0;
+            if (const char* kmb = std::getenv("NEFON_MTP_KO_MAX_BLKS")) {
+                ko_max_blks = std::max(0, std::atoi(kmb));
+            }
             mtp_is_ko_tok_.assign(ModelConfig::VOCAB_SIZE, 0);
+            mtp_ko_static_blocks_.clear();
+            constexpr int MAX_BLKS = (ModelConfig::VOCAB_SIZE + 127) / 128;
+            uint8_t ko_blk_seen[MAX_BLKS] = {};
             size_t ko_tok_cnt = 0;
             if (std::FILE* tf = std::fopen((model_dir + "/tiktoken.model").c_str(), "rb")) {
                 auto b64val = [](unsigned char c) -> int {
@@ -1213,6 +1223,8 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                         if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
                             if ((b0 == 0xEA && b1 >= 0xB0) || b0 == 0xEB || b0 == 0xEC || (b0 == 0xED && b1 <= 0x9E)) {
                                 mtp_is_ko_tok_[tid] = 1;
+                                const int blk = tid >> 7;
+                                if (blk >= 256 && blk < MAX_BLKS) ko_blk_seen[blk] = 1;
                                 ++ko_tok_cnt;
                                 break;
                             }
@@ -1221,8 +1233,14 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                 }
                 std::fclose(tf);
             }
-            std::fprintf(stderr, "[MTP shortlist] enabled (EXL3-blocks128): static=32768+special ko_full248k_auto=%zu_toks recent_window=4096 margin=%.2f\n",
-                         ko_tok_cnt, mtp_margin_threshold_);
+            for (int b = 256; b < MAX_BLKS; ++b) {
+                if (ko_blk_seen[b]) {
+                    if (ko_max_blks > 0 && static_cast<int>(mtp_ko_static_blocks_.size()) >= ko_max_blks) break;
+                    mtp_ko_static_blocks_.push_back(b);
+                }
+            }
+            std::fprintf(stderr, "[MTP shortlist] enabled (EXL3-blocks128): static=32768+special ko_mode=%s ko_toks=%zu ko_blks=%zu recent_window=4096 margin=%.2f\n",
+                         mtp_ko_force_248k_ ? "full248k" : "shortlist", ko_tok_cnt, mtp_ko_static_blocks_.size(), mtp_margin_threshold_);
         }
     }
     d_spec_draft_    = sb.alloc_typed<int64_t>(8);
@@ -1327,7 +1345,7 @@ void HyperFoldEngine::destroy_m1_graphs() {
             graph_dfly2_exec_[k] = nullptr;
         }
         for (int sp = 0; sp < 2; ++sp) {
-            for (int sl = 0; sl < 2; ++sl) {
+            for (int sl = 0; sl < 3; ++sl) {
                 if (graph_mtp_exec_[k][sp][sl]) {
                     cudaGraphExecDestroy(graph_mtp_exec_[k][sp][sl]);
                     graph_mtp_exec_[k][sp][sl] = nullptr;
@@ -2573,14 +2591,29 @@ int HyperFoldEngine::prefill_with_prefix_cache(
 ) {
     if (!initialized_ || M <= 0) return 0;
 
+    // Detect multimodal visual override: any pure-text prefix strictly before the first
+    // image/video pad token has 1:1 standard 1D RoPE and zero visual embeddings, so it can
+    // safely hit and capture in PrefixRingCache while leaving `visual_override_cursor_` at 0.
+    // Tokens at/after `first_vis_pos` are never captured into PrefixRing, never resumed, and
+    // never compressed by PHOTON so distinct images can never collide on shared pad token IDs.
+    const bool has_visuals = host_dma_.has_visual_embedding_override();
+    int first_vis_pos = M;
+    if (has_visuals) {
+        const int64_t img_pad = host_dma_.visual_image_pad_id();
+        const int64_t vid_pad = host_dma_.visual_video_pad_id();
+        for (int i = 0; i < M; ++i) {
+            if (tokens[i] == img_pad || tokens[i] == vid_pad) {
+                first_vis_pos = i;
+                break;
+            }
+        }
+    }
+
     // Mode B compaction breaks the token<->KV position mapping, so nothing is resumable there.
     // A guest request must leave the stashed session untouched, so it neither resumes nor checkpoints.
     // With Tier-2 spillover the prefix a resume rolls back to may sit outside VRAM, and a guest
     // packs KV pages out of VRAM: neither path has been exercised there, so both stay off.
-    // When `use_prefix_cache` is false (multimodal visual requests), skip both ring cache AND
-    // session resume/checkpointing so visual embeddings never collide with cached text KV and
-    // always consume `visual_override_cursor_` strictly from token 0.
-    const bool resumable = use_prefix_cache && !cfg_.photon_mode_b && !guest_ && !tier2_kv_.enabled && cfg_.session_resume;
+    const bool resumable = use_prefix_cache && !has_visuals && !cfg_.photon_mode_b && !guest_ && !tier2_kv_.enabled && cfg_.session_resume;
 
     // Two things can stand in for a re-prefill: a recurrent checkpoint of the live
     // session (no DMA) and a ring leaf (host -> GPU). Take the one that reaches deeper.
@@ -2589,8 +2622,9 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     const int resume_len = resumable ? session_resume_len(tokens, M) : 0;
     Hash128 hit_hash{};
     int ring_len = 0;
-    if (use_prefix_cache && prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS && resume_len < M - 1) {
-        ring_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash);
+    const int ring_lookup_len = has_visuals ? std::min(M, first_vis_pos + 1) : M;
+    if (use_prefix_cache && prefix_ring_.enabled() && ring_lookup_len > PrefixRingCache::BLOCK_TOKENS && resume_len < ring_lookup_len - 1) {
+        ring_len = prefix_ring_.lookup_longest_prefix(tokens, ring_lookup_len, hit_hash);
     }
     const bool use_ring = use_prefix_cache && (ring_len > resume_len);
 
@@ -2666,13 +2700,14 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     constexpr int kProbeWindow = 256;
 
     // Exact 1x prefill of [from, to) in 2,048-token chunks, capturing ring boundaries along the way.
+    const int capture_limit = has_visuals ? std::min(M - 1, first_vis_pos) : (M - 1);
     auto exact_range = [&](int from, int to, bool logits, bool pin_boundaries = false) {
         int pos = from;
         while (pos < to) {
             const int next_boundary = ((pos / PrefixRingCache::BLOCK_TOKENS) + 1) * PrefixRingCache::BLOCK_TOKENS;
-            const int end_pos = std::min(to, (ring_capture && next_boundary < M) ? next_boundary : to);
+            const int end_pos = std::min(to, (ring_capture && next_boundary <= capture_limit) ? next_boundary : to);
             const bool computes_logits = logits && end_pos == M;
-            if (computes_logits && lazy_active_ && (end_pos - pos) > 4) {
+            if (computes_logits && !has_visuals && lazy_active_ && (end_pos - pos) > 4) {
                 // PHOTON-DSA / v4: Multi-turn incremental exact-segment upgrade BEFORE running the new turn's tokens!
                 static const bool dsa_turn_on = (std::getenv("HF_PHOTON_DSA") != nullptr && std::atoi(std::getenv("HF_PHOTON_DSA")) != 0);
                 static const bool v4_turn_on  = (std::getenv("HF_PHOTON_V4") != nullptr && std::atoi(std::getenv("HF_PHOTON_V4")) != 0);
@@ -2792,7 +2827,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
             } else {
                 forward_tokens(tokens + pos, end_pos - pos, computes_logits, nullptr);
             }
-            if (ring_capture && end_pos == next_boundary && end_pos < M) {
+            if (ring_capture && end_pos == next_boundary && end_pos <= capture_limit) {
                 Hash128 parent_h = cur_hash;
                 cur_hash = blake3_128_chain(parent_h, tokens + (end_pos - PrefixRingCache::BLOCK_TOKENS),
                                             PrefixRingCache::BLOCK_TOKENS);
@@ -2821,14 +2856,14 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     // System/tools prefix: ALWAYS exact 1x when PHOTON is loaded (even without --session-resume
     // or on guest requests!), so PHOTON never blurs tool schemas. Boundaries inside pinned_prefix
     // are pinned in PrefixRing, and checkpointed when resumable.
-    if (pinned_prefix > pos && pinned_prefix < M &&
+    if (pinned_prefix > pos && pinned_prefix < M && (!has_visuals || pinned_prefix <= first_vis_pos) &&
         (resumable || (use_prefix_cache && photon_.loaded && !cfg_.photon_mode_b))) {
         exact_range(pos, pinned_prefix, false, /*pin_boundaries=*/true);
         if (resumable) save_checkpoint(ckpt_sys_, pinned_prefix);
         pos = pinned_prefix;
     }
 
-    if (use_prefix_cache && photon_.loaded && (M - pos) >= cfg_.photon_threshold) {
+    if (use_prefix_cache && !has_visuals && photon_.loaded && (M - pos) >= cfg_.photon_threshold) {
         // PHOTON tiling assumes a 4-token-aligned start; resume/pin points are arbitrary.
         const int aligned = (pos + 7) & ~7;
         if (aligned > pos) {
@@ -4746,9 +4781,9 @@ void HyperFoldEngine::commit_speculative(const int64_t* verify_tokens, int num_a
     }
 }
 
-void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse, int use_sl) {
-    if (draft_k < 1 || draft_k > 5) return;
-    if (graph_mtp_exec_[draft_k][is_sparse][use_sl] != nullptr) return;
+void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse, int sl_mode) {
+    if (draft_k < 1 || draft_k > 5 || sl_mode < 0 || sl_mode > 2) return;
+    if (graph_mtp_exec_[draft_k][is_sparse][sl_mode] != nullptr) return;
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
     cudaGraph_t graph = nullptr;
     HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
@@ -4758,8 +4793,8 @@ void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse, int use_sl) 
     float* alt_streams  = d_mtp_streams_b_;
     SamplingParams draft_greedy{};
     draft_greedy.temperature = 0.0f;
-    constexpr int MAX_SL_GRID = 768; // covers 256 static + special + up to ~511 unique recent blocks
-    const bool sl_on = (use_sl != 0);
+    const bool sl_on = (sl_mode != 0);
+    const int sl_grid = (sl_mode == 2) ? 1536 : 768;
 
     for (int k = 0; k < draft_k; ++k) {
         const int64_t* tok_ptr = (k == 0) ? &d_mtp_pkt_->pending_token : (d_spec_draft_ + (k - 1));
@@ -4770,7 +4805,7 @@ void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse, int use_sl) 
             &d_mtp_pkt_->pos[k], (is_sparse != 0),
             sl_on ? d_mtp_shortlist_blocks_ : nullptr,
             sl_on ? &d_mtp_pkt_->num_sl_blocks : nullptr,
-            sl_on ? MAX_SL_GRID : 0);
+            sl_on ? sl_grid : 0);
         if (sl_on) {
             launch_mtp_argmax_blocks128_margin(
                 d_mtp_logits_, d_mtp_shortlist_blocks_, 0,
@@ -4784,7 +4819,7 @@ void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse, int use_sl) 
     }
 
     HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
-    HF_CUDA_CHECK(cudaGraphInstantiate(&graph_mtp_exec_[draft_k][is_sparse][use_sl], graph, nullptr, nullptr, 0));
+    HF_CUDA_CHECK(cudaGraphInstantiate(&graph_mtp_exec_[draft_k][is_sparse][sl_mode], graph, nullptr, nullptr, 0));
     HF_CUDA_CHECK(cudaGraphDestroy(graph));
     last_step_had_overhead_ = true;
 }
@@ -4829,7 +4864,8 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
             }
         }
     }
-    const bool use_sl_now = mtp_shortlist_enabled_ && !has_ko_ctx && (d_mtp_shortlist_blocks_ != nullptr);
+    bool use_sl_now = mtp_shortlist_enabled_ && (d_mtp_shortlist_blocks_ != nullptr) &&
+                      (!has_ko_ctx || (!mtp_ko_force_248k_ && !mtp_ko_static_blocks_.empty()));
     int num_sl_blocks = 0;
     if (use_sl_now) {
         constexpr int MAX_BLKS = (ModelConfig::VOCAB_SIZE + 127) / 128; // 1940
@@ -4842,6 +4878,9 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
             }
         };
         for (int b = 0; b < 256; ++b) add_blk(b); // top-32K BPE
+        if (has_ko_ctx) {
+            for (int32_t b : mtp_ko_static_blocks_) add_blk(b); // Hangul 128-tok blocks
+        }
         add_blk(static_cast<int>(ModelConfig::PLE_EOS_TOKEN_ID >> 7));
         add_blk(static_cast<int>(pending_token >> 7));
         const size_t hist_n = recent_tokens_.size();
@@ -4854,18 +4893,23 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
         for (size_t i = sp_start; i < sp_n; ++i) {
             add_blk(static_cast<int>(session_prompt_[i] >> 7));
         }
-        HF_CUDA_CHECK(cudaMemcpyAsync(
-            d_mtp_shortlist_blocks_, h_blks,
-            static_cast<size_t>(num_sl_blocks) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, stream_compute_));
+        if (num_sl_blocks > 1536) {
+            // Very dense dynamic vocabulary: fall back to full 248K HIP graph cleanly.
+            use_sl_now = false;
+            num_sl_blocks = 0;
+        } else {
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_mtp_shortlist_blocks_, h_blks,
+                static_cast<size_t>(num_sl_blocks) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, stream_compute_));
+        }
     }
 
     int actual_draft_k = 0;
-    const int sl_idx = use_sl_now ? 1 : 0;
+    const int sl_idx = !use_sl_now ? 0 : ((num_sl_blocks <= 768) ? 1 : 2);
     const bool use_mtp_graph = use_m1_cuda_graph_ && (mtp_margin_threshold_ == 0.0f) &&
                                (draft_k >= 1 && draft_k <= 5) &&
-                               (mtp_base_pos + draft_k <= mtp_kv_.max_tokens) &&
-                               (!use_sl_now || num_sl_blocks <= 768);
+                               (mtp_base_pos + draft_k <= mtp_kv_.max_tokens);
     if (use_mtp_graph) {
         const int is_sparse = ((mtp_base_pos + draft_k - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
         if (graph_mtp_exec_[draft_k][is_sparse][sl_idx] == nullptr) {
