@@ -126,6 +126,8 @@ public:
     bool has_visual_embedding_override() const { return !visual_override_rows_.empty(); }
     int64_t visual_image_pad_id() const { return visual_override_image_pad_id_; }
     int64_t visual_video_pad_id() const { return visual_override_video_pad_id_; }
+    const std::vector<float>& visual_override_rows() const { return visual_override_rows_; }
+    void advance_visual_override_cursor(size_t n_pads) { visual_override_cursor_ += n_pads; }
 
     // Raw table accessors for zero-repack loader
     int16_t* ngram_table_ptr() { return static_cast<int16_t*>(ngram_region_.ptr); }

@@ -379,6 +379,67 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
             att.kind = kind;
             att.source = source;
 
+            // LRU cache for immutable data: URI attachments so repeated turns carrying the
+            // same conversation-history image skip CPU decode + ViT forward (11-25s -> ~0ms).
+            struct VisualEmbedCacheEntry {
+                Hash128 key_hash;
+                size_t src_len = 0;
+                VisualKind kind = VisualKind::Image;
+                int64_t max_px = 0;
+                int64_t min_px = 0;
+                double vid_fps = 0.0;
+                int vid_side = 0;
+                VisualGrid grid;
+                std::vector<float> rows;
+                std::string placeholder;
+            };
+            static std::mutex s_vis_cache_mtx;
+            static std::vector<VisualEmbedCacheEntry> s_vis_cache; // MRU at back, cap 32
+
+            const bool cacheable_src = (source.rfind("data:", 0) == 0);
+            Hash128 src_hash{};
+            if (cacheable_src) {
+                const size_t full_i64 = source.size() / sizeof(int64_t);
+                if (full_i64 > 0) {
+                    src_hash = blake3_128_chain(src_hash, reinterpret_cast<const int64_t*>(source.data()),
+                                                static_cast<int>(full_i64));
+                }
+                const size_t rem = source.size() % sizeof(int64_t);
+                if (rem > 0) {
+                    int64_t tail = 0;
+                    std::memcpy(&tail, source.data() + full_i64 * sizeof(int64_t), rem);
+                    src_hash = blake3_128_chain(src_hash, &tail, 1);
+                }
+                bool hit = false;
+                VisualGrid cached_grid;
+                std::vector<float> cached_rows;
+                std::string cached_placeholder;
+                {
+                    std::lock_guard<std::mutex> lk(s_vis_cache_mtx);
+                    for (auto it = s_vis_cache.begin(); it != s_vis_cache.end(); ++it) {
+                        if (it->key_hash == src_hash && it->src_len == source.size() && it->kind == kind &&
+                            it->max_px == cfg_.vision_max_pixels && it->min_px == cfg_.vision_min_pixels &&
+                            it->vid_fps == cfg_.vision_video_fps && it->vid_side == cfg_.vision_video_side) {
+                            cached_grid = it->grid;
+                            cached_rows = it->rows;
+                            cached_placeholder = it->placeholder;
+                            // Move to MRU back
+                            auto entry = std::move(*it);
+                            s_vis_cache.erase(it);
+                            s_vis_cache.push_back(std::move(entry));
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+                if (hit) {
+                    out_grids.push_back(cached_grid);
+                    out_rows.insert(out_rows.end(), cached_rows.begin(), cached_rows.end());
+                    part = {{"type", "nefon_visual_placeholder"}, {"text", cached_placeholder}};
+                    continue;
+                }
+            }
+
             // NEFON_VISION_DEBUG=1: per-attachment breakdown of the visual time.
             const bool vdbg = std::getenv("NEFON_VISION_DEBUG") != nullptr;
             const auto td0 = std::chrono::steady_clock::now();
@@ -401,13 +462,11 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
                              std::chrono::duration<double, std::milli>(td2 - td1).count(),
                              static_cast<int>(clip.frames.size()), pp.width, pp.height);
             }
-            {
-                VisualGrid g;
-                g.groups = (kind == VisualKind::Image) ? 1 : pp.temporal_patches;
-                g.height = pp.height / (pcfg.patch_size * pcfg.merge_size);
-                g.width = pp.width / (pcfg.patch_size * pcfg.merge_size);
-                out_grids.push_back(g);
-            }
+            VisualGrid g;
+            g.groups = (kind == VisualKind::Image) ? 1 : pp.temporal_patches;
+            g.height = pp.height / (pcfg.patch_size * pcfg.merge_size);
+            g.width = pp.width / (pcfg.patch_size * pcfg.merge_size);
+            out_grids.push_back(g);
             auto rows = vision_->embed(pp);
 
             // Sanity: rows must equal pads * HIDDEN before we splice them in.
@@ -422,7 +481,26 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
             // Replace the block with an explicit visual placeholder marker so
             // the chat encoder tokenizes ONLY vision control tokens as special
             // while keeping adjacent user text safe (allow_special=false).
-            part = {{"type", "nefon_visual_placeholder"}, {"text", build_visual_placeholder(att, plan)}};
+            const std::string placeholder_text = build_visual_placeholder(att, plan);
+            if (cacheable_src) {
+                std::lock_guard<std::mutex> lk(s_vis_cache_mtx);
+                if (s_vis_cache.size() >= 32) {
+                    s_vis_cache.erase(s_vis_cache.begin());
+                }
+                VisualEmbedCacheEntry entry;
+                entry.key_hash = src_hash;
+                entry.src_len = source.size();
+                entry.kind = kind;
+                entry.max_px = cfg_.vision_max_pixels;
+                entry.min_px = cfg_.vision_min_pixels;
+                entry.vid_fps = cfg_.vision_video_fps;
+                entry.vid_side = cfg_.vision_video_side;
+                entry.grid = g;
+                entry.rows = std::move(rows);
+                entry.placeholder = placeholder_text;
+                s_vis_cache.push_back(std::move(entry));
+            }
+            part = {{"type", "nefon_visual_placeholder"}, {"text", placeholder_text}};
         }
     }
     return any;

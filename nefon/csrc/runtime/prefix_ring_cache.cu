@@ -832,7 +832,12 @@ int PrefixRingCache::alloc_state_slot_locked(const Hash128& preferred_parent, bo
     return victim;
 }
 
-int PrefixRingCache::lookup_longest_prefix(const int64_t* tokens, int total_len, Hash128& out_hash) const {
+int PrefixRingCache::lookup_longest_prefix(
+    const int64_t* tokens,
+    int total_len,
+    Hash128& out_hash,
+    const std::vector<Hash128>* block_extra_hash
+) const {
     if (!enabled_ || total_len <= BLOCK_TOKENS) return 0;
 
     Hash128 h{};
@@ -848,6 +853,15 @@ int PrefixRingCache::lookup_longest_prefix(const int64_t* tokens, int total_len,
 
     for (int off = 0; off < max_prefix; off += BLOCK_TOKENS) {
         h = blake3_128_chain(h, tokens + off, BLOCK_TOKENS);
+        const size_t blk_idx = static_cast<size_t>(off / BLOCK_TOKENS);
+        if (block_extra_hash != nullptr && blk_idx < block_extra_hash->size() &&
+            !(*block_extra_hash)[blk_idx].is_zero()) {
+            const int64_t extra[2] = {
+                static_cast<int64_t>((*block_extra_hash)[blk_idx].hi),
+                static_cast<int64_t>((*block_extra_hash)[blk_idx].lo)
+            };
+            h = blake3_128_chain(h, extra, 2);
+        }
         const int cur_prefix = off + BLOCK_TOKENS;
 
         bool kv_ok = false;

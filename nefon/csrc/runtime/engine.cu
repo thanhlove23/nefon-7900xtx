@@ -2591,20 +2591,33 @@ int HyperFoldEngine::prefill_with_prefix_cache(
 ) {
     if (!initialized_ || M <= 0) return 0;
 
-    // Detect multimodal visual override: any pure-text prefix strictly before the first
-    // image/video pad token has 1:1 standard 1D RoPE and zero visual embeddings, so it can
-    // safely hit and capture in PrefixRingCache while leaving `visual_override_cursor_` at 0.
-    // Tokens at/after `first_vis_pos` are never captured into PrefixRing, never resumed, and
-    // never compressed by PHOTON so distinct images can never collide on shared pad token IDs.
+    // Multimodal visual override: mix per-block visual embedding hashes into the PrefixRing
+    // Blake3 chain so BOTH pre-image text AND post-image turns hit PrefixRing with zero
+    // cross-image collision. On restore, advance `visual_override_cursor_` past any visual
+    // pads inside [0..restored) so chunked prefill consumes remaining visual rows in sync.
     const bool has_visuals = host_dma_.has_visual_embedding_override();
     int first_vis_pos = M;
+    std::vector<Hash128> vis_blk_hash;
     if (has_visuals) {
         const int64_t img_pad = host_dma_.visual_image_pad_id();
         const int64_t vid_pad = host_dma_.visual_video_pad_id();
+        const auto& vrows = host_dma_.visual_override_rows();
+        const size_t H = static_cast<size_t>(ModelConfig::HIDDEN_SIZE);
+        const size_t n_blks = static_cast<size_t>(M / PrefixRingCache::BLOCK_TOKENS);
+        vis_blk_hash.assign(n_blks, Hash128{});
+        size_t vis_row_idx = 0;
         for (int i = 0; i < M; ++i) {
             if (tokens[i] == img_pad || tokens[i] == vid_pad) {
-                first_vis_pos = i;
-                break;
+                if (first_vis_pos == M) first_vis_pos = i;
+                const size_t blk = static_cast<size_t>(i / PrefixRingCache::BLOCK_TOKENS);
+                if (blk < n_blks && (vis_row_idx + 1) * H <= vrows.size()) {
+                    const float* rptr = vrows.data() + vis_row_idx * H;
+                    vis_blk_hash[blk] = blake3_128_chain(
+                        vis_blk_hash[blk],
+                        reinterpret_cast<const int64_t*>(rptr),
+                        static_cast<int>((H * sizeof(float)) / sizeof(int64_t)));
+                }
+                ++vis_row_idx;
             }
         }
     }
@@ -2622,9 +2635,9 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     const int resume_len = resumable ? session_resume_len(tokens, M) : 0;
     Hash128 hit_hash{};
     int ring_len = 0;
-    const int ring_lookup_len = has_visuals ? std::min(M, first_vis_pos + 1) : M;
-    if (use_prefix_cache && prefix_ring_.enabled() && ring_lookup_len > PrefixRingCache::BLOCK_TOKENS && resume_len < ring_lookup_len - 1) {
-        ring_len = prefix_ring_.lookup_longest_prefix(tokens, ring_lookup_len, hit_hash);
+    if (use_prefix_cache && prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS && resume_len < M - 1) {
+        ring_len = prefix_ring_.lookup_longest_prefix(
+            tokens, M, hit_hash, has_visuals ? &vis_blk_hash : nullptr);
     }
     const bool use_ring = use_prefix_cache && (ring_len > resume_len);
 
@@ -2658,8 +2671,19 @@ int HyperFoldEngine::prefill_with_prefix_cache(
             if (restored > 0) {
                 cur_hash = hit_hash;
                 append_recent_tokens(tokens, restored);
+                if (has_visuals) {
+                    const int64_t img_pad = host_dma_.visual_image_pad_id();
+                    const int64_t vid_pad = host_dma_.visual_video_pad_id();
+                    size_t skipped_pads = 0;
+                    for (int i = 0; i < restored; ++i) {
+                        if (tokens[i] == img_pad || tokens[i] == vid_pad) ++skipped_pads;
+                    }
+                    if (skipped_pads > 0) {
+                        host_dma_.advance_visual_override_cursor(skipped_pads);
+                    }
+                }
                 // Keep restored system/tools prefix boundaries pinned against multi-user eviction
-                const int pin_limit = std::min(restored, pinned_prefix);
+                const int pin_limit = std::min(restored, has_visuals ? std::min(pinned_prefix, first_vis_pos) : pinned_prefix);
                 if (pin_limit >= PrefixRingCache::BLOCK_TOKENS) {
                     Hash128 ph{};
                     for (int b = PrefixRingCache::BLOCK_TOKENS; b <= pin_limit; b += PrefixRingCache::BLOCK_TOKENS) {
@@ -2700,7 +2724,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     constexpr int kProbeWindow = 256;
 
     // Exact 1x prefill of [from, to) in 2,048-token chunks, capturing ring boundaries along the way.
-    const int capture_limit = has_visuals ? std::min(M - 1, first_vis_pos) : (M - 1);
+    const int capture_limit = M - 1;
     auto exact_range = [&](int from, int to, bool logits, bool pin_boundaries = false) {
         int pos = from;
         while (pos < to) {
@@ -2831,6 +2855,16 @@ int HyperFoldEngine::prefill_with_prefix_cache(
                 Hash128 parent_h = cur_hash;
                 cur_hash = blake3_128_chain(parent_h, tokens + (end_pos - PrefixRingCache::BLOCK_TOKENS),
                                             PrefixRingCache::BLOCK_TOKENS);
+                if (has_visuals) {
+                    const size_t blk_idx = static_cast<size_t>((end_pos - PrefixRingCache::BLOCK_TOKENS) / PrefixRingCache::BLOCK_TOKENS);
+                    if (blk_idx < vis_blk_hash.size() && !vis_blk_hash[blk_idx].is_zero()) {
+                        const int64_t extra[2] = {
+                            static_cast<int64_t>(vis_blk_hash[blk_idx].hi),
+                            static_cast<int64_t>(vis_blk_hash[blk_idx].lo)
+                        };
+                        cur_hash = blake3_128_chain(cur_hash, extra, 2);
+                    }
+                }
                 // A leaf written on top of a restored PHOTON leaf inherits its compressed
                 // middle, so it must carry the same range. Supersede parent's unpinned intermediate
                 // state slot so 200K+ growing conversations occupy ~2-7 state slots instead of 100.
