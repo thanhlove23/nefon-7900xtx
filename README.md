@@ -1,5 +1,7 @@
 # Nefon — RX 7900 XTX / MACaQ-R-EXL3 Fork (`v0.4.0-macaq-opt`)
 
+**Language**: **English** | [한국어 (Korean)](README.ko.md)
+
 Fork of [catonooka/nefon](https://github.com/catonooka/nefon) (`v0.4.0`) tuned for **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB VRAM)**, officially supporting **[janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3)** (`mul1`).
 
 ## What This Fork Adds (`v0.4.0-macaq-opt`)
