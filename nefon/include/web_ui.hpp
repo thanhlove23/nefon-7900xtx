@@ -14,7 +14,7 @@
 namespace hf {
 
 // Live in-flight request telemetry + recent request history ring buffer shared
-// between both Qwen4 (OpenAiHttpServer) and Inkling-2-Mini (Inkling2HttpServer).
+// for Qwen4 (OpenAiHttpServer).
 class LiveTelemetry {
 public:
     static constexpr size_t kMaxHistory = 32;
@@ -170,7 +170,7 @@ private:
 };
 
 // Self-contained single-page Web UI (zero external dependencies) for realtime
-// telemetry and interactive streaming chat across both Qwen4 and Inkling-2-Mini.
+// telemetry and interactive streaming chat for Qwen4.
 inline std::string_view web_ui_html() {
     static constexpr std::string_view kHtml = R"NEFON_WEB_UI(<!DOCTYPE html>
 <html lang="en">

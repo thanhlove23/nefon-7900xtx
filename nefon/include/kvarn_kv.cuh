@@ -3,9 +3,7 @@
 // ============================================================================
 // KVarN: Variance-Normalized KV-Cache Quantization (huawei-csl/KVarN, arXiv:2606.03458)
 //
-// Shared CUDA/HIP implementation used uniformly by both:
-//   - Inkling-2-Mini (global attention layers, HEAD_DIM = 128)
-//   - Qwen4-35B-A3B  (QSA paged attention layers, HEAD_DIM = 256)
+// CUDA/HIP implementation for Qwen4-35B-A3B QSA paged attention (HEAD_DIM = 256).
 //
 // Algorithm (matching huawei-csl/KVarN reference):
 //   1. Orthonormal Sylvester Hadamard rotation along head_dim (register-only Wave32/Warp32 FWHT).
@@ -137,10 +135,10 @@ __device__ __forceinline__ float kv_warp_max(float v) {
 
 // Orthonormal Sylvester Fast Walsh-Hadamard Transform (H / sqrt(D)) in registers.
 // Requires 32 lanes (1 warp/wavefront), lane `l` holds contiguous elements
-// `v[0..V-1]` corresponding to indices `l * V + i`, where V = D / 32 (4 or 8).
+// `v[0..V-1]` corresponding to indices `l * V + i`, where V = D / 32 (8).
 template <int D>
 __device__ __forceinline__ void fwht_warp(float (&v)[D / 32], int lane) {
-    static_assert(D == 128 || D == 256, "fwht_warp supports D=128 or D=256");
+    static_assert(D == 256, "fwht_warp supports D=256");
     constexpr int V = D / 32;
 
     // Local butterfly stage 1 (stride 1)
@@ -182,7 +180,7 @@ __device__ __forceinline__ void fwht_warp(float (&v)[D / 32], int lane) {
     }
 
     // Orthonormal scaling 1 / sqrt(D)
-    constexpr float inv_sqrt_d = (D == 128) ? 0.08838834764831845f : 0.0625f;
+    constexpr float inv_sqrt_d = 0.0625f;
 #pragma unroll
     for (int i = 0; i < V; ++i) {
         v[i] *= inv_sqrt_d;
@@ -200,27 +198,18 @@ __device__ __forceinline__ float kvarn_dot_k4_lane(
     const uint8_t* __restrict__ k_packed_row, // [D/2] bytes for token g
     const float (&q_scaled)[D / 32],
     int lane) {
-    static_assert(D == 128 || D == 256, "D must be 128 or 256");
+    static_assert(D == 256, "D must be 256");
     float sum = 0.0f;
-    if constexpr (D == 128) {
-        // 4 dims/lane -> 2 bytes (uint16_t) per lane
-        const uint16_t packed = reinterpret_cast<const uint16_t*>(k_packed_row)[lane];
-        sum += q_scaled[0] * float(packed & 0xFu);
-        sum += q_scaled[1] * float((packed >> 4) & 0xFu);
-        sum += q_scaled[2] * float((packed >> 8) & 0xFu);
-        sum += q_scaled[3] * float((packed >> 12) & 0xFu);
-    } else {
-        // 8 dims/lane -> 4 bytes (uint32_t) per lane
-        const uint32_t packed = reinterpret_cast<const uint32_t*>(k_packed_row)[lane];
-        sum += q_scaled[0] * float(packed & 0xFu);
-        sum += q_scaled[1] * float((packed >> 4) & 0xFu);
-        sum += q_scaled[2] * float((packed >> 8) & 0xFu);
-        sum += q_scaled[3] * float((packed >> 12) & 0xFu);
-        sum += q_scaled[4] * float((packed >> 16) & 0xFu);
-        sum += q_scaled[5] * float((packed >> 20) & 0xFu);
-        sum += q_scaled[6] * float((packed >> 24) & 0xFu);
-        sum += q_scaled[7] * float((packed >> 28) & 0xFu);
-    }
+    // 8 dims/lane -> 4 bytes (uint32_t) per lane
+    const uint32_t packed = reinterpret_cast<const uint32_t*>(k_packed_row)[lane];
+    sum += q_scaled[0] * float(packed & 0xFu);
+    sum += q_scaled[1] * float((packed >> 4) & 0xFu);
+    sum += q_scaled[2] * float((packed >> 8) & 0xFu);
+    sum += q_scaled[3] * float((packed >> 12) & 0xFu);
+    sum += q_scaled[4] * float((packed >> 16) & 0xFu);
+    sum += q_scaled[5] * float((packed >> 20) & 0xFu);
+    sum += q_scaled[6] * float((packed >> 24) & 0xFu);
+    sum += q_scaled[7] * float((packed >> 28) & 0xFu);
     return sum;
 }
 
@@ -235,23 +224,9 @@ __device__ __forceinline__ void kvarn_acc_v_lane(
     float w_scaled,
     float (&tile_acc)[D / 32],
     int lane) {
-    static_assert(D == 128 || D == 256, "D must be 128 or 256");
+    static_assert(D == 256, "D must be 256");
     static_assert(V_BITS == 2 || V_BITS == 4, "V_BITS must be 2 or 4");
-    if constexpr (D == 128 && V_BITS == 2) {
-        // 4 dims/lane -> 1 byte (uint8_t) per lane
-        const uint8_t packed = v_packed_row[lane];
-        tile_acc[0] += w_scaled * float(packed & 0x3u);
-        tile_acc[1] += w_scaled * float((packed >> 2) & 0x3u);
-        tile_acc[2] += w_scaled * float((packed >> 4) & 0x3u);
-        tile_acc[3] += w_scaled * float((packed >> 6) & 0x3u);
-    } else if constexpr (D == 128 && V_BITS == 4) {
-        // 4 dims/lane -> 2 bytes (uint16_t) per lane
-        const uint16_t packed = reinterpret_cast<const uint16_t*>(v_packed_row)[lane];
-        tile_acc[0] += w_scaled * float(packed & 0xFu);
-        tile_acc[1] += w_scaled * float((packed >> 4) & 0xFu);
-        tile_acc[2] += w_scaled * float((packed >> 8) & 0xFu);
-        tile_acc[3] += w_scaled * float((packed >> 12) & 0xFu);
-    } else if constexpr (D == 256 && V_BITS == 2) {
+    if constexpr (V_BITS == 2) {
         // 8 dims/lane -> 2 bytes (uint16_t) per lane
         const uint16_t packed = reinterpret_cast<const uint16_t*>(v_packed_row)[lane];
         tile_acc[0] += w_scaled * float(packed & 0x3u);
@@ -296,7 +271,7 @@ __device__ void kvarn_sinkhorn_cta(
     float* __restrict__ tmp_std,   // [D] LDS (reused for col_std / row_std reductions)
     float* __restrict__ warp_red)  // [16] LDS (8 min + 8 max)
 {
-    static_assert(D == 128 || D == 256, "D must be 128 or 256");
+    static_assert(D == 256, "D must be 256");
     constexpr int G = KVARN_GROUP;
     constexpr int V = D / 32;
     const int tid  = threadIdx.x;
@@ -461,7 +436,7 @@ void kvarn_quantize_tiles_kernel(
     size_t dst_head_stride,            // bytes between consecutive kv heads in a tile
     int tile_dst_base)                 // first destination tile index
 {
-    static_assert(D == 128 || D == 256, "D must be 128 or 256");
+    static_assert(D == 256, "D must be 256");
     static_assert(K_BITS == 4, "K_BITS must be 4");
     static_assert(V_BITS == 2 || V_BITS == 4, "V_BITS must be 2 or 4");
 
@@ -557,16 +532,10 @@ void kvarn_quantize_tiles_kernel(
             float qf  = rintf((bal - rtn_zp_s[d]) / rtn_scale_s[d]);
             qv[i] = static_cast<uint32_t>(fminf(fmaxf(qf, 0.0f), k_qmax));
         }
-        if constexpr (D == 128) {
-            uint16_t packed = static_cast<uint16_t>(
-                qv[0] | (qv[1] << 4) | (qv[2] << 8) | (qv[3] << 12));
-            reinterpret_cast<uint16_t*>(dst_row)[lane] = packed;
-        } else {
-            uint32_t packed =
-                qv[0] | (qv[1] << 4) | (qv[2] << 8) | (qv[3] << 12) |
-                (qv[4] << 16) | (qv[5] << 20) | (qv[6] << 24) | (qv[7] << 28);
-            reinterpret_cast<uint32_t*>(dst_row)[lane] = packed;
-        }
+        uint32_t packed =
+            qv[0] | (qv[1] << 4) | (qv[2] << 8) | (qv[3] << 12) |
+            (qv[4] << 16) | (qv[5] << 20) | (qv[6] << 24) | (qv[7] << 28);
+        reinterpret_cast<uint32_t*>(dst_row)[lane] = packed;
     }
     __syncthreads();
 
@@ -634,13 +603,7 @@ void kvarn_quantize_tiles_kernel(
         }
 
         uint8_t* dst_row = v_packed_base + r * L.v_row_bytes;
-        if constexpr (D == 128 && V_BITS == 2) {
-            dst_row[lane] = static_cast<uint8_t>(
-                qv[0] | (qv[1] << 2) | (qv[2] << 4) | (qv[3] << 6));
-        } else if constexpr (D == 128 && V_BITS == 4) {
-            reinterpret_cast<uint16_t*>(dst_row)[lane] = static_cast<uint16_t>(
-                qv[0] | (qv[1] << 4) | (qv[2] << 8) | (qv[3] << 12));
-        } else if constexpr (D == 256 && V_BITS == 2) {
+        if constexpr (V_BITS == 2) {
             reinterpret_cast<uint16_t*>(dst_row)[lane] = static_cast<uint16_t>(
                 qv[0] | (qv[1] << 2) | (qv[2] << 4) | (qv[3] << 6) |
                 (qv[4] << 8) | (qv[5] << 10) | (qv[6] << 12) | (qv[7] << 14));
