@@ -1,8 +1,76 @@
-# Nefon — RX 7900 XTX / MACaQ-R-EXL3 Fork (`v0.4.0-macaq-opt`)
+# Nefon — RX 7900 XTX / MACaQ-R-EXL3 (`v0.4.5-macaq`)
 
-**Language**: **English** | [한국어 (Korean)](README.ko.md)
+**Language**: **English** | [한국어](README.ko.md)
 
-Fork of [catonooka/nefon](https://github.com/catonooka/nefon) (`v0.4.0`) tuned for **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB VRAM)**, officially supporting **[janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3)** (`mul1`).
+This fork of [catonooka/nefon](https://github.com/catonooka/nefon) targets AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB) and supports [Qwen4-35B-A3B-MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3). See the [v0.4.5-macaq release](https://github.com/thanhlove23/nefon-7900xtx/releases/tag/v0.4.5-macaq) and [changelog](https://github.com/thanhlove23/nefon-7900xtx/compare/v0.4.1-macaq...v0.4.5-macaq).
+
+## Highlights
+
+- KVarN K4V4 and K4V2 KV caches, with optimized K4V4 prefill and decode and reproducible quantization on gfx1100.
+- MTP speculative decoding and prefix cache restoration, including the existing INT8 Tier 2 path.
+- OpenAI chat completions and Anthropic Messages APIs with streaming, tool calls, controlled parallel calls, unique response IDs and safe status reporting during generation.
+- Inkling-2-Mini code and build targets have been removed.
+
+## Quickstart
+
+Install CMake 3.24 or newer, a C++20 compiler with OpenMP, PCRE2 development headers and library, ROCm HIP and hipBLAS, and the `hf` CLI. Download the model and build from the repository root. The recommended K4V4 configuration uses no Tier 2 flags.
+
+```bash
+MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-MACaQ-R-EXL3}"
+ADAPTER_DIR="${ADAPTER_DIR:-./models/nefon-adapters}"
+hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 --local-dir "$MODEL_DIR"
+hf download catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold \
+  --include photon_qwen4_adapter_v3.hfp --local-dir "$ADAPTER_DIR"
+
+cmake -S nefon -B nefon/build \
+  -DNEFON_USE_HIP=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build nefon/build --target nefon-serve -j$(nproc)
+
+export NEFON_MTP_SHORTLIST="${NEFON_MTP_SHORTLIST:-auto}"
+unset NEFON_KV_CACHE
+./nefon/build/nefon-serve \
+  --model "$MODEL_DIR" \
+  --model-id qwen4-35b-a3b-macaq-r-exl3 \
+  --host 127.0.0.1 \
+  --port 8080 \
+  --vram-arena-mib 23329 \
+  --vram-kv-cap 0 \
+  --max-context 0 \
+  --mtp \
+  --draft-k 3 \
+  --photon "$ADAPTER_DIR/photon_qwen4_adapter_v3.hfp" \
+  --photon-threshold 65536 \
+  --photon-front-exact 32768 \
+  --prefix-ring-gib 8 \
+  --prefill-chunk 2048 \
+  --kv-cache kvarn-k4v4
+```
+
+The executable defaults to INT8 if no KV mode is selected. This example explicitly selects K4V4 and unsets `NEFON_KV_CACHE` so an inherited environment value cannot override the choice. Use `--kv-cache kvarn-k4v2` for K4V2 or `--kv-cache int8` for INT8. K4V2 and K4V4 are lossy, so evaluate quality for your workload. Add `--mmap-ngram` when host memory is constrained.
+
+The example uses the optional PHOTON v3 adapter. To run without it, omit the adapter download and all three `--photon` options. See [nefon/README.md](nefon/README.md) for adapter details. The arena and prefix ring require available GPU and host memory. Reduce them if your system cannot reserve the requested capacity.
+
+Check the server and cache after launch.
+
+```bash
+curl -s http://127.0.0.1:8080/health
+curl -s http://127.0.0.1:8080/api/stats
+```
+
+The APIs are available at `/v1/chat/completions` and `/v1/messages`. Status and cache fields report the current runtime, whose capacity depends on available memory and configuration.
+
+## v0.4.5 measurements
+
+On one RX 7900 XTX with Qwen4-35B-A3B-MACaQ-R-EXL3, K4V4, MTP `draft-k 3`, a 23,329 MiB arena and Tier 2 disabled, median prefill was **3,712 tok/s** and decode was **256.9 tok/s**. The result is the median of three runs with 5,631 input tokens, 96 output tokens and zero cached tokens. GPU KV capacity was 221,952 tokens in that configuration. These figures are workload and hardware dependent and are not guaranteed on other systems.
+
+The release passed 14 CTest tests and 24 HTTP checks. Mock tool tests covered Korean nested arguments, parallel calls, streaming and follow-up responses. See the release for the full conditions and changes.
+
+<details>
+<summary>Historical v0.4.0-macaq-opt results and configuration</summary>
+
+The following measurements and launch settings describe the earlier v0.4.0 fork and are not v0.4.5 results.
 
 ## What This Fork Adds (`v0.4.0-macaq-opt`)
 
@@ -16,34 +84,7 @@ Fork of [catonooka/nefon](https://github.com/catonooka/nefon) (`v0.4.0`) tuned f
   - `--tier2-kv-gib <N>` (default `4` GiB; `2` GiB adds `+186K` exact Mode-A tokens on top of `131K` VRAM KV = `~317K` total).
   - Prefix Ring captures and restores chunks seamlessly across both VRAM (`0..131K`) and Tier-2 RAM (`131K..317K`).
 
-## Quickstart (RX 7900 XTX + ROCm)
-
-```bash
-# 1. Download checkpoint (MACaQ-R EXL3 + lossless BF16 vision + lossless BF16 PLE)
-hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 \
-  --local-dir /path/to/Qwen4-35B-A3B-MACaQ-R-EXL3
-
-# 2. Build nefon-serve for gfx1100
-cmake -S nefon -B nefon/build \
-  -DNEFON_USE_HIP=ON \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
-  -DCMAKE_BUILD_TYPE=Release
-cmake --build nefon/build --target nefon-serve -j$(nproc)
-
-# 3. Serve (96 GiB+ host RAM: BF16 PLE in RAM, 131K VRAM KV + 2 GiB Tier-2 ≈ 317K total, 8 GiB Prefix Ring, 256K MTP KV)
-NEFON_MTP_SHORTLIST=auto ./nefon/build/nefon-serve \
-  --model /path/to/Qwen4-35B-A3B-MACaQ-R-EXL3 \
-  --model-id qwen4-35b-a3b-macaq-r-exl3 \
-  --host 127.0.0.1 --port 8080 \
-  --vram-arena-mib 23328 \
-  --mtp --draft-k 3 \
-  --tier2-kv --tier2-kv-gib 2 \
-  --prefix-ring-gib 8 \
-  --prefill-chunk 2048
-```
-
-- **64 GiB host RAM or less**: add `--mmap-ngram` (drops RSS from `~51 GiB` to `~13 GiB` and startup to `~9.5s`).
-- **Extra desktop VRAM headroom**: use `--prefill-chunk 1024 --vram-arena-mib 23040` (`-288 MiB` VRAM, keeps 131K VRAM KV).
+The historical launch instructions are available in the [v0.4.0-macaq README](https://github.com/thanhlove23/nefon-7900xtx/blob/v0.4.0-macaq/README.md).
 
 ## Verified Results (RX 7900 XTX, `Qwen4-35B-A3B-MACaQ-R-EXL3` BF16 PLE)
 
@@ -61,6 +102,8 @@ NEFON_MTP_SHORTLIST=auto ./nefon/build/nefon-serve \
 | 35.4K Warm (128 tok) | 35,412 (`hit=34,816`) | **272 ms** | **169.1 tok/s** | `acc=1.67, m1=0` | **1.03 s** |
 | 67.6K Cold (128 tok) | 67,646 (`hit=0`) | 22.24 s (3.04K t/s) | **131.5 tok/s** | `acc=1.17, m1=0` | 23.21 s |
 | 67.6K Warm (94 tok) | 67,646 (`hit=67,584`) | **146 ms** | **133.8 tok/s** | `acc=1.24, m1=0` | **0.85 s** |
+
+</details>
 
 ---
 

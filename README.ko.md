@@ -1,8 +1,76 @@
-# Nefon — AMD RX 7900 XTX / MACaQ-R-EXL3 포크 (`v0.4.0-macaq-opt`)
+# Nefon — RX 7900 XTX / MACaQ-R-EXL3 (`v0.4.5-macaq`)
 
-**언어**: [English](README.md) | **한국어 (Korean)**
+**언어**: [English](README.md) | **한국어**
 
-[catonooka/nefon](https://github.com/catonooka/nefon) (`v0.4.0`) 기반의 **AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB VRAM)** 전용 포크입니다. **[janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3)** (`mul1`, 무손실 BF16 비전 타워 + 무손실 BF16 PLE 포함) 체크포인트를 공식 지원합니다.
+[catonooka/nefon](https://github.com/catonooka/nefon) 포크로 AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)와 [Qwen4-35B-A3B-MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3)를 지원합니다. [v0.4.5-macaq 릴리스](https://github.com/thanhlove23/nefon-7900xtx/releases/tag/v0.4.5-macaq)와 [변경 내역](https://github.com/thanhlove23/nefon-7900xtx/compare/v0.4.1-macaq...v0.4.5-macaq)을 확인하세요.
+
+## 주요 개선
+
+- KVarN K4V4 및 K4V2 KV 캐시를 지원합니다. gfx1100의 K4V4 프리필과 디코드를 최적화하고 동일 입력의 양자화 재현성을 개선했습니다.
+- MTP 추측 디코딩과 프리픽스 캐시 복원을 지원하며 기존 INT8 Tier 2 경로를 유지합니다.
+- OpenAI 채팅 및 Anthropic Messages API에서 스트리밍, 도구 호출, 병렬 호출 제어를 지원합니다. 응답 ID 중복과 생성 중 상태 조회 경합을 수정했습니다.
+- Inkling-2-Mini 코드와 빌드 대상을 제거했습니다.
+
+## 빠른 시작
+
+CMake 3.24 이상, OpenMP를 지원하는 C++20 컴파일러, PCRE2 개발 헤더와 라이브러리, ROCm HIP과 hipBLAS, `hf` CLI를 설치합니다. 저장소 루트에서 모델을 받고 빌드합니다. 권장 K4V4 설정에는 Tier 2 옵션을 사용하지 않습니다.
+
+```bash
+MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-MACaQ-R-EXL3}"
+ADAPTER_DIR="${ADAPTER_DIR:-./models/nefon-adapters}"
+hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 --local-dir "$MODEL_DIR"
+hf download catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold \
+  --include photon_qwen4_adapter_v3.hfp --local-dir "$ADAPTER_DIR"
+
+cmake -S nefon -B nefon/build \
+  -DNEFON_USE_HIP=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build nefon/build --target nefon-serve -j$(nproc)
+
+export NEFON_MTP_SHORTLIST="${NEFON_MTP_SHORTLIST:-auto}"
+unset NEFON_KV_CACHE
+./nefon/build/nefon-serve \
+  --model "$MODEL_DIR" \
+  --model-id qwen4-35b-a3b-macaq-r-exl3 \
+  --host 127.0.0.1 \
+  --port 8080 \
+  --vram-arena-mib 23329 \
+  --vram-kv-cap 0 \
+  --max-context 0 \
+  --mtp \
+  --draft-k 3 \
+  --photon "$ADAPTER_DIR/photon_qwen4_adapter_v3.hfp" \
+  --photon-threshold 65536 \
+  --photon-front-exact 32768 \
+  --prefix-ring-gib 8 \
+  --prefill-chunk 2048 \
+  --kv-cache kvarn-k4v4
+```
+
+KV 모드를 지정하지 않은 실행 파일의 기본값은 INT8입니다. 이 예시는 K4V4를 명시하고 상속된 `NEFON_KV_CACHE`가 선택을 덮어쓰지 않도록 해제합니다. K4V2는 `--kv-cache kvarn-k4v2`, INT8은 `--kv-cache int8`을 사용합니다. K4V2와 K4V4는 손실 양자화이므로 사용하는 작업에서 품질을 확인하세요. 시스템 메모리가 부족하면 `--mmap-ngram`을 추가하세요.
+
+예시는 선택 사항인 PHOTON v3 어댑터를 사용합니다. 어댑터 없이 실행하려면 다운로드와 세 개의 `--photon` 옵션을 모두 생략하세요. 자세한 내용은 [nefon/README.md](nefon/README.md)를 확인하세요. 아레나와 프리픽스 링에는 GPU 및 시스템 메모리 여유가 필요합니다. 할당할 수 없다면 크기를 줄이세요.
+
+실행 후 서버와 캐시 상태를 확인합니다.
+
+```bash
+curl -s http://127.0.0.1:8080/health
+curl -s http://127.0.0.1:8080/api/stats
+```
+
+API는 `/v1/chat/completions`와 `/v1/messages`에서 사용할 수 있습니다. 상태와 캐시 용량은 실제 가용 메모리와 설정에 따라 달라집니다.
+
+## v0.4.5 실측
+
+RX 7900 XTX 한 장에서 Qwen4-35B-A3B-MACaQ-R-EXL3, K4V4, MTP `draft-k 3`, 아레나 23,329 MiB, Tier 2 비활성 조건으로 프리필 중앙값 **3,712 tok/s**, 디코드 중앙값 **256.9 tok/s**를 기록했습니다. 입력 5,631토큰, 출력 96토큰, 캐시 적중 0토큰인 세 번의 측정 중앙값입니다. 같은 설정에서 GPU KV 용량은 221,952토큰이었습니다. 처리 속도와 용량은 작업과 하드웨어에 따라 달라집니다.
+
+릴리스 검증에서 CTest 14개와 HTTP 검사 24개가 통과했습니다. 모의 도구로 한국어 중첩 인자, 병렬 호출, 스트리밍 및 도구 결과를 이용한 후속 응답을 확인했습니다. 자세한 조건과 변경 사항은 릴리스를 참고하세요.
+
+<details>
+<summary>이전 v0.4.0-macaq-opt 실측과 설정</summary>
+
+아래 수치와 실행 설정은 이전 v0.4.0 포크의 결과이며 v0.4.5 실측이 아닙니다.
 
 ## 주요 변경점 (`v0.4.0-macaq-opt`)
 
@@ -19,34 +87,7 @@
   - `--tier2-kv-gib <N>` (기본 `4` GiB; `2` GiB 기준 VRAM 131K + Tier-2 `+186K` = **총 ~317K** 무손실 exact KV)
   - Prefix Ring 캐시가 VRAM(`0..131K`)과 Tier-2 RAM(`131K..317K`) 경계를 넘어 전 구간에서 히트되도록 확장 (Rolling KV 미사용)
 
-## 빠른 시작 (RX 7900 XTX + ROCm)
-
-```bash
-# 1. 모델 다운로드 (MACaQ-R EXL3 본체 + 무손실 BF16 비전 + 무손실 BF16 PLE)
-hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 \
-  --local-dir ./models/Qwen4-35B-A3B-MACaQ-R-EXL3
-
-# 2. 빌드 (gfx1100)
-cmake -S nefon -B nefon/build \
-  -DNEFON_USE_HIP=ON \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
-  -DCMAKE_BUILD_TYPE=Release
-cmake --build nefon/build --target nefon-serve -j$(nproc)
-
-# 3. 서버 실행 (96 GiB+ RAM 권장: BF16 PLE RAM 상주, VRAM KV 131K + Tier-2 2 GiB ≈ 317K, Prefix Ring 8 GiB, 256K MTP KV)
-NEFON_MTP_SHORTLIST=auto ./nefon/build/nefon-serve \
-  --model ./models/Qwen4-35B-A3B-MACaQ-R-EXL3 \
-  --model-id qwen4-35b-a3b-macaq-r-exl3 \
-  --host 127.0.0.1 --port 8080 \
-  --vram-arena-mib 23328 \
-  --mtp --draft-k 3 \
-  --tier2-kv --tier2-kv-gib 2 \
-  --prefix-ring-gib 8 \
-  --prefill-chunk 2048
-```
-
-- **64 GiB 이하 시스템 RAM**: `--mmap-ngram` 추가 (프로세스 RSS `~51 GiB → ~13 GiB`, 기동 시간 `~9.5초`)
-- **데스크톱 VRAM 여유 확보**: `--prefill-chunk 1024 --vram-arena-mib 23040` (`-288 MiB` 절약, 본체 VRAM KV 131K 유지)
+당시 실행 방법은 [v0.4.0-macaq README](https://github.com/thanhlove23/nefon-7900xtx/blob/v0.4.0-macaq/README.ko.md)에서 확인할 수 있습니다.
 
 ## 실측 벤치마크 (RX 7900 XTX, `Qwen4-35B-A3B-MACaQ-R-EXL3` BF16 PLE)
 
@@ -66,3 +107,7 @@ NEFON_MTP_SHORTLIST=auto ./nefon/build/nefon-serve \
 | 67.6K Warm (94 tok) | 67,646 (`hit=67,584`) | **146 ms** | **133.8 tok/s** | `acc=1.24, m1=0` | **0.85 s** |
 
 *(이전 v0.3.0 기반 코드는 `v0.3.0-legacy` 브랜치에 보관되어 있습니다.)*
+
+</details>
+
+업스트림 DSpine 자료와 제작자, 라이선스 정보는 [영문 README](README.md#nefon-upstream)를 참고하세요.
