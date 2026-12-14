@@ -143,6 +143,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.ecfg.mtp_kv_cap = cap;
         }
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
+        else if (a == "--dflash2") { opt.ecfg.load_dflash2 = true; opt.ecfg.dflash2_path = next(); }
         else if (a == "--draft-k") { opt.ecfg.dfly2_draft_k = std::stoi(next()); opt.ecfg.dfly2_draft_k_explicit = true; }
         else if (a == "--no-ngram-draft") { opt.ecfg.ngram_draft = false; opt.scfg.ngram_draft = false; }
         else if (a == "--photon") { opt.ecfg.load_photon = true; opt.ecfg.photon_path = next(); }
@@ -284,7 +285,7 @@ inline void print_serve_usage() {
                 "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] [--ple-dir <dir>] [--tier2-kv] [--tier2-kv-gib 4] [--mtp] [--no-ngram-draft] "
-                "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
+                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--photon <path.hfp>] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon-dsa|photon-dsa-fast>] "
                 "[--prefill-chunk <N>] [--exl3-cublas <0..3>] [--moe-fused-gather|--no-moe-fused-gather] [--moe-tile-m <16|32|64>] "

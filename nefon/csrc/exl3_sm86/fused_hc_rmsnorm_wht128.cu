@@ -462,7 +462,7 @@ __global__ __launch_bounds__(256)
 void gr_up_batch_512cta_1sync_kernel(
     const half* __restrict__ t_f16,      // [M_FIXED, 256]
     const half* __restrict__ up_w,       // [4, 2048, 256]
-    const float* __restrict__ normed_f32,// [M_FIXED, 4, 2048]
+    const half* __restrict__ normed_f16, // [M_FIXED, 4, 2048]
     half* __restrict__ mixed_f16         // [M_FIXED, 2048]
 ) {
     constexpr int D = ModelConfig::HIDDEN_SIZE; // 2048
@@ -502,11 +502,11 @@ void gr_up_batch_512cta_1sync_kernel(
         const int m  = tid >> 2;
         const int dl = tid & 3;
         const int dc = d_base + dl;
-        const float* nf = normed_f32 + static_cast<size_t>(m) * (4 * D) + dc;
-        float mix = s_gate[m][dl][0] * __ldg(nf + 0 * D)
-                  + s_gate[m][dl][1] * __ldg(nf + 1 * D)
-                  + s_gate[m][dl][2] * __ldg(nf + 2 * D)
-                  + s_gate[m][dl][3] * __ldg(nf + 3 * D);
+        const half* nf = normed_f16 + static_cast<size_t>(m) * (4 * D) + dc;
+        float mix = s_gate[m][dl][0] * __half2float(__ldg(nf + 0 * D))
+                  + s_gate[m][dl][1] * __half2float(__ldg(nf + 1 * D))
+                  + s_gate[m][dl][2] * __half2float(__ldg(nf + 2 * D))
+                  + s_gate[m][dl][3] * __half2float(__ldg(nf + 3 * D));
         mixed_f16[static_cast<size_t>(m) * D + dc] = __float2half(mix * 0.25f);
     }
 }
@@ -629,7 +629,7 @@ __global__ __launch_bounds__(256)
 void gr_up_mma_128cta_fused_kernel(
     const half* __restrict__ t_f16,      // [M, 256]
     const half* __restrict__ up_w,       // [4, 2048, 256]
-    const float* __restrict__ normed_f32,// [M, 4, 2048]
+    const half* __restrict__ normed_f16, // [M, 4, 2048] FP16 (saves 10.4 MiB/step FP32 DRAM!)
     half* __restrict__ mixed_f16         // [M, 2048]
 ) {
     constexpr int D = ModelConfig::HIDDEN_SIZE; // 2048
@@ -699,7 +699,7 @@ void gr_up_mma_128cta_fused_kernel(
         #pragma unroll
         for (int hh = 0; hh < 4; ++hh) {
             const float g = s_g[hh][0][m][dl] + s_g[hh][1][m][dl];
-            sum = fmaf(1.0f / (1.0f + __expf(-g)), __ldg(normed_f32 + (static_cast<size_t>(m) * 4 + hh) * D + dc), sum);
+            sum = fmaf(1.0f / (1.0f + __expf(-g)), __half2float(__ldg(normed_f16 + (static_cast<size_t>(m) * 4 + hh) * D + dc)), sum);
         }
         mixed_f16[static_cast<size_t>(m) * D + dc] = __float2half(sum * 0.25f);
     }
@@ -833,7 +833,7 @@ void launch_gated_residual_mix(
     cudaStream_t stream
 ) {
     ScratchBumpAllocator sb(scratch, (M > 1024) ? (384ULL << 20) : (160ULL << 20));
-    float* normed_f32 = (M <= 8) ? sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM) : nullptr;
+    float* normed_f32 = (M == 1) ? sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM) : nullptr;
     auto*  normed_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM);
     auto*  t_f16      = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_RANK);
 
@@ -862,7 +862,7 @@ void launch_gated_residual_mix(
             gr_down_inject_batch_128t_kernel<MF><<<down_rows, 128, 0, stream>>>(
                 normed_f16, gr.down, gr.inject, t_f16, out_post_f32);
             gr_up_batch_512cta_1sync_kernel<MF><<<ModelConfig::HIDDEN_SIZE / 4, 256, 0, stream>>>(
-                t_f16, gr.up, normed_f32, out_mixed_f16);
+                t_f16, gr.up, normed_f16, out_mixed_f16);
         };
         switch (M) {
             case 2: dispatch_hip.template operator()<2>(); break;
@@ -885,7 +885,7 @@ void launch_gated_residual_mix(
             gr_down_mma_epilogue_kernel<MF, K_SPLITS><<<MF, 260, 0, stream>>>(
                 partials, t_f16, out_post_f32, down_rows);
             gr_up_mma_128cta_fused_kernel<MF><<<ModelConfig::HIDDEN_SIZE / 16, 256, 0, stream>>>(
-                t_f16, gr.up, normed_f32, out_mixed_f16);
+                t_f16, gr.up, normed_f16, out_mixed_f16);
         };
         switch (M) {
             case 2: dispatch_m.template operator()<2>(); break;

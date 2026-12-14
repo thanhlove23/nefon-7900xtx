@@ -723,12 +723,14 @@ struct AdaptiveSpecController {
     float ema_step_ms = 9.0f;
     float ema_emitted = 2.0f;
     float m1_ms_per_tok = 5.82f;
-    float k_ms[6] = {5.82f, 8.00f, 9.00f, 9.60f, 10.50f, 11.40f};
+    float k_ms[8] = {5.82f, 8.00f, 9.00f, 9.60f, 10.50f, 11.40f, 12.20f, 13.00f};
     bool  m1_seeded = false;
-    bool  spec_seeded[6] = {};
+    bool  spec_seeded[8] = {};
     int   steps_in_mode = 0;
     int   m1_cooldown = 0;
     int   m1_backoff = 10;
+    int   spec_drift_strikes = 0;
+    int   m1_drift_strikes = 0;
     int   total_spec_steps = 0;
     int   total_m1_steps = 0;
     int   total_accepted = 0;
@@ -737,20 +739,23 @@ struct AdaptiveSpecController {
         if (k <= 1) return 1.45f;
         if (k == 2) return 1.60f;
         if (k == 3) return 1.75f;
-        return 2.10f;
+        if (k == 4) return 2.00f;
+        if (k == 5) return 2.20f;
+        if (k == 6) return 2.35f;
+        return 2.50f;
     }
 
     void init(bool has_dfly2, int cfg_k, float temperature, int prompt_len = 0,
               bool deterministic_mode = false, float prior_m1_ms = 0.0f) {
         enabled       = has_dfly2;
-        max_k         = std::max(1, std::min(cfg_k, 5));
+        max_k         = std::max(1, std::min(cfg_k, 7));
         use_spec      = has_dfly2;
         deterministic = deterministic_mode && (temperature > 1e-5f);
         const bool sparse = (prompt_len >= 2048);
         if (prior_m1_ms > 0.5f && prior_m1_ms < 250.0f) {
             m1_ms_per_tok = prior_m1_ms;
             m1_seeded = true;
-            for (int k = 1; k <= 5; ++k) k_ms[k] = m1_ms_per_tok * expected_spec_to_m1_ratio(k);
+            for (int k = 1; k <= 7; ++k) k_ms[k] = m1_ms_per_tok * expected_spec_to_m1_ratio(k);
         } else {
             m1_ms_per_tok = sparse ? 6.36f : 5.82f;
             k_ms[1] = sparse ? 9.50f  : 8.20f;
@@ -758,16 +763,20 @@ struct AdaptiveSpecController {
             k_ms[3] = sparse ? 11.65f : 9.60f;
             k_ms[4] = sparse ? 13.00f : 10.50f;
             k_ms[5] = sparse ? 14.35f : 11.40f;
+            k_ms[6] = sparse ? 15.20f : 12.20f;
+            k_ms[7] = sparse ? 16.00f : 13.00f;
             m1_seeded = false;
         }
-        for (int i = 0; i < 6; ++i) spec_seeded[i] = false;
-        cur_k       = (temperature >= 0.45f) ? std::min(max_k, 2) : std::min(max_k, 3);
+        for (int i = 0; i < 8; ++i) spec_seeded[i] = false;
+        cur_k       = (max_k >= 6) ? max_k : ((temperature >= 0.45f) ? std::min(max_k, 2) : std::min(max_k, 3));
         ema_acc     = (cur_k >= 3) ? 1.4f : 0.9f;
         ema_step_ms = k_ms[cur_k];
         ema_emitted = 1.0f + ema_acc;
         steps_in_mode = 0;
         m1_cooldown = 0;
         m1_backoff = 10;
+        spec_drift_strikes = 0;
+        m1_drift_strikes = 0;
         total_spec_steps = 0;
         total_m1_steps = 0;
         total_accepted = 0;
@@ -778,23 +787,38 @@ struct AdaptiveSpecController {
         total_accepted += accepted;
         const float sms = static_cast<float>(step_ms);
         if (!step_had_overhead) {
-            // Reject one-time spikes (> 250ms or > 4x calibrated M=1 before seeding, or > 2.2x EMA after seeding)
-            const float seed_cap = m1_seeded ? std::min(250.0f, m1_ms_per_tok * 4.0f) : 250.0f;
+            // Reject one-time spikes, but adapt to sustained thermal/clock throttling (>= 2 consecutive steps)
+            const float seed_cap = m1_seeded ? std::min(500.0f, m1_ms_per_tok * 4.5f) : 500.0f;
             if (!spec_seeded[cur_k]) {
                 if (sms > 0.5f && sms < seed_cap) {
                     spec_seeded[cur_k] = true;
                     k_ms[cur_k] = sms;
                     ema_step_ms = sms;
+                    spec_drift_strikes = 0;
                     if (!m1_seeded) {
                         m1_ms_per_tok = sms / expected_spec_to_m1_ratio(cur_k);
-                        for (int k = 1; k <= 5; ++k) {
+                        for (int k = 1; k <= 7; ++k) {
                             if (!spec_seeded[k]) k_ms[k] = m1_ms_per_tok * expected_spec_to_m1_ratio(k);
                         }
                     }
                 }
-            } else if (sms < ema_step_ms * 2.2f) {
-                ema_step_ms = 0.78f * ema_step_ms + 0.22f * sms;
-                k_ms[cur_k] = ema_step_ms;
+            } else if (sms > 0.5f && sms < 500.0f) {
+                if (sms < ema_step_ms * 2.2f) {
+                    ema_step_ms = 0.78f * ema_step_ms + 0.22f * sms;
+                    k_ms[cur_k] = ema_step_ms;
+                    spec_drift_strikes = 0;
+                } else if (++spec_drift_strikes >= 2) {
+                    // Sustained thermal/clock shift: re-anchor EMA rather than freezing
+                    ema_step_ms = sms;
+                    k_ms[cur_k] = sms;
+                    spec_drift_strikes = 0;
+                }
+                // Keep m1_ms_per_tok tracking thermal drift while in spec mode so a cold-calibrated
+                // M=1 baseline never falsely triggers M=1 fallback after the GPU throttles.
+                const float implied_m1 = ema_step_ms / expected_spec_to_m1_ratio(cur_k);
+                if (implied_m1 > m1_ms_per_tok * 1.15f) {
+                    m1_ms_per_tok = 0.85f * m1_ms_per_tok + 0.15f * implied_m1;
+                }
             }
         }
         ema_acc     = 0.78f * ema_acc     + 0.22f * static_cast<float>(accepted);
@@ -802,12 +826,12 @@ struct AdaptiveSpecController {
         ++steps_in_mode;
         if (steps_in_mode < 6) return;
 
-        if (cur_k >= 5 && ema_acc < 1.45f) {
+        if (cur_k >= 4 && ema_acc < 1.45f) {
             cur_k = std::min(max_k, 3);
             ema_step_ms = k_ms[cur_k];
             steps_in_mode = 0;
         } else if (cur_k == 3) {
-            if (max_k >= 5 && ema_acc > 1.65f) {
+            if (max_k >= 4 && ema_acc > 1.65f) {
                 cur_k = max_k;
                 ema_step_ms = k_ms[cur_k];
                 steps_in_mode = 0;
@@ -852,12 +876,20 @@ struct AdaptiveSpecController {
         const float sms = static_cast<float>(step_ms);
         if (!step_had_overhead) {
             if (!m1_seeded) {
-                if (sms > 0.5f && sms < 250.0f) {
+                if (sms > 0.5f && sms < 500.0f) {
                     m1_seeded = true;
                     m1_ms_per_tok = sms;
+                    m1_drift_strikes = 0;
                 }
-            } else if (sms < m1_ms_per_tok * 2.2f) {
-                m1_ms_per_tok = 0.80f * m1_ms_per_tok + 0.20f * sms;
+            } else if (sms > 0.5f && sms < 500.0f) {
+                if (sms < m1_ms_per_tok * 2.2f) {
+                    m1_ms_per_tok = 0.80f * m1_ms_per_tok + 0.20f * sms;
+                    m1_drift_strikes = 0;
+                } else if (++m1_drift_strikes >= 2) {
+                    // Sustained thermal throttling (> 2.2x cold baseline): re-anchor M=1 baseline
+                    m1_ms_per_tok = sms;
+                    m1_drift_strikes = 0;
+                }
             }
         }
         if (enabled && m1_cooldown > 0 && --m1_cooldown == 0) {

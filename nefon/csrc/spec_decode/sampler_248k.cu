@@ -723,10 +723,11 @@ void sampler_speculative_sparse_accept_kernel(
     const int64_t* __restrict__ draft_tokens,   // [K]
     const float* __restrict__ draft_probs_full, // [K, V] or nullptr
     const float* __restrict__ draft_probs_sub,  // [K, sub_vocab] or nullptr
-    const int32_t* __restrict__ sub_to_full,    // [sub_vocab] or nullptr
+    const int32_t* __restrict__ sub_to_full,    // [sub_vocab] or [K, sub_vocab] when per_slot_sub_ids!=0
     float* __restrict__ q_expanded_scratch,     // [V]
     float* __restrict__ fallback_probs,         // [K + 1, V] (fallback only)
     int sub_vocab,
+    int per_slot_sub_ids,
     int K,
     int V,
     float inv_temp,
@@ -771,8 +772,9 @@ void sampler_speculative_sparse_accept_kernel(
             if (draft_probs_full != nullptr) {
                 if (tid == 0) s_q_lookup = draft_probs_full[static_cast<size_t>(i) * V + dt];
             } else if (draft_probs_sub != nullptr && sub_to_full != nullptr) {
+                const int32_t* ids_i = per_slot_sub_ids ? (sub_to_full + static_cast<size_t>(i) * sub_vocab) : sub_to_full;
                 for (int s = tid; s < sub_vocab; s += 256) {
-                    if (sub_to_full[s] == static_cast<int32_t>(dt)) {
+                    if (ids_i[s] == static_cast<int32_t>(dt)) {
                         s_q_lookup = draft_probs_sub[static_cast<size_t>(i) * sub_vocab + s];
                     }
                 }
@@ -819,7 +821,8 @@ void sampler_speculative_sparse_accept_kernel(
                 for (int j = tid; j < Ca; j += 256) q_expanded_scratch[s_id[j]] = 0.0f;
                 __syncthreads();
                 const float* qs = draft_probs_sub + static_cast<size_t>(a) * sub_vocab;
-                for (int s = tid; s < sub_vocab; s += 256) q_expanded_scratch[sub_to_full[s]] = qs[s];
+                const int32_t* ids_a = per_slot_sub_ids ? (sub_to_full + static_cast<size_t>(a) * sub_vocab) : sub_to_full;
+                for (int s = tid; s < sub_vocab; s += 256) q_expanded_scratch[ids_a[s]] = qs[s];
                 __syncthreads();
                 for (int j = tid; j < Ca; j += 256) {
                     s_p[j] = fmaxf(0.0f, s_p[j] - q_expanded_scratch[s_id[j]]);
@@ -929,8 +932,9 @@ void sampler_speculative_sparse_accept_kernel(
         if (draft_probs_full != nullptr) {
             if (tid == 0) s_q_lookup = draft_probs_full[static_cast<size_t>(i) * V + dt];
         } else if (draft_probs_sub != nullptr && sub_to_full != nullptr) {
+            const int32_t* ids_i = per_slot_sub_ids ? (sub_to_full + static_cast<size_t>(i) * sub_vocab) : sub_to_full;
             for (int s = tid; s < sub_vocab; s += 256) {
-                if (sub_to_full[s] == static_cast<int32_t>(dt)) s_q_lookup = draft_probs_sub[static_cast<size_t>(i) * sub_vocab + s];
+                if (ids_i[s] == static_cast<int32_t>(dt)) s_q_lookup = draft_probs_sub[static_cast<size_t>(i) * sub_vocab + s];
             }
         } else {
             if (tid == 0) s_q_lookup = 1.0f;
@@ -957,7 +961,8 @@ void sampler_speculative_sparse_accept_kernel(
             __syncthreads();
             if (draft_probs_sub != nullptr && sub_to_full != nullptr) {
                 const float* qs = draft_probs_sub + static_cast<size_t>(a) * sub_vocab;
-                for (int s = tid; s < sub_vocab; s += 256) q_expanded_scratch[sub_to_full[s]] = qs[s];
+                const int32_t* ids_a = per_slot_sub_ids ? (sub_to_full + static_cast<size_t>(a) * sub_vocab) : sub_to_full;
+                for (int s = tid; s < sub_vocab; s += 256) q_expanded_scratch[ids_a[s]] = qs[s];
             } else if (tid == 0) {
                 q_expanded_scratch[draft_tokens[a]] = 1.0f;
             }
@@ -1056,7 +1061,8 @@ void launch_speculative_verify_248k(
     void* d_scratch,
     int32_t* d_out_num_accepted,
     int64_t* d_out_emitted_tokens,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool per_slot_sub_ids
 ) {
     constexpr int V = ModelConfig::VOCAB_SIZE;
     constexpr int NB = 128;
@@ -1098,7 +1104,7 @@ void launch_speculative_verify_248k(
     sampler_speculative_sparse_accept_kernel<<<1, 256, 0, stream>>>(
         d_target_logits, row_max, row_inv_z, cand_ids, cand_prob, cand_cnt, sparse_ok,
         d_draft_tokens, d_draft_probs_full, d_draft_probs_sub, d_sub_to_full,
-        q_exp, fb_probs, sub_vocab, K, V, inv_temp, params.top_p, params.top_k,
+        q_exp, fb_probs, sub_vocab, per_slot_sub_ids ? 1 : 0, K, V, inv_temp, params.top_p, params.top_k,
         params.seed, step_counter, d_out_num_accepted, d_out_emitted_tokens);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }

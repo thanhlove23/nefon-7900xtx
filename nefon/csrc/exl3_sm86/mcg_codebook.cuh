@@ -441,6 +441,33 @@ __device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv(
 #endif
 }
 
+// Fast per-warp LDS transpose for Ampere m16n8k16 Operand-A -> gfx11/gfx12 16x16x16 WMMA operand.
+// Replaces 16 ds_bpermute instructions with 4 ds_write_b32 + 2 ds_read_b128 (0 bank conflicts with stride 12).
+__device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv_lds(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int lane, uint32_t (*s_w)[12]
+) {
+    const int wr  = lane >> 2;
+    const int wc  = lane & 3;
+    const int l16 = lane & 15;
+    const int hi  = lane >> 4;
+    s_w[wr][wc]         = a0;
+    s_w[wr + 8][wc]     = a1;
+    s_w[wr][wc + 4]     = a2;
+    s_w[wr + 8][wc + 4] = a3;
+#if defined(NEFON_HIP_WMMA_GFX11)
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+    __syncthreads();
+#endif
+    const wmma_hv_t res = ld_wmma_hv(&s_w[l16][0], hi);
+#if defined(NEFON_HIP_WMMA_GFX11)
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+    __syncthreads();
+#endif
+    return res;
+}
+
 // Convert Ampere m16n8k16 Operand-B registers (b0,b1 holding 8 rows x 16 cols across the warp)
 // into native 16x16x16 WMMA operand layout (rows 0..7 valid, rows 8..15 zero-padded).
 __device__ __forceinline__ wmma_hv_t mma_b8_to_wmma_hv(uint32_t b0, uint32_t b1, int lane) {

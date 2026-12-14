@@ -268,7 +268,8 @@ void launch_ple_engram_forward(
     int M,
     cudaStream_t stream,
     bool reset_per_64 = false,
-    uint32_t span_reset_mask = 0xFFFFFFFFu
+    uint32_t span_reset_mask = 0xFFFFFFFFu,
+    const int32_t* d_branch_b_idx = nullptr
 );
 
 // ============================================================================
@@ -291,7 +292,15 @@ void launch_gdn_forward(
     const PhotonGdnLayerGate* photon_gate = nullptr, // optional M4 Post-L2 PHOTON coarse jump-step gate
     bool reset_per_64 = false,                       // true => independent/merged 64-tok chunks!
     uint32_t span_reset_mask = 0xFFFFFFFFu,          // bit c = 1 => reset chunk c to s_anchor_f16 (or 0); 0 => continuous!
-    const half* s_anchor_layer_f16 = nullptr         // optional [32, 128, 128] FP16 stationary GDN seed for span refresh!
+    const half* s_anchor_layer_f16 = nullptr,        // optional [32, 128, 128] FP16 stationary GDN seed for span refresh!
+    const int32_t* d_branch_b_idx = nullptr          // optional 2-branch tree verify fork index (0 = linear; >0 = slot forks from 0)
+);
+
+// Compact winning Branch B slot `branch_b_idx` -> slot 1 in GDN + PLE replay rings before partial commit
+void launch_compact_recurrent_branch_b(
+    DualSlotRecurrentState& state,
+    int branch_b_idx,
+    cudaStream_t stream
 );
 
 // Commit accepted tokens `num_accepted` (in 1..K+1) after speculative verify:
@@ -328,7 +337,18 @@ void launch_qsa_forward(
     cublasHandle_t cublas = nullptr,     // optional cuBLAS handle for fast M>8 Tensor-Core indexer scoring
     bool speculative_verify = false,     // when true, saves committed idx_raw & replay keys for exact rollback
     const QsaPhotonCoarseHooks* photon = nullptr, // optional M4 Post-L2 PHOTON coarse Mode A/B + trace hooks
-    const Tier2ColdKvPool* tier2 = nullptr        // optional M4 Tier-2 Host DRAM Cold KV overflow
+    const Tier2ColdKvPool* tier2 = nullptr,       // optional M4 Tier-2 Host DRAM Cold KV overflow
+    const int32_t* d_branch_b_idx = nullptr       // optional 2-branch tree verify fork index (0 = linear; >0 = slot forks from 0)
+);
+
+// Compact winning Branch B slot `past_len_before + branch_b_idx` -> `past_len_before + 1` in QSA KV + indexer
+void launch_compact_qsa_branch_b(
+    QsaPagedKvCache& kv,
+    const Qwen4ModelWeights& weights,
+    int past_len_before,
+    int branch_b_idx,
+    cudaStream_t stream,
+    const Tier2ColdKvPool* tier2 = nullptr
 );
 
 // Commit accepted tokens `num_accepted` (in 1..total_verify) for all 10 QSA layers' indexer tail buffer

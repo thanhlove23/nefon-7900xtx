@@ -106,6 +106,8 @@ struct EngineRuntimeConfig {
     bool load_dfly2 = false;             // Milestone 3 130 MiB DFly2 Cross-QSA drafter
     bool ngram_draft = true;             // prompt-lookup (n-gram) speculative drafting; off = bit-reproducible greedy
     std::string dfly2_path;              // Path to quantized .hfd file
+    bool load_dflash2 = false;           // RadixArk Qwen4-35B-A3B DFlash-2 Block-8 drafter
+    std::string dflash2_path;            // Path to DFlash-2 model dir / safetensors
     int dfly2_draft_k = 5;               // Speculative draft length (1..5)
     bool dfly2_draft_k_explicit = false; // True when set explicitly via --draft-k
     // In-place session resume and guest requests. Off by default: on a long PHOTON

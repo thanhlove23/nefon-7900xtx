@@ -47,10 +47,12 @@ void gdn_causal_conv1d_silu_kernel(
     half* __restrict__ state_out,        // [8192, 3]
     float* __restrict__ qkv_out,         // [M, 8192] FP32 post-SiLU
     int M,
-    half* __restrict__ replay_raw = nullptr // optional [M, 8192] raw copy for spec rollback
+    half* __restrict__ replay_raw = nullptr, // optional [M, 8192] raw copy for spec rollback
+    const int32_t* __restrict__ d_branch_b_idx = nullptr
 ) {
     constexpr int C = ModelConfig::GDN_QKV_DIM;        // 8192
     constexpr int S = ModelConfig::GDN_CONV_STATE_LEN; // 3
+    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
 
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -65,6 +67,12 @@ void gdn_causal_conv1d_silu_kernel(
     float h2 = __half2float(state_in[c * S + 2]);
 
     for (int t = 0; t < M; ++t) {
+        if (branch_b > 0 && t == branch_b) {
+            // Reset causal conv1d history to exact state after anchor t = 0
+            h0 = __half2float(state_in[c * S + 1]);
+            h1 = __half2float(state_in[c * S + 2]);
+            h2 = __half2float(qkv_in[c]);
+        }
         const size_t off = static_cast<size_t>(t) * C + c;
         const half xh = qkv_in[off];
         if (replay_raw != nullptr) replay_raw[off] = xh;
@@ -285,12 +293,14 @@ void gdn_register_sweep_kernel(
     float* __restrict__ replay_v,        // [M, 32, 128] or nullptr
     float* __restrict__ replay_g,        // [M, 32] or nullptr
     float* __restrict__ replay_beta,     // [M, 32] or nullptr
-    int M
+    int M,
+    const int32_t* __restrict__ d_branch_b_idx = nullptr
 ) {
     constexpr int DK = ModelConfig::GDN_K_HEAD_DIM; // 128
     constexpr int DV = ModelConfig::GDN_V_HEAD_DIM; // 128
     constexpr int V_SLICE = 32;                     // 4 CTAs cover DV=128
     constexpr int K_PER = 16;                       // 8 warps x 16 = 128
+    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
 
     const int vh = blockIdx.x;        // 0..31
     const int vs = blockIdx.y;        // 0..3
@@ -303,6 +313,7 @@ void gdn_register_sweep_kernel(
     const int k_base = warp * K_PER;
 
     const float* s_in_vh = state_in + (static_cast<size_t>(vh) * DK + k_base) * DV + v_base + lane;
+    float* s_out_vh      = state_out + (static_cast<size_t>(vh) * DK + k_base) * DV + v_base + lane;
     float s_reg[K_PER];
     #pragma unroll
     for (int r = 0; r < K_PER; ++r) {
@@ -318,6 +329,14 @@ void gdn_register_sweep_kernel(
     const float q_scale = 1.0f / sqrtf(float(DK));
 
     for (int t = 0; t < M; ++t) {
+        if (branch_b > 0 && t == branch_b) {
+            // Reload S_after_0 spilled to state_out after t = 0 (0 extra VRAM, 0 extra VGPRs!)
+            // Normal global load (not __ldg) since state_out is written earlier in this kernel.
+            #pragma unroll
+            for (int r = 0; r < K_PER; ++r) {
+                s_reg[r] = s_out_vh[r * DV];
+            }
+        }
         const float* row = qkv + static_cast<size_t>(t) * ModelConfig::GDN_QKV_DIM;
         float q_k = 0.0f, k_k = 0.0f;
         if (tid < DK) {
@@ -401,13 +420,21 @@ void gdn_register_sweep_kernel(
                         + (s_warp_red[4][tid] + s_warp_red[5][tid]) + (s_warp_red[6][tid] + s_warp_red[7][tid]);
             core_out[(static_cast<size_t>(t) * 32 + vh) * DV + v_base + tid] = out_v;
         }
+        if (branch_b > 0 && t == 0) {
+            // Spill S_after_0 to state_out (working slot, unused by full-accept swap when branch_b > 0)
+            #pragma unroll
+            for (int r = 0; r < K_PER; ++r) {
+                s_out_vh[r * DV] = s_reg[r];
+            }
+        }
         if (t + 1 < M) __syncthreads();
     }
 
-    float* s_out_vh = state_out + (static_cast<size_t>(vh) * DK + k_base) * DV + v_base + lane;
-    #pragma unroll
-    for (int r = 0; r < K_PER; ++r) {
-        s_out_vh[r * DV] = s_reg[r];
+    if (branch_b == 0) {
+        #pragma unroll
+        for (int r = 0; r < K_PER; ++r) {
+            s_out_vh[r * DV] = s_reg[r];
+        }
     }
 }
 
@@ -1574,7 +1601,8 @@ void launch_gdn_forward(
     const PhotonGdnLayerGate* photon_gate,
     bool reset_per_64,
     uint32_t span_reset_mask,
-    const half* s_anchor_layer_f16
+    const half* s_anchor_layer_f16,
+    const int32_t* d_branch_b_idx
 ) {
     ScratchBumpAllocator sb(scratch, (M > 1024) ? (640ULL << 20) : (340ULL << 20));
     auto* qkv_raw_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::GDN_QKV_DIM);
@@ -1679,7 +1707,7 @@ void launch_gdn_forward(
             }
         } else {
             gdn_causal_conv1d_silu_kernel<<<ModelConfig::GDN_QKV_DIM / 128, 128, 0, stream>>>(
-                qkv_raw_f16, gdn.conv1d, conv_in, conv_out, qkv_conv_f32, M, rep_raw);
+                qkv_raw_f16, gdn.conv1d, conv_in, conv_out, qkv_conv_f32, M, rep_raw, d_branch_b_idx);
         }
     }
 
@@ -1716,7 +1744,7 @@ void launch_gdn_forward(
     } else {
         dim3 grid_sweep(ModelConfig::GDN_NUM_V_HEADS, ModelConfig::GDN_V_HEAD_DIM / 32);
         gdn_register_sweep_kernel<<<grid_sweep, 256, 0, stream>>>(
-            qkv_conv_f32, g_f32, beta_f32, s_in, s_out, core_f32, rep_k, rep_v, rep_g, rep_b, M);
+            qkv_conv_f32, g_f32, beta_f32, s_in, s_out, core_f32, rep_k, rep_v, rep_g, rep_b, M, d_branch_b_idx);
     }
 
     // 5. Fused Sigmoid GatedRMSNorm + WHT128(out_proj.suh) -> out_proj (6-bpw, 4096 -> 2048, FP32 output)
@@ -1887,6 +1915,60 @@ void launch_commit_recurrent_state(
         state.ple_conv[state.committed], state.ple_replay_normed,
         num_accepted);
 
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ __launch_bounds__(256)
+void compact_recurrent_branch_b_kernel(
+    float* __restrict__ replay_k,       // [30][8][2048]
+    float* __restrict__ replay_v,       // [30][8][4096]
+    float* __restrict__ replay_g,       // [30][8][32]
+    float* __restrict__ replay_beta,    // [30][8][32]
+    half* __restrict__ replay_qkv_raw,  // [30][8][8192]
+    half* __restrict__ ple_replay_norm, // [8][8192]
+    int src_slot
+) {
+    const int layer = blockIdx.y; // 0..29 = GDN, 30 = PLE
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (layer < ModelConfig::NUM_GDN_LAYERS) {
+        const size_t base_raw = static_cast<size_t>(layer) * DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::GDN_QKV_DIM;
+        if (c < ModelConfig::GDN_QKV_DIM) {
+            replay_qkv_raw[base_raw + 1 * ModelConfig::GDN_QKV_DIM + c] =
+                replay_qkv_raw[base_raw + static_cast<size_t>(src_slot) * ModelConfig::GDN_QKV_DIM + c];
+        }
+        if (c < ModelConfig::GDN_V_DIM) {
+            const size_t base_v = static_cast<size_t>(layer) * DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::GDN_V_DIM;
+            replay_v[base_v + 1 * ModelConfig::GDN_V_DIM + c] =
+                replay_v[base_v + static_cast<size_t>(src_slot) * ModelConfig::GDN_V_DIM + c];
+        }
+        if (c < ModelConfig::GDN_K_DIM) {
+            const size_t base_k = static_cast<size_t>(layer) * DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::GDN_K_DIM;
+            replay_k[base_k + 1 * ModelConfig::GDN_K_DIM + c] =
+                replay_k[base_k + static_cast<size_t>(src_slot) * ModelConfig::GDN_K_DIM + c];
+        }
+        if (c < ModelConfig::GDN_NUM_V_HEADS) {
+            const size_t base_gb = static_cast<size_t>(layer) * DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::GDN_NUM_V_HEADS;
+            replay_g[base_gb + 1 * ModelConfig::GDN_NUM_V_HEADS + c] =
+                replay_g[base_gb + static_cast<size_t>(src_slot) * ModelConfig::GDN_NUM_V_HEADS + c];
+            replay_beta[base_gb + 1 * ModelConfig::GDN_NUM_V_HEADS + c] =
+                replay_beta[base_gb + static_cast<size_t>(src_slot) * ModelConfig::GDN_NUM_V_HEADS + c];
+        }
+    } else if (c < ModelConfig::HC_FLAT_DIM) {
+        ple_replay_norm[1 * ModelConfig::HC_FLAT_DIM + c] =
+            ple_replay_norm[static_cast<size_t>(src_slot) * ModelConfig::HC_FLAT_DIM + c];
+    }
+}
+
+void launch_compact_recurrent_branch_b(
+    DualSlotRecurrentState& state,
+    int branch_b_idx,
+    cudaStream_t stream
+) {
+    if (branch_b_idx <= 1 || branch_b_idx >= DualSlotRecurrentState::MAX_VERIFY_TOK) return;
+    dim3 grid(ModelConfig::GDN_QKV_DIM / 256, ModelConfig::NUM_GDN_LAYERS + 1);
+    compact_recurrent_branch_b_kernel<<<grid, 256, 0, stream>>>(
+        state.gdn_replay_k, state.gdn_replay_v, state.gdn_replay_g, state.gdn_replay_beta,
+        state.gdn_replay_qkv_raw, state.ple_replay_normed, branch_b_idx);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

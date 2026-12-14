@@ -43,7 +43,7 @@ void launch_speculative_verify_248k(
     const int64_t* d_draft_tokens,    // [K]
     const float* d_draft_probs_full,  // [K, 248320] or nullptr
     const float* d_draft_probs_sub,   // [K, sub_vocab] or nullptr
-    const int32_t* d_sub_to_full,     // [sub_vocab] or nullptr
+    const int32_t* d_sub_to_full,     // [sub_vocab] (or [K, sub_vocab] when per_slot_sub_ids=true) or nullptr
     int sub_vocab,
     int K,
     const SamplingParams& params,
@@ -51,7 +51,8 @@ void launch_speculative_verify_248k(
     void* d_scratch,                  // >= 16 MiB
     int32_t* d_out_num_accepted,      // [1] GPU output: a in 0..K
     int64_t* d_out_emitted_tokens,    // [K + 1] GPU output: accepted drafts + bonus/correction token
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool per_slot_sub_ids = false
 );
 
 } // namespace hf

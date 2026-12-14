@@ -120,9 +120,11 @@ void qsa_q_norm_rope_kernel(
     half* __restrict__ gate_out,        // [M, 16, 256] FP16
     int past_len_arg, const int32_t* __restrict__ d_past_len, int M,
     float pos_scale = 1.0f, float pos_bias = 0.0f,
-    const int32_t* __restrict__ d_span_starts = nullptr
+    const int32_t* __restrict__ d_span_starts = nullptr,
+    const int32_t* __restrict__ d_branch_b_idx = nullptr
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
     constexpr int D = ModelConfig::QSA_HEAD_DIM;  // 256
     constexpr int R = ModelConfig::QSA_ROPE_DIM;  // 64
     constexpr int HALF_R = R / 2;                 // 32
@@ -164,7 +166,8 @@ void qsa_q_norm_rope_kernel(
         } else if (pos_scale != 1.0f || pos_bias != 0.0f) {
             pos = float(past_len) + pos_scale * float(m) + pos_bias; // PHOTON chunk-center RoPE
         } else {
-            pos = qsa_rope_pos(pair, past_len + m);
+            const int pos_delta = (branch_b > 0 && m == branch_b) ? 1 : m;
+            pos = qsa_rope_pos(pair, past_len + pos_delta);
         }
         const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
         const float ang = pos * inv_freq;
@@ -200,9 +203,11 @@ void qsa_kv_norm_rope_quant_store_kernel(
     half* __restrict__ t2_vs,
     const int32_t* __restrict__ d_span_starts = nullptr,
     int span_halo_tokens = 0,
-    uint32_t span_reset_mask = 0xFFFFFFFFu
+    uint32_t span_reset_mask = 0xFFFFFFFFu,
+    const int32_t* __restrict__ d_branch_b_idx = nullptr
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
     constexpr int D = ModelConfig::QSA_HEAD_DIM;  // 256
     constexpr int R = ModelConfig::QSA_ROPE_DIM;  // 64
     constexpr int HALF_R = R / 2;                 // 32
@@ -240,10 +245,11 @@ void qsa_kv_norm_rope_quant_store_kernel(
     __syncthreads();
 
     const int pos_tok = d_span_starts ? (d_span_starts[m >> 6] + (m & 63)) : (past_len + m);
+    const int rope_tok = d_span_starts ? pos_tok : (past_len + ((branch_b > 0 && m == branch_b) ? 1 : m));
     if (d < R) {
         const int pair = (d < HALF_R) ? d : (d - HALF_R);
         // MRoPE: the slot stays the KV index; the angle follows (t, h, w).
-        const float pos = qsa_rope_pos(pair, pos_tok);
+        const float pos = qsa_rope_pos(pair, rope_tok);
         const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
         float cs, sn;
         sincosf(pos * inv_freq, &sn, &cs);
@@ -297,9 +303,11 @@ void qsa_indexer_q_norm_rope_kernel(
     float* __restrict__ idx_q_out,       // [M, 4, 128]
     int past_len_arg, const int32_t* __restrict__ d_past_len, int M,
     float pos_scale = 1.0f, float pos_bias = 0.0f,
-    const int32_t* __restrict__ d_span_starts = nullptr
+    const int32_t* __restrict__ d_span_starts = nullptr,
+    const int32_t* __restrict__ d_branch_b_idx = nullptr
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
     constexpr int D = ModelConfig::QSA_IDX_HEAD_DIM; // 128
     constexpr int R = ModelConfig::QSA_ROPE_DIM;     // 64
     constexpr int HALF_R = R / 2;                    // 32
@@ -334,7 +342,8 @@ void qsa_indexer_q_norm_rope_kernel(
         } else if (pos_scale != 1.0f || pos_bias != 0.0f) {
             pos = float(past_len) + pos_scale * float(m) + pos_bias; // PHOTON chunk-center RoPE
         } else {
-            pos = qsa_rope_pos(pair, past_len + m);
+            const int pos_delta = (branch_b > 0 && m == branch_b) ? 1 : m;
+            pos = qsa_rope_pos(pair, past_len + pos_delta);
         }
         const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
         float cs, sn;
@@ -982,15 +991,17 @@ void qsa_select_top512_blocks_kernel(
     uint32_t* __restrict__ d_unexact_blk_hits = nullptr,
     const int32_t* __restrict__ d_lazy_max_blk = nullptr,
     bool hard_mask = false,
-    int ksel_cap = ModelConfig::QSA_IDX_TOPK_BLOCKS
+    int ksel_cap = ModelConfig::QSA_IDX_TOPK_BLOCKS,
+    const int32_t* __restrict__ d_branch_b_idx = nullptr
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
     const int abs_pos = d_span_starts
         ? (d_span_starts[(m_global_off + m) >> 6] + ((m_global_off + m) & 63))
-        : (past_len + (m + 1) * query_stride - 1);
+        : ((branch_b > 0 && m == branch_b) ? past_len : (past_len + (m + 1) * query_stride - 1));
     const int nb_q = min((abs_pos + 1) >> 2, score_stride);
     const int KSEL = min(ksel_cap, nb_q);
     if (tid == 0) sel_counts[m] = KSEL;
@@ -1303,10 +1314,12 @@ void qsa_gqa_int8_attend_gate_kernel(
     int past_len_arg, const int32_t* __restrict__ d_past_len, int M, bool sparse,
     int vram_cap,
     const int8_t* __restrict__ t2_k, const int8_t* __restrict__ t2_v,
-    const half* __restrict__ t2_ks, const half* __restrict__ t2_vs
+    const half* __restrict__ t2_ks, const half* __restrict__ t2_vs,
+    const int32_t* __restrict__ d_branch_b_idx = nullptr
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
     const int m = blockIdx.x;
     const int qh = blockIdx.y; // 0..15
     if (m >= M) return;
@@ -1384,9 +1397,10 @@ void qsa_gqa_int8_attend_gate_kernel(
     };
 
     const int abs_pos = past_len + m;
+    const bool is_bb = (branch_b > 0 && m == branch_b);
     if (!sparse || abs_pos < ModelConfig::QSA_SPARSE_THRESHOLD) {
         for (int tok = warp; tok <= abs_pos; tok += 8) {
-            attend_token_warp(tok);
+            if (!is_bb || tok <= past_len || tok == abs_pos) attend_token_warp(tok);
         }
     } else {
         const int n_sel = sel_cnts[m];
@@ -1489,10 +1503,12 @@ void qsa_gqa8_splitkv_attend_kernel(
     const half* __restrict__ t2_ks, const half* __restrict__ t2_vs,
     const uint8_t* __restrict__ exact_blk_mask = nullptr,
     const int32_t* __restrict__ d_lazy_max_blk = nullptr,
-    float comp_logit_bias = 0.0f
+    float comp_logit_bias = 0.0f,
+    const int32_t* __restrict__ d_branch_b_idx = nullptr
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
     const int lazy_max_blk = (exact_blk_mask && d_lazy_max_blk && comp_logit_bias > 0.0f) ? *d_lazy_max_blk : 0;
     const int split = blockIdx.x;
     const int kvh   = blockIdx.y; // 0..1
@@ -1608,12 +1624,17 @@ void qsa_gqa8_splitkv_attend_kernel(
     };
 
     const int abs_pos = past_len + m;
+    const bool is_bb = (branch_b > 0 && m == branch_b);
     if (!sparse || abs_pos < ModelConfig::QSA_SPARSE_THRESHOLD) {
         const int n_tiles = (abs_pos + 4) >> 2;
         for (int ti = split; ti < n_tiles; ti += S_SPLITS) {
             const int b = ti * 4;
-            process_tile4(b <= abs_pos ? b : -1, b + 1 <= abs_pos ? b + 1 : -1,
-                          b + 2 <= abs_pos ? b + 2 : -1, b + 3 <= abs_pos ? b + 3 : -1);
+            auto vt = [&](int tok) -> int {
+                if (tok > abs_pos) return -1;
+                if (is_bb && tok > past_len && tok < abs_pos) return -1;
+                return tok;
+            };
+            process_tile4(vt(b), vt(b + 1), vt(b + 2), vt(b + 3));
         }
     } else {
         const int n_sel = sel_cnts[m];
@@ -1624,10 +1645,19 @@ void qsa_gqa8_splitkv_attend_kernel(
                           b + 2 <= abs_pos ? b + 2 : -1, b + 3 <= abs_pos ? b + 3 : -1);
         }
         if (split == 0) {
-            const int ts = ((abs_pos + 1) >> 2) * 4;
-            if (ts <= abs_pos) {
-                process_tile4(ts <= abs_pos ? ts : -1, ts + 1 <= abs_pos ? ts + 1 : -1,
-                              ts + 2 <= abs_pos ? ts + 2 : -1, ts + 3 <= abs_pos ? ts + 3 : -1);
+            if (is_bb) {
+                const int ts = ((past_len + 1) >> 2) * 4;
+                int rem[4] = {-1, -1, -1, -1};
+                int rn = 0;
+                for (int t = ts; t <= past_len; ++t) rem[rn++] = t;
+                rem[rn++] = abs_pos;
+                process_tile4(rem[0], rem[1], rem[2], rem[3]);
+            } else {
+                const int ts = ((abs_pos + 1) >> 2) * 4;
+                if (ts <= abs_pos) {
+                    process_tile4(ts <= abs_pos ? ts : -1, ts + 1 <= abs_pos ? ts + 1 : -1,
+                                  ts + 2 <= abs_pos ? ts + 2 : -1, ts + 3 <= abs_pos ? ts + 3 : -1);
+                }
             }
         }
     }
@@ -3034,6 +3064,164 @@ static void launch_qsa_dense_index_qk_f16(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+struct QsaIdxNormPtrs {
+    const float* p[ModelConfig::NUM_QSA_LAYERS];
+};
+
+// Compact winning Branch B slot `past_len_before + branch_b_idx` -> `past_len_before + 1`
+// across all 10 QSA layers (INT8 K/V + scales + idx_raw_replay + pooled block if completed at +1).
+__global__ __launch_bounds__(256)
+void qsa_compact_branch_b_kernel(
+    int8_t* __restrict__ k_int8,
+    int8_t* __restrict__ v_int8,
+    half* __restrict__ k_scale,
+    half* __restrict__ v_scale,
+    half* __restrict__ idx_pool,
+    const half* __restrict__ idx_saved_all,  // [10, 4, 128]
+    half* __restrict__ idx_replay_all,       // [10, 8, 128]
+    QsaIdxNormPtrs idx_k_norms,
+    int past_len_before,
+    int branch_b_idx,
+    int vram_cap,
+    int vram_blocks,
+    int8_t* __restrict__ t2_k,
+    int8_t* __restrict__ t2_v,
+    half* __restrict__ t2_ks,
+    half* __restrict__ t2_vs,
+    half* __restrict__ t2_idx,
+    int t2_cap,
+    int t2_blocks
+) {
+    constexpr int D = ModelConfig::QSA_HEAD_DIM;     // 256
+    constexpr int ID = ModelConfig::QSA_IDX_HEAD_DIM; // 128
+    constexpr int R = ModelConfig::QSA_ROPE_DIM;      // 64
+    constexpr int HALF_R = R / 2;
+
+    const int l = blockIdx.x; // 0..9
+    const int d = threadIdx.x; // 0..255
+
+    const int src_pos = past_len_before + branch_b_idx;
+    const int dst_pos = past_len_before + 1;
+    const size_t l_kv_stride = static_cast<size_t>(vram_cap) * 2 * D;
+    const size_t l_sc_stride = static_cast<size_t>(vram_cap) * 2 * 8;
+    const size_t t2_kv_stride = static_cast<size_t>(t2_cap) * 2 * D;
+    const size_t t2_sc_stride = static_cast<size_t>(t2_cap) * 2 * 8;
+
+    const bool src_t2 = (t2_k != nullptr && src_pos >= vram_cap);
+    const bool dst_t2 = (t2_k != nullptr && dst_pos >= vram_cap);
+    const int src_eff = src_t2 ? (src_pos - vram_cap) : src_pos;
+    const int dst_eff = dst_t2 ? (dst_pos - vram_cap) : dst_pos;
+
+    int8_t* sk = src_t2 ? (t2_k + l * t2_kv_stride) : (k_int8 + l * l_kv_stride);
+    int8_t* sv = src_t2 ? (t2_v + l * t2_kv_stride) : (v_int8 + l * l_kv_stride);
+    int8_t* dk = dst_t2 ? (t2_k + l * t2_kv_stride) : (k_int8 + l * l_kv_stride);
+    int8_t* dv = dst_t2 ? (t2_v + l * t2_kv_stride) : (v_int8 + l * l_kv_stride);
+    half* sks  = src_t2 ? (t2_ks + l * t2_sc_stride) : (k_scale + l * l_sc_stride);
+    half* svs  = src_t2 ? (t2_vs + l * t2_sc_stride) : (v_scale + l * l_sc_stride);
+    half* dks  = dst_t2 ? (t2_ks + l * t2_sc_stride) : (k_scale + l * l_sc_stride);
+    half* dvs  = dst_t2 ? (t2_vs + l * t2_sc_stride) : (v_scale + l * l_sc_stride);
+
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const size_t soff = (static_cast<size_t>(src_eff) * 2 + h) * D + d;
+        const size_t doff = (static_cast<size_t>(dst_eff) * 2 + h) * D + d;
+        dk[doff] = sk[soff];
+        dv[doff] = sv[soff];
+        if (d < 8) {
+            const size_t ssc = (static_cast<size_t>(src_eff) * 2 + h) * 8 + d;
+            const size_t dsc = (static_cast<size_t>(dst_eff) * 2 + h) * 8 + d;
+            dks[dsc] = sks[ssc];
+            dvs[dsc] = svs[ssc];
+        }
+    }
+
+    // Copy idx_raw_replay[l][branch_b_idx] -> idx_raw_replay[l][1]
+    half* rep = idx_replay_all + static_cast<size_t>(l) * 8 * ID;
+    if (d < ID) {
+        rep[1 * ID + d] = rep[static_cast<size_t>(branch_b_idx) * ID + d];
+    }
+    __syncthreads();
+
+    // If position `past_len_before + 1` completes a 4-token indexer block (slot == 3),
+    // recompute that pooled block from idx_saved[0..1] + rep[0] + rep[1] (exact!)
+    if ((dst_pos & 3) == 3) {
+        __shared__ float s_red[4];
+        __shared__ float s_k[R];
+        float avg = 0.0f;
+        if (d < ID) {
+            const half* sav = idx_saved_all + static_cast<size_t>(l) * 4 * ID;
+            avg = 0.25f * (__half2float(sav[0 * ID + d])
+                         + __half2float(sav[1 * ID + d])
+                         + __half2float(rep[0 * ID + d])
+                         + __half2float(rep[1 * ID + d]));
+            float sq = avg * avg;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+            if ((d & 31) == 0) s_red[d >> 5] = sq;
+        }
+        __syncthreads();
+        if (d == 0) {
+            s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(ID) + ModelConfig::RMS_NORM_EPS);
+        }
+        __syncthreads();
+
+        float kn = 0.0f;
+        if (d < ID) {
+            kn = avg * s_red[0] * idx_k_norms.p[l][d];
+            if (d < R) s_k[d] = kn;
+        }
+        __syncthreads();
+        if (d < ID) {
+            if (d < R) {
+                const int pair = (d < HALF_R) ? d : (d - HALF_R);
+                const float start_pos = qsa_rope_pos(pair, dst_pos - 3);
+                const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
+                float cs, sn;
+                sincosf(start_pos * inv_freq, &sn, &cs);
+                kn = (d < HALF_R) ? (s_k[pair] * cs - s_k[pair + HALF_R] * sn)
+                                  : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
+            }
+            const int blk_id = dst_pos >> 2;
+            if (blk_id < vram_blocks) {
+                idx_pool[(static_cast<size_t>(l) * vram_blocks + blk_id) * ID + d] = __float2half(kn);
+            } else if (t2_idx != nullptr) {
+                t2_idx[(static_cast<size_t>(l) * t2_blocks + (blk_id - vram_blocks)) * ID + d] = __float2half(kn);
+            }
+        }
+    }
+}
+
+void launch_compact_qsa_branch_b(
+    QsaPagedKvCache& kv,
+    const Qwen4ModelWeights& weights,
+    int past_len_before,
+    int branch_b_idx,
+    cudaStream_t stream,
+    const Tier2ColdKvPool* tier2
+) {
+    if (branch_b_idx <= 1) return;
+    QsaIdxNormPtrs ptrs{};
+    for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
+        if (weights.layers[l].is_qsa) {
+            ptrs.p[ModelConfig::qsa_layer_ordinal(l)] = weights.layers[l].qsa.idx_k_norm_p1;
+        }
+    }
+    const int vram_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+    const bool has_t2 = (tier2 && tier2->enabled);
+    qsa_compact_branch_b_kernel<<<ModelConfig::NUM_QSA_LAYERS, 256, 0, stream>>>(
+        kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
+        kv.idx_raw_saved, kv.idx_raw_replay, ptrs,
+        past_len_before, branch_b_idx, kv.max_tokens, vram_blocks,
+        has_t2 ? tier2->d_k_int8 : nullptr,
+        has_t2 ? tier2->d_v_int8 : nullptr,
+        has_t2 ? tier2->d_k_scale : nullptr,
+        has_t2 ? tier2->d_v_scale : nullptr,
+        has_t2 ? tier2->d_idx_pool : nullptr,
+        has_t2 ? tier2->cold_max_tokens : 0,
+        has_t2 ? (tier2->cold_max_tokens / 4) : 0);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void launch_qsa_forward(
     const half* x_f16,
     const QSAWeights& qsa,
@@ -3049,7 +3237,8 @@ void launch_qsa_forward(
     cublasHandle_t cublas,
     bool speculative_verify,
     const QsaPhotonCoarseHooks* photon,
-    const Tier2ColdKvPool* tier2
+    const Tier2ColdKvPool* tier2,
+    const int32_t* d_branch_b_idx
 ) {
     const bool photon_mode_a = (photon != nullptr && photon->skip_layer != nullptr && !photon->mode_b_recgen);
     const bool trace_exact   = (photon != nullptr && photon->trace_attend_exact_kv);
@@ -3165,10 +3354,10 @@ void launch_qsa_forward(
         const int span_halo_toks = (photon != nullptr && d_span_starts != nullptr) ? photon->span_halo_tokens : 0;
         const uint32_t span_rmask = (photon != nullptr && d_span_starts != nullptr) ? photon->span_reset_mask : 0xFFFFFFFFu;
         qsa_q_norm_rope_kernel<<<dim3(M, 16), 256, 0, stream>>>(
-            qg_f32, qsa.q_norm_p1, q_f32, gate_f16, past_len, d_past_len, M, 1.0f, 0.0f, d_span_starts);
+            qg_f32, qsa.q_norm_p1, q_f32, gate_f16, past_len, d_past_len, M, 1.0f, 0.0f, d_span_starts, d_branch_b_idx);
         qsa_kv_norm_rope_quant_store_kernel<<<dim3(M, 2), 256, 0, stream>>>(
             k_f32, v_f32, qsa.k_norm_p1, k_cache_l, v_cache_l, k_sc_l, v_sc_l, past_len, d_past_len, M,
-            kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, d_span_starts, span_halo_toks, span_rmask);
+            kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, d_span_starts, span_halo_toks, span_rmask, d_branch_b_idx);
         if (d_span_starts != nullptr) {
             const int num_blks = M >> 2;
             if (num_blks > 0) {
@@ -3205,7 +3394,7 @@ void launch_qsa_forward(
     if (use_sparse) {
         const int score_stride = (d_past_len != nullptr) ? vram_blocks : (max_end_pos >> 2);
         qsa_indexer_q_norm_rope_kernel<<<dim3(M, 4), 128, 0, stream>>>(
-            idx_qk_f32, qsa.idx_q_norm_p1, idx_q_f32, past_len, d_past_len, M, pos_scale, pos_bias, d_span_starts);
+            idx_qk_f32, qsa.idx_q_norm_p1, idx_q_f32, past_len, d_past_len, M, pos_scale, pos_bias, d_span_starts, d_branch_b_idx);
 
         sel_blks = sb.alloc_typed<int32_t>(static_cast<size_t>(M) * 512);
         sel_cnts = sb.alloc_typed<int32_t>(M);
@@ -3359,7 +3548,8 @@ void launch_qsa_forward(
             qsa_select_top512_blocks_kernel<<<M, 256, 0, stream>>>(
                 scores, sel_blks, sel_cnts, past_len, d_past_len, M, score_stride, 1,
                 nullptr, 0, 0, nullptr, 0,
-                kv.d_exact_blk_mask, kv.d_unexact_blk_hits, kv.d_lazy_max_blk, diag_hard_mask_d || v4_mask_dec);
+                kv.d_exact_blk_mask, kv.d_unexact_blk_hits, kv.d_lazy_max_blk, diag_hard_mask_d || v4_mask_dec,
+                ModelConfig::QSA_IDX_TOPK_BLOCKS, d_branch_b_idx);
             static const int diag_pf_mode_d = []() {
                 const char* s = std::getenv("HF_DIAG_POST_FILTER");
                 return s ? std::atoi(s) : 0;
@@ -3432,14 +3622,14 @@ void launch_qsa_forward(
                 sel_blks, sel_cnts, p_max, p_sum, p_acc,
                 past_len, d_past_len, M, S_SPLITS, use_sparse,
                 kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l,
-                kv.d_exact_blk_mask, kv.d_lazy_max_blk, eff_comp_bias);
+                kv.d_exact_blk_mask, kv.d_lazy_max_blk, eff_comp_bias, d_branch_b_idx);
             qsa_gqa8_splitkv_merge_gate_wht_kernel<<<dim3(M, 16), 256, 0, stream>>>(
                 p_max, p_sum, p_acc, gate_f16, qsa.o_proj.suh, attn_f16, M, S_SPLITS);
         } else {
             qsa_gqa_int8_attend_gate_kernel<<<dim3(M, 16), 256, 0, stream>>>(
                 q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
                 sel_blks, sel_cnts, qsa.o_proj.suh, attn_f16, past_len, d_past_len, M, false,
-                kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l);
+                kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, d_branch_b_idx);
         }
         launch_exl3_linear_prerotated(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
     } else {

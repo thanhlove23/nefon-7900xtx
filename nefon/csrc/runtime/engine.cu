@@ -1072,7 +1072,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
             std::string tb = std::to_string(guard.default_photon_dsa_turn_budget);
             setenv("HF_PHOTON_DSA_TURN_BUDGET", tb.c_str(), 1);
         }
-        if (!cfg_.dfly2_draft_k_explicit && cfg_.dfly2_draft_k != guard.default_dfly2_draft_k) {
+        if (!cfg_.load_dflash2 && !cfg_.dfly2_draft_k_explicit && cfg_.dfly2_draft_k != guard.default_dfly2_draft_k) {
             std::fprintf(stderr,
                          "[Engine] HIP dispatch guard (%s, %d CUs): defaulting dfly2_draft_k %d -> %d (override with --draft-k)\n",
                          prop.gcnArchName, prop.multiProcessorCount,
@@ -1120,6 +1120,14 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     // 3b. Load Milestone 3 DFly2 Cross-QSA Drafter (~130.5 MiB <= 148 MiB, 0 B separate KV!)
     if (cfg_.load_dfly2 && !cfg_.dfly2_path.empty()) {
         dfly2_.load(cfg_.dfly2_path, arena_, stream_compute_);
+    }
+
+    // 3b2. Load DFlash-2 Block-8 Speculative Drafter (~145 MiB Q4, zero-VRAM mmap codebooks)
+    if (cfg_.load_dflash2 && !cfg_.dflash2_path.empty()) {
+        dflash2_.init(cfg_.dflash2_path, arena_, cfg_.max_prefill_chunk, stream_compute_);
+        if (!cfg_.dfly2_draft_k_explicit) {
+            cfg_.dfly2_draft_k = Qwen4DFlash2::MAX_DRAFT;
+        }
     }
 
     // 3c. Load Milestone 4 Post-L2 PHOTON Adapter (~112.5 MiB <= 248 MiB!) + 30 MiB GDN Front-Anchor Seed
@@ -1423,6 +1431,18 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                 HF_CUDA_CHECK(cudaGraphDestroy(g));
             }
         }
+        if (dflash2_.loaded()) {
+            const int ver_m = std::max(2, std::min(cfg_.dfly2_draft_k + 1, 8));
+            const int max_pre = std::min(ver_m, 5);
+            for (int s = 0; s < 2; ++s) {
+                for (int sp = 0; sp < 2; ++sp) {
+                    for (int m = 2; m <= max_pre; ++m) {
+                        capture_verify_graph(s, m, sp);
+                    }
+                    if (ver_m > max_pre) capture_verify_graph(s, ver_m, sp);
+                }
+            }
+        }
     }
 }
 
@@ -1447,6 +1467,12 @@ void HyperFoldEngine::destroy_m1_graphs() {
                     graph_mtp_exec_[k][sp][sl] = nullptr;
                 }
             }
+        }
+    }
+    for (int k = 0; k < 8; ++k) {
+        if (graph_df2_head_exec_[k]) {
+            cudaGraphExecDestroy(graph_df2_head_exec_[k]);
+            graph_df2_head_exec_[k] = nullptr;
         }
     }
     for (int s = 0; s < 2; ++s) {
@@ -1489,7 +1515,8 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
                 d_streams_, weights_.ple,
                 d_ver_pkt_->ngram_rows, d_ver_heads_, d_ver_inv_, M * ModelConfig::PLE_NUM_HEADS,
                 state_, /*speculative_verify=*/true,
-                d_work_scratch_, cublas_, M, stream_compute_);
+                d_work_scratch_, cublas_, M, stream_compute_,
+                /*reset_per_64=*/false, 0xFFFFFFFFu, &d_ver_pkt_->branch_b_idx);
         }
 
         const auto& lw = weights_.layers[l];
@@ -1502,13 +1529,16 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
                 d_mixed_, lw.qsa, ModelConfig::qsa_layer_ordinal(l),
                 kv_, /*past_len=*/0, d_sublayer_y_, d_work_scratch_, M, stream_compute_,
                 &d_ver_pkt_->past_len, /*force_sparse_graph=*/(is_sparse != 0),
-                nullptr, /*speculative_verify=*/true, nullptr, tier2_kv_.enabled ? &tier2_kv_ : nullptr);
+                nullptr, /*speculative_verify=*/true, nullptr, tier2_kv_.enabled ? &tier2_kv_ : nullptr,
+                &d_ver_pkt_->branch_b_idx);
         } else {
             launch_gdn_forward(
                 d_mixed_, lw.gdn, ModelConfig::gdn_layer_ordinal(l),
                 state_, /*speculative_verify=*/true,
                 d_sublayer_y_, d_work_scratch_, cublas_, M, stream_compute_,
-                stream_aux_, ev_fork_, ev_join_);
+                stream_aux_, ev_fork_, ev_join_,
+                /*photon_gate=*/nullptr, /*reset_per_64=*/false, 0xFFFFFFFFu,
+                /*s_anchor_layer_f16=*/nullptr, &d_ver_pkt_->branch_b_idx);
         }
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
@@ -1522,6 +1552,12 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
+        if (dflash2_.loaded()) {
+            const int tap_slot = dflash2_.tap_slot_for_layer(l);
+            if (tap_slot >= 0) {
+                dflash2_.capture_tap(tap_slot, d_streams_, pend_y, pend_post, M, stream_compute_);
+            }
+        }
     }
 
     launch_gated_residual_mix(
@@ -1602,6 +1638,12 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
+        if (dflash2_.loaded()) {
+            const int tap_slot = dflash2_.tap_slot_for_layer(l);
+            if (tap_slot >= 0) {
+                dflash2_.capture_tap(tap_slot, d_streams_, pend_y, pend_post, 1, stream_compute_);
+            }
+        }
     }
 
     launch_gated_residual_mix(
@@ -1926,6 +1968,7 @@ void HyperFoldEngine::reset_state() {
     state_.reset(stream_compute_);
     kv_.reset();
     mtp_kv_.reset();
+    dflash2_.reset();
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
     ple_dma_in_flight_ = false;
 }
@@ -2058,6 +2101,9 @@ const float* HyperFoldEngine::forward_tokens(
         HF_CUDA_CHECK(cudaGraphLaunch(graph_m1_exec_[slot][is_sparse], stream_compute_));
 
         kv_.seq_len += 1;
+        if (dflash2_.loaded()) {
+            dflash2_.ingest_taps(kv_.seq_len - 1, 1, stream_compute_);
+        }
         state_.ple_last_ids[0] = hist3[1];
         state_.ple_last_ids[1] = hist3[2];
         append_recent_tokens(tokens, 1);
@@ -2074,6 +2120,7 @@ const float* HyperFoldEngine::forward_tokens(
         check_cancel();
         const int chunk = std::min(M - offset, cfg_.max_prefill_chunk);
         const bool is_last_chunk = (offset + chunk == M);
+        const bool need_df2_taps = dflash2_.loaded() && (offset + chunk > M - Qwen4DFlash2::SWA);
         const int past_len = kv_.seq_len;
 
         // Build 2-token PLE history prefix + current chunk tokens
@@ -2218,6 +2265,12 @@ const float* HyperFoldEngine::forward_tokens(
             pend_y = d_sublayer_y_;
             pend_post = cur_post;
             std::swap(cur_post, alt_post);
+            if (need_df2_taps) {
+                const int tap_slot = dflash2_.tap_slot_for_layer(l);
+                if (tap_slot >= 0) {
+                    dflash2_.capture_tap(tap_slot, d_streams_, pend_y, pend_post, chunk, stream_compute_);
+                }
+            }
 
             if (hooks && hooks->on_snap && (l == 0 || l == 1 || l == 2 || l == 3 || l == 39)) {
                 launch_gated_residual_apply(d_streams_, pend_y, pend_post, chunk, stream_compute_);
@@ -2294,6 +2347,12 @@ const float* HyperFoldEngine::forward_tokens(
 
         // Advance committed state & PLE 2-token history
         kv_.seq_len += chunk;
+        if (need_df2_taps) {
+            const int skip = std::max(0, (M - Qwen4DFlash2::SWA) - offset);
+            dflash2_.ingest_taps(past_len + skip, chunk - skip, stream_compute_, cublas_, d_work_scratch_, skip);
+        } else if (dflash2_.loaded()) {
+            dflash2_.set_ctx_len(past_len + chunk);
+        }
         state_.ple_last_ids[0] = hist[chunk];
         state_.ple_last_ids[1] = hist[chunk + 1];
         append_recent_tokens(tokens + offset, chunk);
@@ -2438,6 +2497,7 @@ int HyperFoldEngine::resume_session(const int64_t* tokens, int M) {
     restore_checkpoint(*c);
     kv_.seq_len = c->len;
     mtp_kv_.seq_len = std::min(mtp_kv_.seq_len, c->len);
+    if (dflash2_.loaded()) dflash2_.set_ctx_len(std::min(dflash2_.ctx_len(), c->len));
     recent_tokens_.clear();
     append_recent_tokens(tokens, c->len);
 
@@ -2791,6 +2851,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
                         prefix_ring_.pin_boundary(ph);
                     }
                 }
+                if (dflash2_.loaded()) dflash2_.invalidate_prefix(restored);
             }
         }
     } else if (resume_len > 0) {
@@ -3490,6 +3551,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
         state_.ple_last_ids[0] = save_ple0;
         state_.ple_last_ids[1] = save_ple1;
         kv_.seq_len = eff_start;
+        if (dflash2_.loaded()) dflash2_.set_ctx_len(eff_start);
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
     }
     const bool diag_reslift = (std::getenv("HF_DIAG_RESLIFT") != nullptr) && !cfg_.photon_mode_b;
@@ -4731,7 +4793,7 @@ void HyperFoldEngine::run_photon_trace_pair(
     HF_CUDA_CHECK(cudaFree(d_ceff44));
 }
 
-const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, int M) {
+const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, int M, int branch_b_idx) {
     if (!initialized_ || M <= 0 || M > DualSlotRecurrentState::MAX_VERIFY_TOK) {
         throw std::runtime_error("forward_verify_speculative requires 1 <= M <= 8");
     }
@@ -4753,12 +4815,21 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
     if (diag_prof_dec && !do_prof_ver && diag_prof_ver_cnt < 2) ++diag_prof_ver_cnt;
     if (!do_prof_ver && use_m1_cuda_graph_ && host_dma_.has_disjoint_heads() && kv_.seq_len + M <= kv_.max_tokens) {
         for (int i = 0; i < M; ++i) {
-            host_dma_.pack_m1_token_host(
-                hist + i,
-                h_ver_pkt_->embed + static_cast<size_t>(i) * ModelConfig::HIDDEN_SIZE,
-                h_ver_pkt_->ngram_rows + static_cast<size_t>(i) * ModelConfig::PLE_NUM_HEADS * host_dma_.ngram_row_words());
+            if (branch_b_idx > 0 && i == branch_b_idx) {
+                int64_t bb_hist[3] = { state_.ple_last_ids[1], tokens[0], tokens[i] };
+                host_dma_.pack_m1_token_host(
+                    bb_hist,
+                    h_ver_pkt_->embed + static_cast<size_t>(i) * ModelConfig::HIDDEN_SIZE,
+                    h_ver_pkt_->ngram_rows + static_cast<size_t>(i) * ModelConfig::PLE_NUM_HEADS * host_dma_.ngram_row_words());
+            } else {
+                host_dma_.pack_m1_token_host(
+                    hist + i,
+                    h_ver_pkt_->embed + static_cast<size_t>(i) * ModelConfig::HIDDEN_SIZE,
+                    h_ver_pkt_->ngram_rows + static_cast<size_t>(i) * ModelConfig::PLE_NUM_HEADS * host_dma_.ngram_row_words());
+            }
         }
         h_ver_pkt_->past_len = past_len;
+        h_ver_pkt_->branch_b_idx = branch_b_idx;
 
         const int slot = state_.committed;
         const int is_sparse = ((past_len + M - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
@@ -4858,6 +4929,12 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
+        if (dflash2_.loaded()) {
+            const int tap_slot = dflash2_.tap_slot_for_layer(l);
+            if (tap_slot >= 0) {
+                dflash2_.capture_tap(tap_slot, d_streams_, pend_y, pend_post, M, stream_compute_);
+            }
+        }
     }
 
     pb();
@@ -4905,6 +4982,9 @@ void HyperFoldEngine::commit_speculative(const int64_t* verify_tokens, int num_a
                                   cudaMemcpyDeviceToDevice, stream_compute_));
 
     kv_.seq_len += num_accepted;
+    if (dflash2_.loaded()) {
+        dflash2_.ingest_taps(past_before, num_accepted, stream_compute_);
+    }
     append_recent_tokens(verify_tokens, num_accepted);
     if (num_accepted == 1) {
         state_.ple_last_ids[0] = state_.ple_last_ids[1];
@@ -5260,6 +5340,182 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dfly2(
             std::fprintf(stderr, "[PROF-DFLY2 k=%d past=%d] draft=%.2fms verify+commit=%.2fms acc=%d\n",
                          draft_k, kv_.seq_len, dms, vms, res.num_accepted_drafts);
             ++diag_prof_dfly_cnt;
+        }
+        HF_CUDA_CHECK(cudaEventDestroy(td0));
+        HF_CUDA_CHECK(cudaEventDestroy(td1));
+        HF_CUDA_CHECK(cudaEventDestroy(tv1));
+    }
+    return res;
+}
+
+SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
+    int64_t pending_token,
+    int draft_k,
+    const SamplingParams& params,
+    uint64_t step_counter,
+    double* out_draft_ms,
+    double* out_verify_ms
+) {
+    if (!dflash2_.loaded()) {
+        throw std::runtime_error("decode_step_speculative_dflash2: DFlash-2 drafter not loaded");
+    }
+    const int avail_toks = total_context_capacity() - kv_.seq_len;
+    if (avail_toks <= 1) {
+        throw std::runtime_error("QSA KV cache capacity reached during DFlash-2 speculative decode");
+    }
+    draft_k = std::max(1, std::min({draft_k, Qwen4DFlash2::MAX_DRAFT, avail_toks - 1}));
+
+    static const bool diag_prof_df2 = (std::getenv("HF_DIAG_PROFILE_DECODE") != nullptr);
+    static int diag_prof_df2_cnt = 0;
+    const bool log_df2 = diag_prof_df2 && (diag_prof_df2_cnt < 5);
+    cudaEvent_t td0 = nullptr, td1 = nullptr, tv1 = nullptr;
+    if (out_draft_ms || out_verify_ms || log_df2) {
+        HF_CUDA_CHECK(cudaEventCreate(&td0));
+        HF_CUDA_CHECK(cudaEventCreate(&td1));
+        HF_CUDA_CHECK(cudaEventCreate(&tv1));
+        HF_CUDA_CHECK(cudaEventRecord(td0, stream_compute_));
+    }
+
+    // 1. Parallel 5-layer Block-8 draft -> 7 hidden states [7, 2048] FP16 in d_mixed_
+    dflash2_.forward_block8_hidden(pending_token, kv_.seq_len, d_embed_mapped_, d_mixed_, stream_compute_);
+    // 2. Graph-captured shared target lm_head + topk16 [draft_k, 248320 -> draft_k, 16]
+    bool ran_topk_in_graph = false;
+    if (use_m1_cuda_graph_) {
+        if (graph_df2_head_exec_[draft_k] == nullptr) {
+            cudaGraph_t g = nullptr;
+            HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
+            launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr,
+                               draft_k, stream_compute_);
+            dflash2_.launch_topk16(d_logits_, ModelConfig::VOCAB_SIZE, draft_k, stream_compute_);
+            HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &g));
+            HF_CUDA_CHECK(cudaGraphInstantiate(&graph_df2_head_exec_[draft_k], g, nullptr, nullptr, 0));
+            HF_CUDA_CHECK(cudaGraphDestroy(g));
+        }
+        HF_CUDA_CHECK(cudaGraphLaunch(graph_df2_head_exec_[draft_k], stream_compute_));
+        ran_topk_in_graph = true;
+    } else {
+        launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr,
+                           draft_k, stream_compute_);
+    }
+    // 3. Exact bilinear CandidateSelector lattice walk (top-16/slot, rank-256)
+    int64_t draft_tokens[Qwen4DFlash2::BLOCK_SIZE] = {};
+    const int nd = dflash2_.select_candidates(
+        pending_token, d_logits_, ModelConfig::VOCAB_SIZE, draft_k,
+        params.temperature, params.seed ^ step_counter, draft_tokens, stream_compute_,
+        params.top_p, params.top_k, ran_topk_in_graph);
+    if (td1) HF_CUDA_CHECK(cudaEventRecord(td1, stream_compute_));
+
+    // 4. Parallel target verify (optionally 2-branch tree: [anchor, d0..d_{nd_a-1}, alt0] when slot-0 is uncertain)
+    //    + exact Leviathan accept/reject + commit + tap ingest
+    static const bool tree_en = []() {
+        const char* s = std::getenv("HF_DFLASH2_TREE");
+        return s ? (std::atoi(s) != 0) : true;
+    }();
+    static const float tree_max_p1 = []() {
+        const char* s = std::getenv("HF_DFLASH2_TREE_MAX_P1");
+        return s ? float(std::atof(s)) : 0.55f;
+    }();
+    static const float tree_min_p2 = []() {
+        const char* s = std::getenv("HF_DFLASH2_TREE_MIN_P2");
+        return s ? float(std::atof(s)) : 0.15f;
+    }();
+
+    int nd_a = nd;
+    int branch_b_idx = 0;
+    const int64_t alt0 = dflash2_.last_slot0_alt_tok();
+    const float p1 = dflash2_.last_slot0_p1();
+    const float p2 = dflash2_.last_slot0_p2();
+    const bool can_tree = tree_en && !diag_prof_df2 && use_m1_cuda_graph_ && host_dma_.has_disjoint_heads()
+        && (kv_.seq_len + draft_k + 1 <= kv_.max_tokens)
+        && draft_k >= 2 && alt0 >= 0 && alt0 != draft_tokens[0]
+        && p1 < tree_max_p1 && p2 >= tree_min_p2;
+    if (can_tree) {
+        // Trade tail slot if nd == draft_k so total verify M never exceeds draft_k + 1!
+        nd_a = std::min(nd, draft_k - 1);
+        branch_b_idx = nd_a + 1;
+    }
+
+    const int M = (branch_b_idx > 0) ? (nd_a + 2) : (nd_a + 1);
+    int64_t verify_tokens[DualSlotRecurrentState::MAX_VERIFY_TOK] = {};
+    verify_tokens[0] = pending_token;
+    for (int i = 0; i < nd_a; ++i) verify_tokens[i + 1] = draft_tokens[i];
+    if (branch_b_idx > 0) verify_tokens[branch_b_idx] = alt0;
+
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        d_spec_draft_, draft_tokens, static_cast<size_t>(nd_a) * sizeof(int64_t),
+        cudaMemcpyHostToDevice, stream_compute_));
+
+    forward_verify_speculative(verify_tokens, M, branch_b_idx);
+
+    const bool use_q = (params.temperature > 1e-5f);
+    launch_speculative_verify_248k(
+        d_logits_, d_spec_draft_,
+        /*draft_probs_full=*/nullptr,
+        use_q ? dflash2_.draft_cand_probs() : nullptr,
+        use_q ? dflash2_.draft_cand_ids() : nullptr,
+        use_q ? Qwen4DFlash2::SEL_TOP_K : 0,
+        nd_a, params, step_counter, d_work_scratch_,
+        d_spec_acc_, d_spec_emitted_, stream_compute_,
+        /*per_slot_sub_ids=*/use_q);
+
+    SpeculativeAcceptResult res{};
+    HF_CUDA_CHECK(cudaMemcpyAsync(&res.num_accepted_drafts, d_spec_acc_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_compute_));
+    HF_CUDA_CHECK(cudaMemcpyAsync(res.emitted_tokens, d_spec_emitted_, static_cast<size_t>(nd_a + 1) * sizeof(int64_t),
+                                  cudaMemcpyDeviceToHost, stream_compute_));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+    res.num_emitted = res.num_accepted_drafts + 1;
+
+    // If Branch A missed at slot 0 and target's exact sample matches Branch B's alt0,
+    // accept Branch B (lossless!), sample bonus token from d_logits_[branch_b_idx], and compact slot B -> 1!
+    if (branch_b_idx > 0 && res.num_accepted_drafts == 0 && res.emitted_tokens[0] == alt0) {
+        launch_sample_single_248k(
+            d_logits_ + static_cast<size_t>(branch_b_idx) * ModelConfig::VOCAB_SIZE,
+            params, step_counter * 16 + static_cast<uint64_t>(branch_b_idx),
+            d_work_scratch_, d_argmax_out_, stream_compute_);
+        int64_t bonus_tok = 0;
+        HF_CUDA_CHECK(cudaMemcpyAsync(&bonus_tok, d_argmax_out_, sizeof(int64_t), cudaMemcpyDeviceToHost, stream_compute_));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+
+        res.num_accepted_drafts = 1;
+        res.num_emitted = 2;
+        res.emitted_tokens[1] = bonus_tok;
+
+        // Compact Branch B slot `branch_b_idx` -> slot 1 in all replay/KV/tap buffers before commit_speculative
+        launch_compact_recurrent_branch_b(state_, branch_b_idx, stream_compute_);
+        launch_compact_qsa_branch_b(kv_, weights_, kv_.seq_len, branch_b_idx, stream_compute_,
+                                    tier2_kv_.enabled ? &tier2_kv_ : nullptr);
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_verify_streams_ + static_cast<size_t>(1) * ModelConfig::HC_FLAT_DIM,
+            d_verify_streams_ + static_cast<size_t>(branch_b_idx) * ModelConfig::HC_FLAT_DIM,
+            ModelConfig::HC_FLAT_DIM * sizeof(float),
+            cudaMemcpyDeviceToDevice, stream_compute_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            d_mixed_ + static_cast<size_t>(1) * ModelConfig::HIDDEN_SIZE,
+            d_mixed_ + static_cast<size_t>(branch_b_idx) * ModelConfig::HIDDEN_SIZE,
+            ModelConfig::HIDDEN_SIZE * sizeof(half),
+            cudaMemcpyDeviceToDevice, stream_compute_));
+        dflash2_.copy_tap_slot(branch_b_idx, 1, stream_compute_);
+        verify_tokens[1] = alt0;
+    }
+
+    commit_speculative(verify_tokens, res.num_emitted, M);
+
+    if (lazy_active_) {
+        maybe_lazy_refresh_decode();
+    }
+
+    if (tv1) {
+        HF_CUDA_CHECK(cudaEventRecord(tv1, stream_compute_));
+        HF_CUDA_CHECK(cudaEventSynchronize(tv1));
+        float dms = 0.0f, vms = 0.0f;
+        HF_CUDA_CHECK(cudaEventElapsedTime(&dms, td0, td1));
+        HF_CUDA_CHECK(cudaEventElapsedTime(&vms, td1, tv1));
+        if (out_draft_ms)  *out_draft_ms  = dms;
+        if (out_verify_ms) *out_verify_ms = vms;
+        if (log_df2) {
+            std::fprintf(stderr, "[PROF-DFLASH2 k=%d past=%d] draft=%.2fms verify+commit=%.2fms acc=%d\n",
+                         nd, kv_.seq_len, dms, vms, res.num_accepted_drafts);
+            ++diag_prof_df2_cnt;
         }
         HF_CUDA_CHECK(cudaEventDestroy(td0));
         HF_CUDA_CHECK(cudaEventDestroy(td1));

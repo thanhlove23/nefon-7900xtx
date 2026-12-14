@@ -253,11 +253,13 @@ void ple_dilated_conv_add_kernel(
     const half* __restrict__ conv_state_in,  // [8192, 9]
     half* __restrict__ conv_state_out,       // [8192, 9]
     float* __restrict__ streams_f32,         // [M, 8192] updated in-place!
-    int M
+    int M,
+    const int32_t* __restrict__ d_branch_b_idx = nullptr
 ) {
     constexpr int C = ModelConfig::HC_FLAT_DIM;        // 8192
     constexpr int S = ModelConfig::PLE_CONV_STATE_LEN; // 9
     constexpr int DIL = ModelConfig::PLE_CONV_DILATION;// 3
+    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
 
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -280,12 +282,19 @@ void ple_dilated_conv_add_kernel(
     };
 
     for (int t = 0; t < M; ++t) {
-        // Full padded stream index of current token t is S + t
-        const int cur = S + t;
-        float y = w0 * read_at(cur - 3 * DIL)
-                + w1 * read_at(cur - 2 * DIL)
-                + w2 * read_at(cur - 1 * DIL)
-                + w3 * read_at(cur);
+        float y;
+        if (branch_b > 0 && t == branch_b) {
+            // Logical position is t_eff = 1 (parent = 0); dilated history taps (-8, -5, -2) come from hist[1, 4, 7]
+            y = w0 * hist[1] + w1 * hist[4] + w2 * hist[7]
+              + w3 * __half2float(normed_conv[static_cast<size_t>(t) * C + c]);
+        } else {
+            // Full padded stream index of current token t is S + t
+            const int cur = S + t;
+            y = w0 * read_at(cur - 3 * DIL)
+              + w1 * read_at(cur - 2 * DIL)
+              + w2 * read_at(cur - 1 * DIL)
+              + w3 * read_at(cur);
+        }
         float silu_y = y / (1.0f + expf(-y));
         size_t off = static_cast<size_t>(t) * C + c;
         streams_f32[off] += gated_f32[off] + silu_y;
@@ -443,7 +452,8 @@ void launch_ple_engram_forward(
     int M,
     cudaStream_t stream,
     bool reset_per_64,
-    uint32_t span_reset_mask
+    uint32_t span_reset_mask,
+    const int32_t* d_branch_b_idx
 ) {
     ScratchBumpAllocator sb(scratch, (M > 1024) ? (384ULL << 20) : (160ULL << 20));
     auto* unique_f16  = sb.alloc_typed<half>(static_cast<size_t>(num_unique) * ModelConfig::PLE_HEAD_DIM);
@@ -532,7 +542,7 @@ void launch_ple_engram_forward(
         }
     } else {
         ple_dilated_conv_add_kernel<<<ModelConfig::HC_FLAT_DIM / 256, 256, 0, stream>>>(
-            normed_conv, gated_f32, ple.conv1d, conv_in, conv_out, streams_f32, M);
+            normed_conv, gated_f32, ple.conv1d, conv_in, conv_out, streams_f32, M, d_branch_b_idx);
     }
 
     HF_CUDA_CHECK(cudaPeekAtLastError());

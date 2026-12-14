@@ -66,6 +66,7 @@ set(NEFON_GPU_SOURCES
     csrc/runtime/model_weights.cu
     csrc/runtime/prefix_ring_cache.cu
     csrc/runtime/engine.cu
+    csrc/runtime/qwen4_dflash2.cu
     csrc/exl3_sm86/moe_trellis_verify.cu
     csrc/exl3_sm86/gemm_trellis_prefill.cu
     csrc/exl3_sm86/fused_hc_rmsnorm_wht128.cu
