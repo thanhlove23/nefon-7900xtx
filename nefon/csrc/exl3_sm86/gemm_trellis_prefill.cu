@@ -1716,7 +1716,12 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
             half xg[1][32][STRIDE_K]; // 4,608 B
             half xu[1][32][STRIDE_K]; // 4,608 B
+#if defined(__gfx1100__)
+            // Pair gate/up LDS transposes; both fit in the 32 KiB epilogue union.
+            uint32_t s_w[2][8][16][12];
+#else
             uint32_t s_w[8][16][12];  // 6,144 B -> 15.4 KiB (fits inside 32 KiB!)
+#endif
 #else
             half xg[2][32][STRIDE_K]; // 9,216 B
             half xu[2][32][STRIDE_K]; // 9,216 B -> 18.4 KiB total!
@@ -1784,15 +1789,35 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
             u_tr += KT_STRIDE_U32;
 
             uint32_t a0, a1, a2, a3;
+#if defined(__gfx1100__)
+            const int wr = lane >> 2, wc = lane & 3;
+            dq8_mul1_bits_mma_a<BITS>(gt, lane, m5, m6, a0, a1, a2, a3);
+            smem.st.s_w[0][warp][wr][wc] = a0;
+            smem.st.s_w[0][warp][wr + 8][wc] = a1;
+            smem.st.s_w[0][warp][wr][wc + 4] = a2;
+            smem.st.s_w[0][warp][wr + 8][wc + 4] = a3;
+            dq8_mul1_bits_mma_a<BITS>(ut, lane, m5, m6, a0, a1, a2, a3);
+            smem.st.s_w[1][warp][wr][wc] = a0;
+            smem.st.s_w[1][warp][wr + 8][wc] = a1;
+            smem.st.s_w[1][warp][wr][wc + 4] = a2;
+            smem.st.s_w[1][warp][wr + 8][wc + 4] = a3;
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            const wmma_hv_t wg = ld_wmma_hv(&smem.st.s_w[0][warp][l16][0], hi);
+            const wmma_hv_t wu = ld_wmma_hv(&smem.st.s_w[1][warp][l16][0], hi);
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
             dq8_mul1_bits_mma_a<BITS>(gt, lane, m5, m6, a0, a1, a2, a3);
             const wmma_hv_t wg = mma_a_to_wmma_hv_lds(a0, a1, a2, a3, lane, smem.st.s_w[warp]);
+#endif
             wgd[0] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.xg[0][l16][k_base], hi), wg, wgd[0]);
             if (cnt > 16) {
                 wgd[1] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.xg[0][16 + l16][k_base], hi), wg, wgd[1]);
             }
 
+#if !defined(__gfx1100__)
             dq8_mul1_bits_mma_a<BITS>(ut, lane, m5, m6, a0, a1, a2, a3);
             const wmma_hv_t wu = mma_a_to_wmma_hv_lds(a0, a1, a2, a3, lane, smem.st.s_w[warp]);
+#endif
             wud[0] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.xu[0][l16][k_base], hi), wu, wud[0]);
             if (cnt > 16) {
                 wud[1] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.xu[0][16 + l16][k_base], hi), wu, wud[1]);

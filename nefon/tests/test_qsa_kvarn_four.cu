@@ -8,7 +8,7 @@
 
 using namespace hf;
 
-template <bool FOUR>
+template <int V_BITS, bool FOUR>
 __global__ void check_attention(const uint8_t* tiles, float* out) {
     const int lane = threadIdx.x;
     float q[8], acc[8] = {};
@@ -17,10 +17,10 @@ __global__ void check_attention(const uint8_t* tiles, float* out) {
     float max_l = -1e30f, sum_e = 0.0f;
     for (int b = 128; b < 256; b += 4) {
         if constexpr (FOUR) {
-            qsa_kvarn_attend_four_k4v4(q, b, 0, lane, tiles, max_l, sum_e, acc);
+            qsa_kvarn_attend_four<V_BITS>(q, b, 0, lane, tiles, max_l, sum_e, acc);
         } else {
             for (int j = 0; j < 4; ++j)
-                qsa_kvarn_attend_token<4>(q, b + j, 2, 0, lane,
+                qsa_kvarn_attend_token<V_BITS>(q, b + j, 2, 0, lane,
                     nullptr, nullptr, nullptr, nullptr, tiles, max_l, sum_e, acc);
         }
     }
@@ -37,9 +37,10 @@ T* gpu_buffer(size_t n) {
     return p;
 }
 
+template <int V_BITS>
 bool check_wmma_prefill() {
     constexpr int M = 65, PAST = 2018, N = PAST + M, Q = 16 * 256, KV = 2 * 256;
-    constexpr auto L = kvarn::KVarNTileLayout::make(256, 4, 4);
+    constexpr auto L = kvarn::KVarNTileLayout::make(256, 4, V_BITS);
     std::vector<half> hk(N * KV), hv(N * KV), hg(M * Q);
     std::vector<float> hq(M * Q);
     std::vector<int32_t> hs(M * 512), hc(M);
@@ -76,23 +77,23 @@ bool check_wmma_prefill() {
     HF_CUDA_CHECK(cudaMemcpy(sel, hs.data(), hs.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
     HF_CUDA_CHECK(cudaMemcpy(cnt, hc.data(), hc.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
     launch_qsa_kvarn_write_and_flush(
-        k, v, ks, vs, kt, vt, tiles, rot, N, 0, nullptr, N + 1, kvarn::KVarNMode::K4V4, 0);
+        k, v, ks, vs, kt, vt, tiles, rot, N, 0, nullptr, N + 1, (V_BITS == 2 ? kvarn::KVarNMode::K4V2 : kvarn::KVarNMode::K4V4), 0);
     bool ok = true;
     for (bool sparse : {false, true}) {
         std::vector<half> sentinel(M * Q + 16, __float2half(3.0f));
         HF_CUDA_CHECK(cudaMemcpy(got, sentinel.data(), sentinel.size() * sizeof(half), cudaMemcpyHostToDevice));
-        qsa_gqa8_prefill_kvarn_attend_kernel<4><<<dim3(M, 2), 256>>>(
+        qsa_gqa8_prefill_kvarn_attend_kernel<V_BITS><<<dim3(M, 2), 256>>>(
             q, gate, ks, vs, kt, vt, tiles, sel, cnt, ref, PAST, M, sparse, 1);
         HF_CUDA_CHECK(cudaMemcpy(qr, q, hq.size() * sizeof(float), cudaMemcpyDeviceToDevice));
         qsa_kvarn_wmma_rotate<<<M * 16, 32>>>(qr, nullptr, nullptr, M * 16);
         if (sparse) {
             qsa_build_union8_kernel<<<GROUPS, 256>>>(sel, cnt, ub, um, uc, PAST, M, 1);
-            qsa_gqa8_sparse_fa2_8q_kernel<true><<<dim3(GROUPS, 2), 256>>>(
+            qsa_gqa8_sparse_fa2_8q_kernel<true, V_BITS><<<dim3(GROUPS, 2), 256>>>(
                 qr, gate, nullptr, nullptr, nullptr, nullptr, ub, um, uc, nullptr,
                 PAST, M, 1, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                 0.0f, ks, vs, kt, vt, tiles, tmp);
         } else {
-            qsa_gqa8_dense_fa2_8q_kernel<true><<<dim3(GROUPS, 2), 256>>>(
+            qsa_gqa8_dense_fa2_8q_kernel<true, V_BITS><<<dim3(GROUPS, 2), 256>>>(
                 qr, gate, nullptr, nullptr, nullptr, nullptr, nullptr, PAST, M, 1, 0,
                 nullptr, nullptr, nullptr, nullptr, ks, vs, kt, vt, tiles, tmp);
         }
@@ -120,8 +121,9 @@ bool check_wmma_prefill() {
     return ok;
 }
 
-int main() {
-    constexpr auto L = kvarn::KVarNTileLayout::make(256, 4, 4);
+template <int V_BITS>
+bool check_four() {
+    constexpr auto L = kvarn::KVarNTileLayout::make(256, 4, V_BITS);
     std::vector<uint8_t> h_tiles(4 * L.tile_bytes);
     uint8_t* tile = h_tiles.data() + 2 * L.tile_bytes;
     auto fill_half = [&](int off, int n, float scale, float bias) {
@@ -143,8 +145,8 @@ int main() {
     HF_CUDA_CHECK(cudaMalloc(&scalar, 258 * sizeof(float)));
     HF_CUDA_CHECK(cudaMalloc(&four, 258 * sizeof(float)));
     HF_CUDA_CHECK(cudaMemcpy(tiles, h_tiles.data(), h_tiles.size(), cudaMemcpyHostToDevice));
-    check_attention<false><<<1, 32>>>(tiles, scalar);
-    check_attention<true><<<1, 32>>>(tiles, four);
+    check_attention<V_BITS, false><<<1, 32>>>(tiles, scalar);
+    check_attention<V_BITS, true><<<1, 32>>>(tiles, four);
     float a[258], b[258];
     HF_CUDA_CHECK(cudaMemcpy(a, scalar, sizeof(a), cudaMemcpyDeviceToHost));
     HF_CUDA_CHECK(cudaMemcpy(b, four, sizeof(b), cudaMemcpyDeviceToHost));
@@ -154,15 +156,19 @@ int main() {
     if (!std::isfinite(a[256]) || !std::isfinite(b[256]) ||
         !std::isfinite(a[257]) || !std::isfinite(b[257]) ||
         std::memcmp(a + 256, b + 256, 2 * sizeof(float)) != 0) {
-        std::fprintf(stderr, "K4V4 four-token max or sum differs from scalar\n");
-        return 1;
+        std::fprintf(stderr, "K4V%d four-token max or sum differs from scalar\n", V_BITS);
+        return false;
     }
     for (int i = 0; i < 256; ++i) {
         if (!std::isfinite(a[i]) || !std::isfinite(b[i]) ||
             std::fabs(a[i] - b[i]) > 2e-6f * std::fmax(1.0f, std::fabs(a[i]))) {
-            std::fprintf(stderr, "K4V4 four-token accumulator differs at %d: %.9g vs %.9g\n", i, a[i], b[i]);
-            return 1;
+            std::fprintf(stderr, "K4V%d four-token accumulator differs at %d: %.9g vs %.9g\n", V_BITS, i, a[i], b[i]);
+            return false;
         }
     }
-    return check_wmma_prefill() ? 0 : 1;
+    return true;
+}
+
+int main() {
+    return check_four<2>() && check_four<4>() && check_wmma_prefill<2>() && check_wmma_prefill<4>() ? 0 : 1;
 }

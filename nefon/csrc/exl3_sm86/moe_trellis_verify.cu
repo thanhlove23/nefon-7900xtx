@@ -773,6 +773,10 @@ void exl3_multi_splitk_6bit_kernel(
                     r0[m] = 0.0f;
                     r2[m] = 0.0f;
                 }
+#if defined(__gfx1100__)
+                // Overlap 8-bit weight loads while keeping register usage low.
+                #pragma clang loop unroll_count(K_BITS == 8 ? 2 : 1)
+#endif
                 for (int kt = k_start; kt < k_end; ++kt) {
                     uint32_t a0, a1, a2, a3;
                     if constexpr (K_BITS == 8) dq8_exl3_8bit_vara_mma_a(tile_ptr, lane_id, a0, a1, a2, a3);
@@ -3183,6 +3187,23 @@ void moe_gate_up_verify_routed_4bit_kernel(
                         xp[c] += 8;
                     }
                 };
+#if defined(__gfx1100__)
+                // Four in-flight loads improve routed decode on gfx1100.
+                uint32_t w0 = __ldg(tp_lane), w1 = __ldg(tp_lane + kt_stride);
+                uint32_t w2 = __ldg(tp_lane + 2 * kt_stride), w3 = __ldg(tp_lane + 3 * kt_stride);
+                tp_lane += 4 * kt_stride;
+                #pragma unroll 4
+                for (int i = 0; i < KT_PER - 4; ++i) {
+                    uint32_t w4 = __ldg(tp_lane);
+                    tp_lane += kt_stride;
+                    step4(w0);
+                    w0 = w1; w1 = w2; w2 = w3; w3 = w4;
+                }
+                step4(w0);
+                step4(w1);
+                step4(w2);
+                step4(w3);
+#else
                 uint32_t w0 = __ldg(tp_lane);
                 uint32_t w1 = __ldg(tp_lane + kt_stride);
                 tp_lane += 2 * kt_stride;
@@ -3196,6 +3217,7 @@ void moe_gate_up_verify_routed_4bit_kernel(
                 }
                 step4(w0);
                 step4(w1);
+#endif
             } else {
                 for (int i = 0; i < KT_PER; ++i) {
                     uint32_t a0, a1, a2, a3;
