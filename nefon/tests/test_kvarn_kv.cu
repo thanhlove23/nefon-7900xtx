@@ -211,6 +211,14 @@ bool test_kvarn_attention() {
     HF_CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, D * sizeof(float), cudaMemcpyDeviceToHost));
     std::vector<uint8_t> h_tiles(NUM_TILES * L.tile_bytes);
     HF_CUDA_CHECK(cudaMemcpy(h_tiles.data(), d_tiles, h_tiles.size(), cudaMemcpyDeviceToHost));
+    static_assert(L.tile_bytes == L.v_zp_off + KVARN_GROUP * sizeof(half), "tile has padding");
+    HF_CUDA_CHECK(cudaMemset(d_tiles, 0, h_tiles.size()));
+    kvarn_quantize_tiles_kernel<D, 4, V_BITS, __nv_bfloat16><<<grid, 256>>>(
+        d_k, d_v, D, D, d_rot, d_tiles, L.tile_bytes, L.tile_bytes, 0);
+    std::vector<uint8_t> h_tiles_repeat(h_tiles.size());
+    HF_CUDA_CHECK(cudaMemcpy(h_tiles_repeat.data(), d_tiles, h_tiles_repeat.size(), cudaMemcpyDeviceToHost));
+    const bool deterministic = h_tiles == h_tiles_repeat;
+    std::printf("[KVarN K4V%d] repeated quantization: %s\n", V_BITS, deterministic ? "PASS" : "FAIL");
 
     auto cpu_fwht = [](std::vector<double>& x) {
         const int n = static_cast<int>(x.size());
@@ -313,7 +321,7 @@ bool test_kvarn_attention() {
 
     std::printf("[KVarN D=%d K4V%d tile=%dB] K_rel=%.4f V_rel=%.4f fused_parity_rel=%.3e\n",
                 D, V_BITS, L.tile_bytes, k_rel, v_rel, fused_rel_l2);
-    return (k_rel < 0.12 && v_rel < max_v_rel && fused_rel_l2 < 1e-4);
+    return (deterministic && k_rel < 0.12 && v_rel < max_v_rel && fused_rel_l2 < 1e-4);
 }
 
 } // namespace

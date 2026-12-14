@@ -118,6 +118,9 @@ if(NEFON_USE_HIP)
     elseif(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
         target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX11=1)
     endif()
+    if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1100")
+        target_compile_definitions(nefon_core PUBLIC NEFON_HIP_WMMA_GFX1100=1)
+    endif()
     target_compile_options(nefon_core PUBLIC
         "$<$<COMPILE_LANGUAGE:CXX>:-include;${NEFON_HIP_COMPAT_DIR}/cuda_runtime.h>"
         "$<$<COMPILE_LANGUAGE:HIP>:-include;${NEFON_HIP_COMPAT_DIR}/cuda_runtime.h>"
@@ -229,6 +232,14 @@ if(BUILD_TESTING)
     add_executable(test_kvarn_kv tests/test_kvarn_kv.cu)
     target_link_libraries(test_kvarn_kv PRIVATE nefon_core)
     add_test(NAME kvarn_kv COMMAND test_kvarn_kv)
+
+    if(NEFON_USE_HIP AND CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1100")
+        set_source_files_properties(tests/test_qsa_kvarn_four.cu PROPERTIES LANGUAGE HIP)
+        add_executable(test_qsa_kvarn_four tests/test_qsa_kvarn_four.cu)
+        target_link_libraries(test_qsa_kvarn_four PRIVATE nefon_core)
+        add_test(NAME qsa_kvarn_four COMMAND test_qsa_kvarn_four)
+        set_tests_properties(qsa_kvarn_four PROPERTIES LABELS gpu)
+    endif()
     set_tests_properties(kvarn_kv PROPERTIES LABELS "gpu")
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added

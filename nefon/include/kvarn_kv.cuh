@@ -260,7 +260,8 @@ __device__ __forceinline__ void kvarn_acc_v_lane(
 // Requires CTA = 256 threads (8 warps).
 // ============================================================================
 template <int D>
-__device__ void kvarn_sinkhorn_cta(
+// On gfx1100, the out-of-line version produced nondeterministic quantization.
+__device__ __forceinline__ void kvarn_sinkhorn_cta(
     const float* __restrict__ rot, // [128, D] FP32
     float* __restrict__ s_col,     // [D] LDS
     float* __restrict__ s_row,     // [128] LDS

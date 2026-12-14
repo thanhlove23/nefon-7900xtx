@@ -1820,6 +1820,57 @@ __device__ __forceinline__ uint4 dequant_i8x8_to_f16x8(uint2 iw, half scale_h) {
 //     - Sparse (use_sparse):  qsa_gqa8_sparse_fa2_1q_kernel (8 warps/CTA, Q 100% in 8 regs,
 //       TILE_T=32, paired uint32 V-store, ODD 34-half stride, 22.3 KiB Smem -> 32 warps/SM!)
 // ============================================================================
+__device__ __forceinline__ uint4 qsa_kvarn_wmma_load8(
+    const half* sink, const half* tail, const uint8_t* tiles,
+    int tok, int kvh, int d0, int full, bool key)
+{
+    constexpr auto L = kvarn::KVarNTileLayout::make(256, 4, 4);
+    const int tile = tok >> 7;
+    if (tile == 0 || tile >= full) {
+        const int slot = tile == 0 ? tok : (tok & 255);
+        const half* p = (tile == 0 ? sink : tail) + (static_cast<size_t>(slot) * 2 + kvh) * 256 + d0;
+        return *reinterpret_cast<const uint4*>(p);
+    }
+    const uint8_t* p = tiles + (static_cast<size_t>(tile) * 2 + kvh) * L.tile_bytes;
+    const int g = tok & 127;
+    const uint32_t bits = *reinterpret_cast<const uint32_t*>(
+        p + (key ? L.k_packed_off : L.v_packed_off) + g * 128 + d0 / 2);
+    alignas(16) half h[8];
+    if (key) {
+        const half* sc = reinterpret_cast<const half*>(p + L.k_s_col_off) + d0;
+        const half* zp = reinterpret_cast<const half*>(p + L.k_zp_off) + d0;
+        const float row = __half2float(reinterpret_cast<const half*>(p + L.k_s_row_off)[g]);
+        for (int i = 0; i < 8; ++i)
+            h[i] = __float2half((float((bits >> (i * 4)) & 15) * __half2float(sc[i]) + __half2float(zp[i])) * row);
+    } else {
+        const half* sc = reinterpret_cast<const half*>(p + L.v_s_col_off) + d0;
+        const float row = __half2float(reinterpret_cast<const half*>(p + L.v_s_row_off)[g]);
+        const float zp = __half2float(reinterpret_cast<const half*>(p + L.v_zp_off)[g]);
+        for (int i = 0; i < 8; ++i)
+            h[i] = __float2half((float((bits >> (i * 4)) & 15) * row + zp) * __half2float(sc[i]));
+    }
+    return *reinterpret_cast<const uint4*>(h);
+}
+
+__global__ void qsa_kvarn_wmma_rotate(float* q, const half* gate, half* out, int count) {
+    const int head = blockIdx.x;
+    const int lane = threadIdx.x;
+    if (head >= count) return;
+    float v[8];
+    for (int i = 0; i < 8; ++i) v[i] = q[static_cast<size_t>(head) * 256 + lane * 8 + i];
+    kvarn::fwht_warp<256>(v, lane);
+    for (int i = 0; i < 8; ++i) {
+        const size_t j = static_cast<size_t>(head) * 256 + lane * 8 + i;
+        if (out) {
+            const float x = __half2float(gate[j]);
+            out[j] = __float2half(v[i] / (1.0f + __expf(-x)));
+        } else {
+            q[j] = v[i];
+        }
+    }
+}
+
+template <bool KVARN = false>
 __global__ __launch_bounds__(256)
 void qsa_gqa8_dense_fa2_8q_kernel(
     const float* __restrict__ q_buf,     // [M, 16, 256]
@@ -1832,7 +1883,10 @@ void qsa_gqa8_dense_fa2_8q_kernel(
     int past_len, int M, int query_stride,
     int vram_cap,
     const int8_t* __restrict__ t2_k, const int8_t* __restrict__ t2_v,
-    const half* __restrict__ t2_ks, const half* __restrict__ t2_vs
+    const half* __restrict__ t2_ks, const half* __restrict__ t2_vs,
+    const half* kvarn_k_sink = nullptr, const half* kvarn_v_sink = nullptr,
+    const half* kvarn_k_tail = nullptr, const half* kvarn_v_tail = nullptr,
+    const uint8_t* kvarn_tiles = nullptr, float* kvarn_output = nullptr
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     constexpr int TILE_T = 16;
@@ -1923,13 +1977,17 @@ void qsa_gqa8_dense_fa2_8q_kernel(
             const int ti = warp * 2 + pass;
             if (ti < n_valid) {
                 const int tok = base + ti;
-                const bool in_t2 = (t2_k != nullptr && tok >= vram_cap);
-                const int eff_tok = in_t2 ? (tok - vram_cap) : tok;
-                const size_t kv_off = (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0;
-                const size_t sc_off = (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp;
-                const uint2 kw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_k : k_cache) + kv_off));
-                const half  ks = __ldg((in_t2 ? t2_ks : k_scales) + sc_off);
-                *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = dequant_i8x8_to_f16x8(kw, ks);
+                if constexpr (KVARN) {
+                    *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = qsa_kvarn_wmma_load8(kvarn_k_sink, kvarn_k_tail, kvarn_tiles, tok, kvh, d0, (past_len + M) >> 7, true);
+                } else {
+                    const bool in_t2 = (t2_k != nullptr && tok >= vram_cap);
+                    const int eff_tok = in_t2 ? (tok - vram_cap) : tok;
+                    const size_t kv_off = (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0;
+                    const size_t sc_off = (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp;
+                    const uint2 kw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_k : k_cache) + kv_off));
+                    const half  ks = __ldg((in_t2 ? t2_ks : k_scales) + sc_off);
+                    *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = dequant_i8x8_to_f16x8(kw, ks);
+                }
             } else {
                 *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -2002,19 +2060,27 @@ void qsa_gqa8_dense_fa2_8q_kernel(
             uint4 vh1 = make_uint4(0u, 0u, 0u, 0u);
             if (ti0 < n_valid) {
                 const int tok = base + ti0;
-                const bool in_t2 = (t2_v != nullptr && tok >= vram_cap);
-                const int eff_tok = in_t2 ? (tok - vram_cap) : tok;
-                const uint2 vw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_v : v_cache) + (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0));
-                const half  vs = __ldg((in_t2 ? t2_vs : v_scales) + (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp);
-                vh0 = dequant_i8x8_to_f16x8(vw, vs);
+                if constexpr (KVARN) {
+                    vh0 = qsa_kvarn_wmma_load8(kvarn_v_sink, kvarn_v_tail, kvarn_tiles, tok, kvh, d0, (past_len + M) >> 7, false);
+                } else {
+                    const bool in_t2 = (t2_v != nullptr && tok >= vram_cap);
+                    const int eff_tok = in_t2 ? (tok - vram_cap) : tok;
+                    const uint2 vw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_v : v_cache) + (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0));
+                    const half  vs = __ldg((in_t2 ? t2_vs : v_scales) + (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp);
+                    vh0 = dequant_i8x8_to_f16x8(vw, vs);
+                }
             }
             if (ti1 < n_valid) {
                 const int tok = base + ti1;
-                const bool in_t2 = (t2_v != nullptr && tok >= vram_cap);
-                const int eff_tok = in_t2 ? (tok - vram_cap) : tok;
-                const uint2 vw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_v : v_cache) + (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0));
-                const half  vs = __ldg((in_t2 ? t2_vs : v_scales) + (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp);
-                vh1 = dequant_i8x8_to_f16x8(vw, vs);
+                if constexpr (KVARN) {
+                    vh1 = qsa_kvarn_wmma_load8(kvarn_v_sink, kvarn_v_tail, kvarn_tiles, tok, kvh, d0, (past_len + M) >> 7, false);
+                } else {
+                    const bool in_t2 = (t2_v != nullptr && tok >= vram_cap);
+                    const int eff_tok = in_t2 ? (tok - vram_cap) : tok;
+                    const uint2 vw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_v : v_cache) + (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0));
+                    const half  vs = __ldg((in_t2 ? t2_vs : v_scales) + (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp);
+                    vh1 = dequant_i8x8_to_f16x8(vw, vs);
+                }
             }
             *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 0][ti0]) = __byte_perm(vh0.x, vh1.x, 0x5410u);
             *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 1][ti0]) = __byte_perm(vh0.x, vh1.x, 0x7632u);
@@ -2062,6 +2128,18 @@ void qsa_gqa8_dense_fa2_8q_kernel(
         __syncthreads();
     }
 
+#if defined(NEFON_HIP_WMMA_GFX1100) && NEFON_HIP_HAS_WMMA
+    if constexpr (KVARN) {
+        if (valid_m && l16 < 8) {
+            const float inv = 1.0f / fmaxf(s_sum[warp][l16], 1e-12f);
+            const size_t base = (static_cast<size_t>(m) * 16 + (kvh * 8 + l16)) * D;
+            for (int di = 0; di < 16; ++di)
+                for (int i = 0; i < 8; ++i)
+                    kvarn_output[base + di * 16 + wmma_acc_row(i, hi)] = o_wacc[di][i] * inv;
+        }
+    } else
+#endif
+    {
     // Epilogue: normalize, apply sigmoid(gate), write attn_out_f16
     if (valid_m) {
         auto sg = [](float v, float inv, half gh) -> half {
@@ -2097,8 +2175,8 @@ void qsa_gqa8_dense_fa2_8q_kernel(
         }
 #endif
     }
+    }
 }
-
 // ============================================================================
 // 5b-sp. Bit-Exact 8-Query Block-Union Sparse FlashAttention-2 Prefill Suite:
 //        1) qsa_build_union8_kernel: 8-query shared-memory hash union (40 KiB,
@@ -2196,6 +2274,7 @@ void qsa_build_union8_kernel(
     }
 }
 
+template <bool KVARN = false>
 __global__ __launch_bounds__(256)
 void qsa_gqa8_sparse_fa2_8q_kernel(
     const float* __restrict__ q_buf,         // [M, 16, 256]
@@ -2214,7 +2293,10 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
     const half* __restrict__ t2_ks, const half* __restrict__ t2_vs,
     const uint8_t* __restrict__ exact_blk_mask = nullptr,
     const int32_t* __restrict__ d_lazy_max_blk = nullptr,
-    float comp_logit_bias = 0.0f
+    float comp_logit_bias = 0.0f,
+    const half* kvarn_k_sink = nullptr, const half* kvarn_v_sink = nullptr,
+    const half* kvarn_k_tail = nullptr, const half* kvarn_v_tail = nullptr,
+    const uint8_t* kvarn_tiles = nullptr, float* kvarn_output = nullptr
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     const int lazy_max_blk = (exact_blk_mask && d_lazy_max_blk && comp_logit_bias > 0.0f) ? *d_lazy_max_blk : 0;
@@ -2328,13 +2410,17 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
             if (b_id >= 0) {
                 const int tok = b_id * 4 + (ti & 3);
                 if (tok < total_toks_cta) {
-                    const bool in_t2 = (t2_k != nullptr && tok >= vram_cap);
-                    const int eff_tok = in_t2 ? (tok - vram_cap) : tok;
-                    const size_t kv_off = (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0;
-                    const size_t sc_off = (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp;
-                    const uint2 kw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_k : k_cache) + kv_off));
-                    const half  ks = __ldg((in_t2 ? t2_ks : k_scales) + sc_off);
-                    *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = dequant_i8x8_to_f16x8(kw, ks);
+                    if constexpr (KVARN) {
+                        *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = qsa_kvarn_wmma_load8(kvarn_k_sink, kvarn_k_tail, kvarn_tiles, tok, kvh, d0, (past_len + M) >> 7, true);
+                    } else {
+                        const bool in_t2 = (t2_k != nullptr && tok >= vram_cap);
+                        const int eff_tok = in_t2 ? (tok - vram_cap) : tok;
+                        const size_t kv_off = (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0;
+                        const size_t sc_off = (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp;
+                        const uint2 kw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_k : k_cache) + kv_off));
+                        const half  ks = __ldg((in_t2 ? t2_ks : k_scales) + sc_off);
+                        *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = dequant_i8x8_to_f16x8(kw, ks);
+                    }
                 } else {
                     *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = make_uint4(0u, 0u, 0u, 0u);
                 }
@@ -2419,19 +2505,27 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
             if (b_id0 >= 0) {
                 const int tok0 = b_id0 * 4 + (ti0 & 3);
                 if (tok0 < total_toks_cta) {
-                    const bool in_t2 = (t2_v != nullptr && tok0 >= vram_cap);
-                    const int eff_tok = in_t2 ? (tok0 - vram_cap) : tok0;
-                    const uint2 vw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_v : v_cache) + (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0));
-                    const half  vs = __ldg((in_t2 ? t2_vs : v_scales) + (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp);
-                    vh0 = dequant_i8x8_to_f16x8(vw, vs);
+                    if constexpr (KVARN) {
+                        vh0 = qsa_kvarn_wmma_load8(kvarn_v_sink, kvarn_v_tail, kvarn_tiles, tok0, kvh, d0, (past_len + M) >> 7, false);
+                    } else {
+                        const bool in_t2 = (t2_v != nullptr && tok0 >= vram_cap);
+                        const int eff_tok = in_t2 ? (tok0 - vram_cap) : tok0;
+                        const uint2 vw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_v : v_cache) + (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0));
+                        const half  vs = __ldg((in_t2 ? t2_vs : v_scales) + (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp);
+                        vh0 = dequant_i8x8_to_f16x8(vw, vs);
+                    }
                 }
                 const int tok1 = b_id0 * 4 + (ti1 & 3);
                 if (tok1 < total_toks_cta) {
-                    const bool in_t2 = (t2_v != nullptr && tok1 >= vram_cap);
-                    const int eff_tok = in_t2 ? (tok1 - vram_cap) : tok1;
-                    const uint2 vw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_v : v_cache) + (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0));
-                    const half  vs = __ldg((in_t2 ? t2_vs : v_scales) + (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp);
-                    vh1 = dequant_i8x8_to_f16x8(vw, vs);
+                    if constexpr (KVARN) {
+                        vh1 = qsa_kvarn_wmma_load8(kvarn_v_sink, kvarn_v_tail, kvarn_tiles, tok1, kvh, d0, (past_len + M) >> 7, false);
+                    } else {
+                        const bool in_t2 = (t2_v != nullptr && tok1 >= vram_cap);
+                        const int eff_tok = in_t2 ? (tok1 - vram_cap) : tok1;
+                        const uint2 vw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_v : v_cache) + (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0));
+                        const half  vs = __ldg((in_t2 ? t2_vs : v_scales) + (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp);
+                        vh1 = dequant_i8x8_to_f16x8(vw, vs);
+                    }
                 }
             }
             *reinterpret_cast<uint32_t*>(&s_kv.VT[d0 + 0][ti0]) = __byte_perm(vh0.x, vh1.x, 0x5410u);
@@ -2480,6 +2574,18 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
         __syncthreads();
     }
 
+#if defined(NEFON_HIP_WMMA_GFX1100) && NEFON_HIP_HAS_WMMA
+    if constexpr (KVARN) {
+        if (valid_m && l16 < 8) {
+            const float inv = 1.0f / fmaxf(s_sum[warp][l16], 1e-12f);
+            const size_t base = (static_cast<size_t>(m) * 16 + (kvh * 8 + l16)) * D;
+            for (int di = 0; di < 16; ++di)
+                for (int i = 0; i < 8; ++i)
+                    kvarn_output[base + di * 16 + wmma_acc_row(i, hi)] = o_wacc[di][i] * inv;
+        }
+    } else
+#endif
+    {
     // Epilogue: normalize, apply sigmoid(gate), write attn_out_f16
     if (valid_m) {
         auto sg = [](float v, float inv, half gh) -> half {
@@ -2515,8 +2621,8 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
         }
 #endif
     }
+    }
 }
-
 __global__ __launch_bounds__(256)
 void qsa_gqa8_int8_attend_prefill_kernel(
     const float* __restrict__ q_buf,     // [M, 16, 256]
@@ -3762,6 +3868,69 @@ __device__ __forceinline__ void qsa_kvarn_attend_token(
     }
 }
 
+// Four aligned compressed tokens share column parameters; keep softmax updates ordered.
+__device__ __forceinline__ void qsa_kvarn_attend_four_k4v4(
+    const float (&q_rot)[8], int b, int kvh, int lane,
+    const uint8_t* __restrict__ kvarn_tiles,
+    float& max_l, float& sum_e, float (&acc)[8])
+{
+    constexpr kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(256, 4, 4);
+    const int g = b & 127;
+    const int d0 = lane * 8;
+    const uint8_t* tile = kvarn_tiles + (static_cast<size_t>(b >> 7) * 2 + kvh) * L.tile_bytes;
+    const half* ks = reinterpret_cast<const half*>(tile + L.k_s_col_off);
+    const half* kz = reinterpret_cast<const half*>(tile + L.k_zp_off);
+    const half* kr = reinterpret_cast<const half*>(tile + L.k_s_row_off);
+    const half* vs = reinterpret_cast<const half*>(tile + L.v_s_col_off);
+    const half* vr = reinterpret_cast<const half*>(tile + L.v_s_row_off);
+    const half* vz = reinterpret_cast<const half*>(tile + L.v_zp_off);
+    uint32_t kp[4];
+    float dots[4] = {0, 0, 0, 0};
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        kp[j] = reinterpret_cast<const uint32_t*>(tile + L.k_packed_off + (g + j) * L.k_row_bytes)[lane];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float scale = __half2float(ks[d0 + i]);
+        const float zp = __half2float(kz[d0 + i]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float qk = float((kp[j] >> (i * 4)) & 0xFu);
+            const float kd = qk * scale + zp;
+            dots[j] += q_rot[i] * kd;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        dots[j] = kvarn::kv_warp_sum(dots[j]) * __half2float(kr[g + j]);
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float dot = dots[j];
+        const float m_new = fmaxf(max_l, dot);
+        const float alpha = (sum_e > 0.0f) ? __expf(max_l - m_new) : 0.0f;
+        const float p = __expf(dot - m_new);
+        sum_e = sum_e * alpha + p;
+        max_l = m_new;
+        const float vsr = __half2float(vr[g + j]);
+        const float vzp = __half2float(vz[g + j]);
+        const uint32_t vp = reinterpret_cast<const uint32_t*>(
+            tile + L.v_packed_off + (g + j) * L.v_row_bytes)[lane];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float qv = float((vp >> (i * 4)) & 0xFu);
+            const float vd = (qv * vsr + vzp) * __half2float(vs[d0 + i]);
+#if defined(__gfx1100__)
+            // Match gfx1100 scalar kernel contraction: component zero fuses p * vd.
+            acc[i] = i == 0 ? __fmaf_rn(p, vd, __fmul_rn(acc[i], alpha))
+                            : __fmaf_rn(acc[i], alpha, __fmul_rn(p, vd));
+#else
+            acc[i] = acc[i] * alpha + p * vd;
+#endif
+        }
+    }
+}
+
 // Split-KV GQA-8 Decode/Verify attention for Qwen4 KVarN (dense or Top-512 sparse).
 // Grid: (S_SPLITS, 2, M), Block: 256 (8 warps = 8 Q-heads sharing kvh).
 // Compatible with existing `qsa_gqa8_splitkv_merge_gate_wht_kernel`.
@@ -3818,6 +3987,12 @@ void qsa_gqa8_splitkv_kvarn_attend_kernel(
         const int n_tiles = (abs_pos + 4) >> 2;
         for (int ti = split; ti < n_tiles; ti += S_SPLITS) {
             const int b = ti * 4;
+            if constexpr (V_BITS == 4) {
+                if (!is_bb && b >= 128 && b + 3 <= abs_pos && (b >> 7) < num_full_tiles) {
+                    qsa_kvarn_attend_four_k4v4(q_rot, b, kvh, lane, kvarn_tiles, max_l, sum_e, acc);
+                    continue;
+                }
+            }
             for (int j = 0; j < 4; ++j) {
                 const int tok = b + j;
                 if (tok > abs_pos) break;
@@ -3832,6 +4007,12 @@ void qsa_gqa8_splitkv_kvarn_attend_kernel(
         const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
         for (int i = split; i < n_sel; i += S_SPLITS) {
             const int b = blks[i] * 4;
+            if constexpr (V_BITS == 4) {
+                if (b >= 128 && b + 3 <= abs_pos && (b >> 7) < num_full_tiles) {
+                    qsa_kvarn_attend_four_k4v4(q_rot, b, kvh, lane, kvarn_tiles, max_l, sum_e, acc);
+                    continue;
+                }
+            }
             for (int j = 0; j < 4; ++j) {
                 const int tok = b + j;
                 if (tok <= abs_pos) {
@@ -3920,16 +4101,36 @@ void qsa_gqa8_prefill_kvarn_attend_kernel(
     float acc[V] = {0,0,0,0,0,0,0,0};
 
     if (!sparse || abs_pos < ModelConfig::QSA_SPARSE_THRESHOLD) {
-        for (int tok = 0; tok <= abs_pos; ++tok) {
-            qsa_kvarn_attend_token<V_BITS>(
-                q_rot, tok, num_full_tiles, kvh, lane,
-                k_sink, v_sink, k_tail, v_tail, kvarn_tiles, max_l, sum_e, acc);
+        if constexpr (V_BITS == 2) {
+            for (int tok = 0; tok <= abs_pos; ++tok) {
+                qsa_kvarn_attend_token<V_BITS>(
+                    q_rot, tok, num_full_tiles, kvh, lane,
+                    k_sink, v_sink, k_tail, v_tail, kvarn_tiles, max_l, sum_e, acc);
+            }
+        } else {
+            for (int b = 0; b <= abs_pos; b += 4) {
+                if (b >= 128 && b + 3 <= abs_pos && (b >> 7) < num_full_tiles) {
+                    qsa_kvarn_attend_four_k4v4(q_rot, b, kvh, lane, kvarn_tiles, max_l, sum_e, acc);
+                    continue;
+                }
+                for (int tok = b; tok < b + 4 && tok <= abs_pos; ++tok) {
+                    qsa_kvarn_attend_token<V_BITS>(
+                        q_rot, tok, num_full_tiles, kvh, lane,
+                        k_sink, v_sink, k_tail, v_tail, kvarn_tiles, max_l, sum_e, acc);
+                }
+            }
         }
     } else {
         const int n_sel = sel_cnts[m];
         const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
         for (int i = 0; i < n_sel; ++i) {
             const int b = blks[i] * 4;
+            if constexpr (V_BITS == 4) {
+                if (b >= 128 && b + 3 <= abs_pos && (b >> 7) < num_full_tiles) {
+                    qsa_kvarn_attend_four_k4v4(q_rot, b, kvh, lane, kvarn_tiles, max_l, sum_e, acc);
+                    continue;
+                }
+            }
             for (int j = 0; j < 4; ++j) {
                 const int tok = b + j;
                 if (tok <= abs_pos) {
@@ -4409,6 +4610,31 @@ void launch_qsa_forward(
         const uint8_t* tiles_l = kv.kvarn_tiles + qsa_ord * l_tile_stride;
         const int v_bits = (kv.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
 
+#if defined(NEFON_HIP_WMMA_GFX1100) && NEFON_HIP_HAS_WMMA
+        if (v_bits == 4 && M >= 64 && !photon && !speculative_verify && !d_past_len && !d_branch_b_idx && query_stride == 1) {
+            qsa_kvarn_wmma_rotate<<<M * 16, 32, 0, stream>>>(q_f32, nullptr, nullptr, M * 16);
+            if (use_sparse) {
+                const int groups = (M + 7) / 8;
+                auto* u_blks = sb.alloc_typed<int32_t>(static_cast<size_t>(groups) * QSA_UNION8_STRIDE);
+                auto* u_msks = sb.alloc_typed<uint8_t>(static_cast<size_t>(groups) * QSA_UNION8_STRIDE);
+                auto* u_cnts = sb.alloc_typed<int32_t>(groups);
+                qsa_build_union8_kernel<<<groups, 256, 0, stream>>>(
+                    sel_blks, sel_cnts, u_blks, u_msks, u_cnts, past_len, M, 1);
+                qsa_gqa8_sparse_fa2_8q_kernel<true><<<dim3(groups, 2), 256, 0, stream>>>(
+                    q_f32, gate_f16, nullptr, nullptr, nullptr, nullptr, u_blks, u_msks, u_cnts,
+                    nullptr, past_len, M, 1, 0, nullptr, nullptr, nullptr, nullptr,
+                    nullptr, nullptr, 0.0f, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l, qg_f32);
+            } else {
+                qsa_gqa8_dense_fa2_8q_kernel<true><<<dim3((M + 7) / 8, 2), 256, 0, stream>>>(
+                    q_f32, gate_f16, nullptr, nullptr, nullptr, nullptr, nullptr, past_len, M, 1,
+                    0, nullptr, nullptr, nullptr, nullptr, k_sink_l, v_sink_l, k_tail_l, v_tail_l, tiles_l, qg_f32);
+            }
+            qsa_kvarn_wmma_rotate<<<M * 16, 32, 0, stream>>>(qg_f32, gate_f16, attn_f16, M * 16);
+            launch_exl3_linear(attn_f16, lin_scratch, qsa.o_proj, out_f32, nullptr, M, stream);
+            HF_CUDA_CHECK(cudaPeekAtLastError());
+            return;
+        }
+#endif
         if (M <= 8 && !coarse_8x) {
             const int S_SPLITS = (M == 1) ? 32 : ((M <= 3) ? 16 : 8);
             const size_t n_slots = static_cast<size_t>(M) * 16 * S_SPLITS;
@@ -4474,7 +4700,7 @@ void launch_qsa_forward(
     } else {
         if (!use_sparse && d_span_starts == nullptr) {
             // 8-Query-Per-CTA Dense Tensor-Core FlashAttention-2 (8x less KV DRAM/L2 & dequant!)
-            qsa_gqa8_dense_fa2_8q_kernel<<<dim3((M + 7) / 8, 2), 256, 0, stream>>>(
+            qsa_gqa8_dense_fa2_8q_kernel<><<<dim3((M + 7) / 8, 2), 256, 0, stream>>>(
                 q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
                 attn_f16, past_len, M, query_stride, kv.max_tokens,
                 t2_k_l, t2_v_l, t2_ks_l, t2_vs_l);
@@ -4537,7 +4763,7 @@ void launch_qsa_forward(
                 auto* u_cnts = sb.alloc_typed<int32_t>(n_groups);
                 qsa_build_union8_kernel<<<n_groups, 256, 0, stream>>>(
                     sel_blks, sel_cnts, u_blks, u_msks, u_cnts, past_len, M, query_stride);
-                qsa_gqa8_sparse_fa2_8q_kernel<<<dim3(n_groups, 2), 256, 0, stream>>>(
+                qsa_gqa8_sparse_fa2_8q_kernel<><<<dim3(n_groups, 2), 256, 0, stream>>>(
                     q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
                     u_blks, u_msks, u_cnts, attn_f16, past_len, M, query_stride,
                     kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l,
