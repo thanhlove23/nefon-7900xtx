@@ -105,6 +105,10 @@ private:
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> err_count_{0};
     std::atomic<bool> busy_{false};
+    std::atomic<int> snapshot_seq_len_{0};
+    std::atomic<int> snapshot_kv_live_{0}, snapshot_state_live_{0};
+    std::atomic<int> snapshot_kv_pinned_{0}, snapshot_state_pinned_{0};
+    void publish_engine_snapshot(); // caller holds gen_mtx_ or server has not started
     float calibrated_m1_ms_[2] = {0.0f, 0.0f}; // [0]=dense (<2048), [1]=sparse (>=2048); guarded by gen_mtx_
     // Cumulative totals for GET /metrics. Times are microseconds so they stay integral atomics.
     struct Stats {

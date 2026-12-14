@@ -1,12 +1,17 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 
 #include "chat_encoder.hpp"
 #include "json.hpp"
 
 namespace hf {
+
+inline std::string response_id(const char* prefix, uint64_t start, uint64_t pid, uint64_t seq) {
+    return std::string(prefix) + std::to_string(start) + "-" + std::to_string(pid) + "-" + std::to_string(seq);
+}
 
 inline std::string trim_ascii_ws(const std::string& s) {
     size_t b = 0;

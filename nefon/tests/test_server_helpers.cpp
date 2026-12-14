@@ -912,6 +912,15 @@ void test_web_ui_telemetry() {
 } // namespace
 
 int main() {
+    {
+        const auto openai_a = response_id("chatcmpl-hf-", 1700000000, 42, 1);
+        const auto openai_b = response_id("chatcmpl-hf-", 1700000000, 42, 2);
+        const auto anthropic = response_id("msg_hf_", 1700000000, 42, 1);
+        check(openai_a != openai_b && openai_a != anthropic &&
+              openai_a != response_id("chatcmpl-hf-", 1700000001, 42, 1) &&
+              openai_a != response_id("chatcmpl-hf-", 1700000000, 43, 1),
+              "response IDs preserve prefix and separate process and sequence values");
+    }
     std::printf("== server helpers ==\n");
     test_p0_2_empty_tools_gating();
     test_p0_1_tool_choice();

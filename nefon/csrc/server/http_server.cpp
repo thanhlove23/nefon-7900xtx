@@ -18,6 +18,7 @@
 #include <memory>
 #include <numeric>
 #include <random>
+#include <unistd.h>
 
 namespace hf {
 
@@ -34,18 +35,26 @@ static double uniform01(uint64_t& rng) {
     return static_cast<double>(splitmix64(rng) >> 11) * (1.0 / 9007199254740992.0);
 }
 
-static std::string make_req_id(uint64_t seq) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "chatcmpl-hf-%08llx",
-                  static_cast<unsigned long long>(seq ^ static_cast<uint64_t>(std::time(nullptr))));
-    return buf;
+static std::string make_response_id(const char* prefix) {
+    static const uint64_t start = static_cast<uint64_t>(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    static const uint64_t pid = static_cast<uint64_t>(getpid());
+    static std::atomic<uint64_t> seq{0};
+    return response_id(prefix, start, pid, seq.fetch_add(1, std::memory_order_relaxed));
 }
 
-static std::string make_anthropic_msg_id(uint64_t seq) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "msg_hf_%08llx",
-                  static_cast<unsigned long long>(seq ^ static_cast<uint64_t>(std::time(nullptr))));
-    return buf;
+static bool prepare_forced_tool_prefix(const Qwen4Tokenizer& tok, const ToolChoiceSpec& choice,
+                                       bool start_in_think, std::vector<int64_t>& prompt_ids,
+                                       std::vector<int64_t>& forced_ids, std::string& forced_text) {
+    if (!choice.forces_tool()) return false;
+    forced_text = choice.forced_prefix();
+    for (const auto& seg : choice.forced_segments()) {
+        auto piece = tok.tokenize_segment(seg.text, seg.allow_special);
+        forced_ids.insert(forced_ids.end(), piece.begin(), piece.end());
+    }
+    if (start_in_think || forced_ids.empty()) return false;
+    prompt_ids.insert(prompt_ids.end(), forced_ids.begin(), forced_ids.end());
+    return true;
 }
 
 // (convert_anthropic_to_openai and parse_anthropic_think_opts are defined
@@ -84,8 +93,9 @@ static int json_int_or(const nlohmann::json& obj, const char* key, int def) {
 
 struct BusyGuard {
     std::atomic<bool>& flag;
-    explicit BusyGuard(std::atomic<bool>& f) : flag(f) { flag.store(true); }
-    ~BusyGuard() { flag.store(false); }
+    std::function<void()> publish;
+    BusyGuard(std::atomic<bool>& f, std::function<void()> fn) : flag(f), publish(std::move(fn)) { flag.store(true); }
+    ~BusyGuard() { publish(); flag.store(false); }
 };
 
 // Lets the engine abort a long prefill once the client of the current request is gone.
@@ -265,10 +275,20 @@ void respond_invalid_visual(httplib::Response& res, const std::string& client_me
 
 } // namespace
 
+void OpenAiHttpServer::publish_engine_snapshot() {
+    const auto& ring = engine_.prefix_ring();
+    snapshot_seq_len_.store(engine_.seq_len(), std::memory_order_relaxed);
+    snapshot_kv_live_.store(ring.live_kv_slots(), std::memory_order_relaxed);
+    snapshot_state_live_.store(ring.live_state_slots(), std::memory_order_relaxed);
+    snapshot_kv_pinned_.store(ring.pinned_kv_slots(), std::memory_order_relaxed);
+    snapshot_state_pinned_.store(ring.pinned_state_slots(), std::memory_order_relaxed);
+}
+
 OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
                                    const Qwen4Tokenizer& tokenizer,
                                    const ServerConfig& cfg)
     : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg) {
+    publish_engine_snapshot();
     // Eagerly load the vision tower when a model directory is provided so the
     // first multimodal request doesn't pay the weight-load cost. Failure is
     // non-fatal for text traffic: the server keeps serving, and a request that
@@ -713,14 +733,14 @@ void OpenAiHttpServer::run() {
                 {"weights_mib", std::round(engine_.vram_weights_mib() * 10.0) / 10.0}
             }},
             {"context", {
-                {"seq_len", engine_.seq_len()},
+                {"seq_len", snapshot_seq_len_.load(std::memory_order_relaxed)},
                 {"max_context", effective_max_ctx()}
             }},
             {"prefix_ring", {
                 {"enabled", engine_.prefix_ring().enabled()},
-                {"kv_live", engine_.prefix_ring().live_kv_slots()},
+                {"kv_live", snapshot_kv_live_.load(std::memory_order_relaxed)},
                 {"kv_slots", engine_.prefix_ring().num_kv_slots()},
-                {"state_live", engine_.prefix_ring().live_state_slots()},
+                {"state_live", snapshot_state_live_.load(std::memory_order_relaxed)},
                 {"state_slots", engine_.prefix_ring().num_state_slots()},
                 {"spill_enabled", engine_.prefix_ring().disk_spill().enabled()},
                 {"l3_hits", engine_.prefix_ring().disk_spill().l3_kv_hits()},
@@ -798,7 +818,7 @@ void OpenAiHttpServer::run() {
             {"vram_total_gib", std::round(tot_b / 10737418.24) / 100.0},
             {"max_context_tokens", engine_.max_context_tokens()},
             {"effective_max_context", effective_max_ctx()},
-            {"seq_len", engine_.seq_len()},
+            {"seq_len", snapshot_seq_len_.load(std::memory_order_relaxed)},
             {"dfly2_enabled", engine_.has_dfly2()},
             {"dfly2_vram_mib", engine_.vram_dfly2_mib()},
             {"dflash2_enabled", engine_.has_dflash2()},
@@ -822,10 +842,10 @@ void OpenAiHttpServer::run() {
             {"prefix_ring_enabled", engine_.prefix_ring().enabled()},
             {"prefix_ring_kv_slots", engine_.prefix_ring().num_kv_slots()},
             {"prefix_ring_state_slots", engine_.prefix_ring().num_state_slots()},
-            {"prefix_ring_kv_live", engine_.prefix_ring().live_kv_slots()},
-            {"prefix_ring_state_live", engine_.prefix_ring().live_state_slots()},
-            {"prefix_ring_kv_pinned", engine_.prefix_ring().pinned_kv_slots()},
-            {"prefix_ring_state_pinned", engine_.prefix_ring().pinned_state_slots()},
+            {"prefix_ring_kv_live", snapshot_kv_live_.load(std::memory_order_relaxed)},
+            {"prefix_ring_state_live", snapshot_state_live_.load(std::memory_order_relaxed)},
+            {"prefix_ring_kv_pinned", snapshot_kv_pinned_.load(std::memory_order_relaxed)},
+            {"prefix_ring_state_pinned", snapshot_state_pinned_.load(std::memory_order_relaxed)},
             {"prefix_spill_enabled", engine_.prefix_ring().disk_spill().enabled()},
             {"prefix_spill_kv_entries", engine_.prefix_ring().disk_spill().num_kv_entries()},
             {"prefix_spill_state_entries", engine_.prefix_ring().disk_spill().num_state_entries()},
@@ -882,7 +902,7 @@ void OpenAiHttpServer::run() {
             }
         }
         metric("gauge", "busy", "1 while a request is generating.", busy_.load() ? 1 : 0);
-        metric("gauge", "seq_len", "Tokens in the engine's live sequence.", double(engine_.seq_len()));
+        metric("gauge", "seq_len", "Tokens in the engine's live sequence.", double(snapshot_seq_len_.load(std::memory_order_relaxed)));
         metric("gauge", "effective_max_context_tokens", "Context limit in effect.", double(effective_max_ctx()));
         metric("gauge", "device_memory_used_bytes", "Device memory in use.", double(tot_b - free_b));
         metric("gauge", "device_memory_total_bytes", "Device memory total.", double(tot_b));
@@ -965,6 +985,7 @@ void OpenAiHttpServer::run() {
         }
         nlohmann::json tools = (body.contains("tools") && body["tools"].is_array()) ? body["tools"] : nlohmann::json::array();
         const bool allow_parallel = parse_allow_parallel_tool_calls(body, /*is_anthropic=*/false);
+        copts.parallel_tool_calls = allow_parallel;
         const int max_tools_cap = allow_parallel ? 0 : 1;
 
         std::vector<int64_t> prompt_ids;
@@ -990,17 +1011,8 @@ void OpenAiHttpServer::run() {
                 visual_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
             }
             prompt_ids = chat_.render_tokens(render_msgs, tools, copts);
-            if (tool_choice.forces_tool()) {
-                forced_tool_text = tool_choice.forced_prefix();
-                for (const auto& seg : tool_choice.forced_segments()) {
-                    auto piece = tok_.tokenize_segment(seg.text, seg.allow_special);
-                    forced_tool_ids.insert(forced_tool_ids.end(), piece.begin(), piece.end());
-                }
-                if (!start_in_think && !forced_tool_ids.empty()) {
-                    prompt_ids.insert(prompt_ids.end(), forced_tool_ids.begin(), forced_tool_ids.end());
-                    prefill_forced_tool = true;
-                }
-            }
+            prefill_forced_tool = prepare_forced_tool_prefix(
+                tok_, tool_choice, start_in_think, prompt_ids, forced_tool_ids, forced_tool_text);
         } catch (const VisionUnavailable&) {
             ++err_count_;
             res.status = 400;
@@ -1047,13 +1059,13 @@ void OpenAiHttpServer::run() {
         max_tokens = std::min(max_tokens, std::max(1, rem_ctx));
 
         const uint64_t rseq = ++req_count_;
-        const std::string req_id = make_req_id(rseq);
+        const std::string req_id = make_response_id("chatcmpl-hf-");
         const std::string call_prefix = "call_" + std::to_string(rseq) + "_";
         const int64_t created = static_cast<int64_t>(std::time(nullptr));
 
         if (!stream) {
             std::lock_guard<std::mutex> lk(gen_mtx_);
-            BusyGuard bg(busy_);
+            BusyGuard bg(busy_, [this] { publish_engine_snapshot(); });
             try {
                 auto t_start = std::chrono::steady_clock::now();
                 LiveTelemetry::ActiveGuard tguard(telemetry_);
@@ -1072,6 +1084,7 @@ void OpenAiHttpServer::run() {
                     /*use_prefix_cache=*/true,
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
                 vguard.clear();
+                publish_engine_snapshot();
                 telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
 
                 auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
@@ -1093,6 +1106,7 @@ void OpenAiHttpServer::run() {
                     if (req.is_connection_closed()) { finish_reason = "stop"; return false; }
                     ++out_tokens;
                     telemetry_.add_output_tokens(1);
+                    snapshot_seq_len_.store(engine_.seq_len(), std::memory_order_relaxed);
                     think.observe(tok_id);
                     force_tool.observe(tok_id);
                     if (tok_.is_stop_token(tok_id)) {
@@ -1250,7 +1264,7 @@ void OpenAiHttpServer::run() {
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
                 std::lock_guard<std::mutex> lk(gen_mtx_);
-                BusyGuard bg(busy_);
+                BusyGuard bg(busy_, [this] { publish_engine_snapshot(); });
                 // A chunked provider that returns false makes httplib treat the response as
                 // cancelled and drop the keep-alive connection after the last byte. Only a
                 // cancelled or failed stream does that; a completed one returns true.
@@ -1316,6 +1330,7 @@ void OpenAiHttpServer::run() {
                         /*use_prefix_cache=*/true,
                         static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
                     vguard.clear();
+                    publish_engine_snapshot();
                     telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
                     t_prefill = std::chrono::steady_clock::now();
                     int out_tokens = 0;
@@ -1360,6 +1375,7 @@ void OpenAiHttpServer::run() {
                         }
                         ++out_tokens;
                         telemetry_.add_output_tokens(1);
+                        snapshot_seq_len_.store(engine_.seq_len(), std::memory_order_relaxed);
                         think.observe(tok_id);
                         force_tool.observe(tok_id);
                         if (tok_.is_stop_token(tok_id)) {
@@ -1549,10 +1565,17 @@ void OpenAiHttpServer::run() {
             body = nlohmann::json::parse(req.body);
             nlohmann::json o_msgs, o_tools;
             convert_anthropic_to_openai(body, o_msgs, o_tools);
+            preserve_anthropic_tool_input_order(req.body, o_msgs);
             ToolChoiceSpec tc = parse_tool_choice(body, o_tools, /*is_anthropic=*/true);
             apply_tool_choice_to_tools(tc, o_tools);
             ChatEncodeOptions copts = parse_anthropic_think_opts(body);
+            copts.parallel_tool_calls = parse_allow_parallel_tool_calls(body, /*is_anthropic=*/true);
             auto pids = chat_.render_tokens(o_msgs, o_tools, copts);
+            const bool start_in_think = Qwen4ChatEncoder::normalize_thinking_controls(
+                copts.enable_thinking, copts.reasoning_effort) != "off";
+            std::vector<int64_t> forced_ids;
+            std::string forced_text;
+            prepare_forced_tool_prefix(tok_, tc, start_in_think, pids, forced_ids, forced_text);
             res.set_content(nlohmann::json{{"input_tokens", pids.size()}}.dump(), "application/json");
         } catch (const std::exception& e) {
             ++err_count_;
@@ -1613,6 +1636,7 @@ void OpenAiHttpServer::run() {
         nlohmann::json o_msgs, tools;
         ChatEncodeOptions copts = parse_anthropic_think_opts(body);
         const bool allow_parallel = parse_allow_parallel_tool_calls(body, /*is_anthropic=*/true);
+        copts.parallel_tool_calls = allow_parallel;
         const int max_tools_cap = allow_parallel ? 0 : 1;
         std::vector<int64_t> prompt_ids;
         bool start_in_think = false;
@@ -1640,17 +1664,8 @@ void OpenAiHttpServer::run() {
             std::string eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
             start_in_think = (eff != "off");
             prompt_ids = chat_.render_tokens(render_msgs, tools, copts);
-            if (tool_choice.forces_tool()) {
-                forced_tool_text = tool_choice.forced_prefix();
-                for (const auto& seg : tool_choice.forced_segments()) {
-                    auto piece = tok_.tokenize_segment(seg.text, seg.allow_special);
-                    forced_tool_ids.insert(forced_tool_ids.end(), piece.begin(), piece.end());
-                }
-                if (!start_in_think && !forced_tool_ids.empty()) {
-                    prompt_ids.insert(prompt_ids.end(), forced_tool_ids.begin(), forced_tool_ids.end());
-                    prefill_forced_tool = true;
-                }
-            }
+            prefill_forced_tool = prepare_forced_tool_prefix(
+                tok_, tool_choice, start_in_think, prompt_ids, forced_tool_ids, forced_tool_text);
         } catch (const VisionUnavailable&) {
             ++err_count_;
             res.status = 400;
@@ -1691,12 +1706,12 @@ void OpenAiHttpServer::run() {
         max_tokens = std::min(max_tokens, std::max(1, rem_ctx));
 
         const uint64_t rseq = ++req_count_;
-        const std::string msg_id = make_anthropic_msg_id(rseq);
+        const std::string msg_id = make_response_id("msg_hf_");
         const std::string call_prefix = "toolu_hf_" + std::to_string(rseq) + "_";
 
         if (!stream) {
             std::lock_guard<std::mutex> lk(gen_mtx_);
-            BusyGuard bg(busy_);
+            BusyGuard bg(busy_, [this] { publish_engine_snapshot(); });
             try {
                 auto t_start = std::chrono::steady_clock::now();
                 LiveTelemetry::ActiveGuard tguard(telemetry_);
@@ -1715,6 +1730,7 @@ void OpenAiHttpServer::run() {
                     /*use_prefix_cache=*/true,
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
                 vguard.clear();
+                publish_engine_snapshot();
                 telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
 
                 auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
@@ -1737,6 +1753,7 @@ void OpenAiHttpServer::run() {
                     if (req.is_connection_closed()) { stop_reason = "end_turn"; return false; }
                     ++out_tokens;
                     telemetry_.add_output_tokens(1);
+                    snapshot_seq_len_.store(engine_.seq_len(), std::memory_order_relaxed);
                     think.observe(tok_id);
                     force_tool.observe(tok_id);
                     if (tok_.is_stop_token(tok_id)) {
@@ -1899,7 +1916,7 @@ void OpenAiHttpServer::run() {
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
                 std::lock_guard<std::mutex> lk(gen_mtx_);
-                BusyGuard bg(busy_);
+                BusyGuard bg(busy_, [this] { publish_engine_snapshot(); });
                 // A chunked provider that returns false makes httplib treat the response as
                 // cancelled and drop the keep-alive connection after the last byte. Only a
                 // cancelled or failed stream does that; a completed one returns true.
@@ -1963,6 +1980,7 @@ void OpenAiHttpServer::run() {
                         /*use_prefix_cache=*/true,
                         static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
                     vguard.clear();
+                    publish_engine_snapshot();
                     telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
                     auto t_prefill = std::chrono::steady_clock::now();
 
@@ -2081,6 +2099,7 @@ void OpenAiHttpServer::run() {
                         if (!sink.is_writable()) { stop_reason = "end_turn"; return false; }
                         ++out_tokens;
                         telemetry_.add_output_tokens(1);
+                        snapshot_seq_len_.store(engine_.seq_len(), std::memory_order_relaxed);
                         think.observe(tok_id);
                         force_tool.observe(tok_id);
                         if (tok_.is_stop_token(tok_id)) { stop_reason = "end_turn"; return false; }

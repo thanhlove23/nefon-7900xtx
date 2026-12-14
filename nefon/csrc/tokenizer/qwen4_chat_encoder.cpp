@@ -205,10 +205,14 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
     const ChatEncodeOptions& opts
 ) const {
     const std::string eff = normalize_thinking_controls(opts.enable_thinking, opts.reasoning_effort);
+    const bool has_tools = tools.is_array() && !tools.empty();
 
     nlohmann::json msgs = nlohmann::json::array();
     // Prepend Qwen4 reasoning effort system instruction (matches encoding_qwen4.py exactly!)
     msgs.push_back({{"role", "system"}, {"content", "Reasoning effort is set to " + eff + "."}});
+    if (has_tools && opts.parallel_tool_calls) {
+        msgs.push_back({{"role", "system"}, {"content", "If multiple independent tool calls are requested, emit one separate <tool_call> block per call in the same response, without waiting for a result."}});
+    }
 
     for (const auto& m : messages) {
         nlohmann::json mc = m;
@@ -233,7 +237,6 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
         }
     }
 
-    const bool has_tools = tools.is_array() && !tools.empty();
     int tools_target = has_tools ? 0 : -1;
 
     std::vector<EncodeSegment> segs;

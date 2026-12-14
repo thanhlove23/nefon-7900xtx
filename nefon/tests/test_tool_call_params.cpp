@@ -73,6 +73,28 @@ bool is_bool(const json& a, const char* key, bool want) {
 int main() {
     std::printf("== tool call params ==\n");
 
+    {
+        Qwen4Tokenizer tok;
+        Qwen4ChatEncoder enc(tok);
+        ChatEncodeOptions opts;
+        const json messages = json::array({{{"role", "user"}, {"content", "check"}}});
+        const std::string hint = "If multiple independent tool calls are requested, emit one separate <tool_call> block per call in the same response, without waiting for a result.";
+        auto render = [&](const json& available_tools) {
+            std::string text;
+            for (const auto& segment : enc.encode_segments(messages, available_tools, opts)) text += segment.text;
+            return text;
+        };
+        check(render(tools()).find(hint) == std::string::npos, "parallel hint absent by default");
+        opts.parallel_tool_calls = true;
+        check(render(json::array()).find(hint) == std::string::npos, "parallel hint absent without tools");
+        const std::string text = render(tools());
+        const size_t pos = text.find(hint);
+        check(pos != std::string::npos && text.find(hint, pos + hint.size()) == std::string::npos,
+              "parallel hint appears once when tools and parallel calls are enabled");
+        check(text.find("</tool_call><|im_end|>\n<|im_start|>system\n" + hint + "<|im_end|>\n<|im_start|>user\n") != std::string::npos,
+              "parallel hint is a separate system message after the tool prompt");
+    }
+
     const json a = args_of(call("write_file", {{"path", "/tmp/a.txt"},
                                                {"overwrite", "True"},
                                                {"recursive", "False"},

@@ -20,6 +20,7 @@ struct ChatEncodeOptions {
     std::optional<bool> enable_thinking = std::nullopt;
     std::string reasoning_effort; // "", "off", "low", "high", "xhigh"
     bool preserve_thinking = true;
+    bool parallel_tool_calls = false;
 };
 
 // Pure C++20 port of encoding_qwen4.py (Qwen4ChatEncoder + ThinkSplit + tool_call parser).
