@@ -34,6 +34,8 @@ struct ServeCliOptions {
     float photon_comp_bias = -1.0f;     // <0 = unset; >= 0.0
     int photon_v4_mask = -1;            // -1 = unset; 0/1
     int photon_dsa_debug = -1;          // -1 = unset; 0/1
+    bool vram_arena_explicit = false;
+    bool photon_threshold_explicit = false;
 };
 
 inline void apply_serve_cli_env(const ServeCliOptions& opt) {
@@ -53,17 +55,22 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
         setenv("HF_EXL3_CUBLAS", "0", 1);
         setenv("HF_MOE_FUSED_GATHER", "0", 1);
         setenv("HF_PHOTON_DSA", "0", 1);
+        unsetenv("NEFON_INK2_PHOTON");
     } else if (opt.prefill_profile == "lossless") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
         setenv("HF_MOE_TILE_M", "32", 1);
         setenv("HF_MOE_FUSED_GATHER", "1", 1);
+        unsetenv("NEFON_INK2_PHOTON");
+    } else if (opt.prefill_profile == "photon") {
+        setenv("NEFON_INK2_PHOTON", "1", 1);
     } else if (opt.prefill_profile == "photon-dsa") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
         setenv("HF_MOE_TILE_M", "32", 1);
         setenv("HF_MOE_FUSED_GATHER", "1", 1);
         setenv("HF_PHOTON_DSA", "1", 1);
+        setenv("NEFON_INK2_PHOTON", "1", 1);
     } else if (opt.prefill_profile == "photon-dsa-fast") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
@@ -75,6 +82,10 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
         setenv("HF_PHOTON_DSA_TURN_BUDGET", "72", 1);
         setenv("HF_PHOTON_DSA_MAX_COH", "2", 1);
         setenv("HF_PHOTON_COMP_BIAS", "2.0", 1);
+        setenv("NEFON_INK2_PHOTON", "1", 1);
+    }
+    if (opt.photon_threshold_explicit) {
+        set_i("NEFON_INK2_PHOTON_THRESHOLD", opt.ecfg.photon_threshold);
     }
 
     // 2. Apply explicit individual CLI overrides
@@ -94,6 +105,9 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     if (opt.photon_v4_mask >= 0)        set_i("HF_PHOTON_V4_MASK", opt.photon_v4_mask);
     if (opt.photon_dsa_debug > 0)       setenv("HF_PHOTON_DSA_DEBUG", "1", 1);
     else if (opt.photon_dsa_debug == 0) unsetenv("HF_PHOTON_DSA_DEBUG");
+    if (!opt.ecfg.kv_cache_mode.empty() && opt.ecfg.kv_cache_mode != "int8") {
+        setenv("NEFON_KV_CACHE", opt.ecfg.kv_cache_mode.c_str(), 1);
+    }
 }
 
 inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
@@ -112,7 +126,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--host") opt.scfg.host = next();
         else if (a == "--port") opt.scfg.port = std::stoi(next());
         else if (a == "--model-id") opt.scfg.model_id = next();
-        else if (a == "--device") opt.ecfg.device_id = std::stoi(next());
+        else if (a == "--device") { int d = std::stoi(next()); opt.ecfg.device_id = d; opt.scfg.device_id = d; }
         else if (a == "--no-prefix-ring") opt.ecfg.alloc_prefix_ring = false;
         else if (a == "--prefix-ring-gib") opt.ecfg.prefix_ring_gib = static_cast<size_t>(std::stoull(next()));
         else if (a == "--prefix-ring-file") { opt.ecfg.prefix_ring_file = next(); opt.ecfg.alloc_prefix_ring = true; }
@@ -151,6 +165,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             int thr = std::stoi(next());
             if (thr < 1) throw std::invalid_argument("--photon-threshold must be >= 1");
             opt.ecfg.photon_threshold = thr;
+            opt.photon_threshold_explicit = true;
         }
         else if (a == "--photon-front-exact") opt.ecfg.photon_front_exact = std::stoi(next());
         else if (a == "--photon-lazy-bursts") {
@@ -166,8 +181,8 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--photon-mode-b") opt.ecfg.photon_mode_b = true;
         else if (a == "--prefill-profile") {
             std::string p = next();
-            if (p != "default" && p != "lossless" && p != "photon-dsa" && p != "photon-dsa-fast") {
-                throw std::invalid_argument("--prefill-profile must be one of: default, lossless, photon-dsa, photon-dsa-fast");
+            if (p != "default" && p != "lossless" && p != "photon" && p != "photon-dsa" && p != "photon-dsa-fast") {
+                throw std::invalid_argument("--prefill-profile must be one of: default, lossless, photon, photon-dsa, photon-dsa-fast");
             }
             opt.prefill_profile = p;
         }
@@ -220,7 +235,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--no-photon-v4-mask") opt.photon_v4_mask = 0;
         else if (a == "--photon-dsa-debug") opt.photon_dsa_debug = 1;
         else if (a == "--vram-kv-cap") opt.ecfg.vram_kv_cap_override = std::stoi(next());
-        else if (a == "--vram-arena-mib") opt.ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next()));
+        else if (a == "--vram-arena-mib") { opt.ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next())); opt.vram_arena_explicit = true; }
         else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());
         else if (a == "--default-max-tokens") {
             int dmt = std::stoi(next());
@@ -263,7 +278,19 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
         else if (a == "--vision-allow-http") opt.scfg.vision_allow_http = true;
         else if (a == "--vision-allow-local-files") opt.scfg.vision_allow_local_files = true;
+        else if (a == "--web-tools") { opt.scfg.web_fetch_enabled = true; opt.scfg.web_search_enabled = true; }
+        else if (a == "--no-web-tools") { opt.scfg.web_fetch_enabled = false; opt.scfg.web_search_enabled = false; }
+        else if (a == "--web-search") opt.scfg.web_search_enabled = true;
+        else if (a == "--no-web-search") opt.scfg.web_search_enabled = false;
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
+        else if (a == "--kv-cache") {
+            std::string v = next();
+            if (v != "int8" && v != "kvarn-k4v2" && v != "kvarn_k4v2_g128" && v != "k4v2" &&
+                v != "kvarn-k4v4" && v != "kvarn_k4v4_g128" && v != "k4v4") {
+                throw std::invalid_argument("--kv-cache must be int8, kvarn-k4v2, or kvarn-k4v4");
+            }
+            opt.ecfg.kv_cache_mode = v;
+        }
         else if (a == "--help" || a == "-h") {
             opt.show_help = true;
             return opt;
@@ -287,13 +314,15 @@ inline void print_serve_usage() {
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] [--ple-dir <dir>] [--tier2-kv] [--tier2-kv-gib 4] [--mtp] [--no-ngram-draft] "
                 "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--photon <path.hfp>] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
-                "[--prefill-profile <default|lossless|photon-dsa|photon-dsa-fast>] "
+                "[--prefill-profile <default|lossless|photon|photon-dsa|photon-dsa-fast>] "
                 "[--prefill-chunk <N>] [--exl3-cublas <0..3>] [--moe-fused-gather|--no-moe-fused-gather] [--moe-tile-m <16|32|64>] "
                 "[--photon-dsa|--no-photon-dsa] [--photon-dsa-min-tail <tok>] [--photon-dsa-budget <tiles>] "
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
+                "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
+                "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"
                 "       [--vision-video-side 448] [--vision-video-fps 2] [--vision-allow-http] [--vision-allow-local-files]\n\n"

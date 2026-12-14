@@ -5,12 +5,12 @@ if(NEFON_USE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES "gfx1150" CACHE STRING "AMD HIP target architectures")
     endif()
-    project(nefon VERSION 0.4.0 LANGUAGES C CXX HIP)
+    project(nefon VERSION 0.4.5 LANGUAGES C CXX HIP)
 else()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 86)
     endif()
-    project(nefon VERSION 0.4.0 LANGUAGES C CXX CUDA)
+    project(nefon VERSION 0.4.5 LANGUAGES C CXX CUDA)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -21,6 +21,7 @@ find_package(OpenMP REQUIRED)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
     pkg_check_modules(PCRE2 QUIET libpcre2-8)
+    pkg_check_modules(LIBCURL libcurl)
 endif()
 if(NOT PCRE2_FOUND)
     find_path(PCRE2_INCLUDE_DIRS NAMES pcre2.h)
@@ -78,16 +79,26 @@ set(NEFON_GPU_SOURCES
     csrc/spec_decode/sampler_248k.cu
     csrc/spec_decode/mtp_drafter.cu
     csrc/spec_decode/dfly2_graph_runner.cu
+    csrc/inkling2/inkling2_primitives.cu
+    csrc/inkling2/inkling2_moe.cu
+    csrc/inkling2/inkling2_exl3.cu
+    csrc/inkling2/inkling2_weights.cu
+    csrc/inkling2/inkling2_engine.cu
+    csrc/inkling2/inkling2_dspark.cu
+    csrc/inkling2/inkling2_dflash2.cu
 )
 
 set(NEFON_HOST_SOURCES
     csrc/runtime/safetensors_loader.cpp
     csrc/runtime/prefix_disk_spill.cpp
+    csrc/runtime/gguf_loader.cpp
     csrc/tokenizer/qwen4_tokenizer.cpp
     csrc/tokenizer/qwen4_chat_encoder.cpp
       csrc/multimodal/video_ingest.cpp
       csrc/multimodal/vision_tower.cpp
     csrc/server/http_server.cpp
+    csrc/inkling2/inkling2_chat.cpp
+    csrc/inkling2/inkling2_http_server.cpp
 )
 
 set(NEFON_CORE_SOURCES ${NEFON_GPU_SOURCES} ${NEFON_HOST_SOURCES})
@@ -103,6 +114,11 @@ endif()
 
 add_library(nefon_core STATIC ${NEFON_CORE_SOURCES})
 target_compile_definitions(nefon_core PUBLIC NEFON_VERSION="${PROJECT_VERSION}")
+if(LIBCURL_FOUND)
+    target_compile_definitions(nefon_core PUBLIC NEFON_HAS_CURL=1)
+    target_include_directories(nefon_core PUBLIC ${LIBCURL_INCLUDE_DIRS})
+    target_link_libraries(nefon_core PUBLIC ${LIBCURL_LIBRARIES})
+endif()
 if(NEFON_USE_HIP)
     target_include_directories(nefon_core BEFORE PUBLIC ${NEFON_HIP_COMPAT_DIR})
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
@@ -216,6 +232,42 @@ if(BUILD_TESTING)
     add_executable(test_think_budget tests/test_think_budget.cpp)
     target_include_directories(test_think_budget PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME think_budget COMMAND test_think_budget)
+
+    # Inkling-2 config schedule + NVFP4 / MXFP8 dequant primitives (GPU).
+    if(NEFON_USE_HIP)
+        set_source_files_properties(tests/test_nvfp4_mxfp8.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_inkling2_primitives.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_inkling2_moe.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_inkling2_engine.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_kvarn_kv.cu PROPERTIES LANGUAGE HIP)
+    endif()
+    add_executable(test_kvarn_kv tests/test_kvarn_kv.cu)
+    target_link_libraries(test_kvarn_kv PRIVATE nefon_core)
+    add_test(NAME kvarn_kv COMMAND test_kvarn_kv)
+    set_tests_properties(kvarn_kv PROPERTIES LABELS "gpu")
+    add_executable(test_nvfp4_mxfp8 tests/test_nvfp4_mxfp8.cu)
+    target_link_libraries(test_nvfp4_mxfp8 PRIVATE nefon_core)
+    add_test(NAME nvfp4_mxfp8 COMMAND test_nvfp4_mxfp8)
+    set_tests_properties(nvfp4_mxfp8 PROPERTIES LABELS "gpu")
+
+    add_executable(test_inkling2_primitives tests/test_inkling2_primitives.cu)
+    target_link_libraries(test_inkling2_primitives PRIVATE nefon_core)
+    add_test(NAME inkling2_primitives COMMAND test_inkling2_primitives)
+    set_tests_properties(inkling2_primitives PROPERTIES LABELS "gpu")
+
+    add_executable(test_inkling2_moe tests/test_inkling2_moe.cu)
+    target_link_libraries(test_inkling2_moe PRIVATE nefon_core)
+    add_test(NAME inkling2_moe COMMAND test_inkling2_moe)
+    set_tests_properties(inkling2_moe PROPERTIES LABELS "gpu")
+
+    add_executable(test_inkling2_engine tests/test_inkling2_engine.cu)
+    target_link_libraries(test_inkling2_engine PRIVATE nefon_core)
+    add_test(NAME inkling2_engine COMMAND test_inkling2_engine)
+    set_tests_properties(inkling2_engine PROPERTIES LABELS "gpu")
+
+    add_executable(test_inkling2_chat tests/test_inkling2_chat.cpp)
+    target_link_libraries(test_inkling2_chat PRIVATE nefon_core)
+    add_test(NAME inkling2_chat COMMAND test_inkling2_chat)
 
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added

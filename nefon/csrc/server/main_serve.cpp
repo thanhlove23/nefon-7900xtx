@@ -2,17 +2,32 @@
 #include "tokenizer.hpp"
 #include "http_server.hpp"
 #include "serve_cli.hpp"
+#include "inkling2_config.hpp"
+#include "inkling2_chat.hpp"
+#include "inkling2_dflash2.cuh"
+#include "inkling2_dspark.cuh"
+#include "inkling2_engine.hpp"
+#include "inkling2_http_server.hpp"
 
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
+#include <unistd.h>
 
 using namespace hf;
 
 static OpenAiHttpServer* g_server = nullptr;
-static void on_signal(int) {
+static inkling2::Inkling2HttpServer* g_inkling2_server = nullptr;
+static volatile sig_atomic_t g_signal_count = 0;
+static void on_signal(int sig) {
+    g_signal_count = g_signal_count + 1;
+    if (g_signal_count >= 2) {
+        _exit(128 + sig);
+    }
     if (g_server) g_server->stop();
+    if (g_inkling2_server) g_inkling2_server->stop();
 }
 
 int main(int argc, char** argv) {
@@ -44,6 +59,162 @@ int main(int argc, char** argv) {
     apply_serve_cli_env(opt);
 
     try {
+        if (detect_model_arch(opt.model_dir) == ModelArch::Inkling2_Loop) {
+            const std::string resolved_model = resolve_inkling2_model_path(opt.model_dir);
+            std::string tok_dir = resolved_model;
+            const bool is_gguf = (tok_dir.size() >= 5 && tok_dir.compare(tok_dir.size() - 5, 5, ".gguf") == 0);
+            if (is_gguf) {
+                auto slash = tok_dir.find_last_of('/');
+                tok_dir = (slash == std::string::npos) ? "." : tok_dir.substr(0, slash);
+            }
+            inkling2::Inkling2Tokenizer tok;
+            tok.load(tok_dir);
+
+            const auto resolve_ink2_df2 = [&]() -> std::string {
+                std::error_code df_ec;
+                if (!opt.ecfg.dflash2_path.empty()) {
+                    std::string p = opt.ecfg.dflash2_path;
+                    if (std::filesystem::is_directory(p, df_ec)) p += "/dflash2.safetensors";
+                    return p;
+                }
+                if (const char* env_df2 = std::getenv("NEFON_INK2_DFLASH2"); env_df2 && env_df2[0] != '\0') {
+                    std::string p(env_df2);
+                    if (std::filesystem::is_directory(p, df_ec)) p += "/dflash2.safetensors";
+                    return p;
+                }
+                return tok_dir + "/dflash2.safetensors";
+            };
+            const std::string df2_path = resolve_ink2_df2();
+
+            inkling2::Inkling2Engine engine;
+            inkling2::Inkling2EngineOptions iopt;
+            iopt.device_id = opt.ecfg.device_id;
+            {
+                kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF;
+                (void)kvarn::parse_kvarn_mode(opt.ecfg.kv_cache_mode, kv_mode);
+                if (kv_mode == kvarn::KVarNMode::OFF) {
+                    if (const char* env_kv = std::getenv("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
+                        (void)kvarn::parse_kvarn_mode(env_kv, kv_mode);
+                    }
+                }
+                iopt.kvarn_mode = kv_mode;
+            }
+            if (opt.scfg.max_context_override > 0) {
+                iopt.max_seq_len = opt.scfg.max_context_override;
+            }
+            if (opt.prefill_chunk > 0) {
+                iopt.max_chunk_tokens = opt.prefill_chunk;
+            }
+            if (opt.vram_arena_explicit && opt.ecfg.vram_arena_mib > 0) {
+                iopt.vram_budget_bytes = opt.ecfg.vram_arena_mib << 20;
+            } else {
+                // Auto-size static arena tightly so unified RAM is returned to the laptop OS.
+                std::error_code ec;
+                size_t weights_est = 18ULL << 30;
+                if (is_gguf) {
+                    const uintmax_t fsz = std::filesystem::file_size(resolved_model, ec);
+                    if (!ec && fsz > 0) {
+                        weights_est = std::max<size_t>(size_t(fsz * 82 / 100), 1ULL << 30);
+                    }
+                } else {
+                    uintmax_t st_bytes = 0;
+                    for (const auto& entry : std::filesystem::directory_iterator(resolved_model, ec)) {
+                        if (!entry.is_regular_file(ec)) continue;
+                        const std::string fn = entry.path().filename().string();
+                        if (fn.size() >= 12 && fn.compare(fn.size() - 12, 12, ".safetensors") == 0 &&
+                            fn != "dflash2.safetensors") {
+                            st_bytes += entry.file_size(ec);
+                        }
+                    }
+                    if (st_bytes > 0) {
+                        // EXL3 checkpoints expand ~12% (8-bpw attn -> BF16 + Q4 decode shadows, ring embed -> BF16)
+                        weights_est = std::max<size_t>(size_t(st_bytes * 112 / 100), 1ULL << 30);
+                    }
+                }
+                const bool bf16_kv = (std::getenv("NEFON_INK2_BF16_KV") != nullptr &&
+                                      std::getenv("NEFON_INK2_BF16_KV")[0] == '1');
+                if (bf16_kv) iopt.kvarn_mode = kvarn::KVarNMode::OFF;
+                const size_t bytes_per_tok = bf16_kv ? (18ULL * 1024)
+                    : (iopt.kvarn_mode == kvarn::KVarNMode::K4V2) ? (18ULL * 224)
+                    : (iopt.kvarn_mode == kvarn::KVarNMode::K4V4) ? (18ULL * 288)
+                    : (18ULL * 544);
+                const size_t kv_est = size_t(iopt.max_seq_len) * bytes_per_tok;
+                const size_t scratch_est = 2100ULL << 20; // chunk scratch + SWA-512 rings + conv states + 2 snaps
+                size_t drafter_est = 0;
+                if (std::getenv("NEFON_NO_DFLASH2") == nullptr &&
+                    std::filesystem::exists(df2_path, ec)) {
+                    drafter_est = 640ULL << 20;
+                } else if (std::getenv("NEFON_NO_DSPARK") == nullptr &&
+                           std::filesystem::exists(tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf", ec)) {
+                    drafter_est = 1280ULL << 20;
+                }
+                const size_t headroom = 384ULL << 20;
+                const size_t total = weights_est + kv_est + scratch_est + drafter_est + headroom;
+                iopt.vram_budget_bytes = (total + ((256ULL << 20) - 1)) & ~((256ULL << 20) - 1);
+            }
+            engine.init(resolved_model, iopt);
+
+            inkling2::DSparkDrafter dspark;
+            inkling2::DFlash2Drafter dflash2;
+            inkling2::DSparkDrafter* dspark_ptr = nullptr;
+            inkling2::DFlash2Drafter* dflash2_ptr = nullptr;
+            cudaDeviceProp prop{};
+            (void)cudaGetDeviceProperties(&prop, iopt.device_id);
+            const bool is_igpu = (prop.integrated != 0);
+            {
+                const bool want_df2 = (std::getenv("NEFON_NO_DFLASH2") == nullptr) &&
+                                      (std::getenv("NEFON_DSPARK") == nullptr);
+                if (want_df2 && std::filesystem::exists(df2_path)) {
+                    dflash2.init(df2_path, engine);
+                    engine.enable_tap_capture(true);
+                    engine.set_tap_callback([&dflash2](float* const taps[4], int p0, int M) {
+                        dflash2.ingest_taps(taps, p0, M);
+                    });
+                    dflash2_ptr = &dflash2;
+                } else {
+                    const bool force_on  = (std::getenv("NEFON_DSPARK") != nullptr);
+                    const bool force_off = (std::getenv("NEFON_NO_DSPARK") != nullptr);
+                    const bool want_dspark = force_on || (!force_off && !is_igpu);
+                    const std::string dspark_path = tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf";
+                    if (want_dspark && std::filesystem::exists(dspark_path)) {
+                        dspark.init(dspark_path, engine, iopt.max_seq_len);
+                        engine.enable_tap_capture(true);
+                        engine.set_tap_callback([&dspark](float* const taps[4], int p0, int M) {
+                            dspark.ingest_taps(taps, p0, M);
+                        });
+                        dspark_ptr = &dspark;
+                    }
+                }
+            }
+
+            if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
+                opt.scfg.model_id = "inkling-2-mini";
+            }
+            std::string session_file;
+            if (opt.ecfg.session_resume) {
+                if (!opt.ecfg.prefix_ring_file.empty()) {
+                    session_file = opt.ecfg.prefix_ring_file;
+                } else {
+                    const char* xdg = std::getenv("XDG_CACHE_HOME");
+                    const char* home = std::getenv("HOME");
+                    if (xdg && xdg[0] != '\0') {
+                        session_file = std::string(xdg) + "/nefon/inkling2_session.bin";
+                    } else if (home && home[0] != '\0') {
+                        session_file = std::string(home) + "/.cache/nefon/inkling2_session.bin";
+                    } else {
+                        session_file = "/tmp/nefon_inkling2_session.bin";
+                    }
+                }
+            }
+            inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr, dflash2_ptr, is_igpu, std::move(session_file));
+            g_inkling2_server = &server;
+            std::signal(SIGPIPE, SIG_IGN);
+            std::signal(SIGINT, on_signal);
+            std::signal(SIGTERM, on_signal);
+            server.run();
+            return 0;
+        }
+
         Qwen4Tokenizer tok;
         tok.load(opt.model_dir);
 
