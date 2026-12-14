@@ -6,14 +6,14 @@ This fork of [catonooka/nefon](https://github.com/catonooka/nefon) targets AMD R
 
 ## Highlights
 
-- KVarN K4V4 and K4V2 KV caches, with optimized K4V4 prefill and decode and reproducible quantization on gfx1100.
+- KVarN K4V4 and K4V2 KV caches, with optimized K4V2 and K4V4 prefill and decode on gfx1100 and reproducible quantization.
 - MTP speculative decoding and prefix cache restoration, including the existing INT8 Tier 2 path.
 - OpenAI chat completions and Anthropic Messages APIs with streaming, tool calls, controlled parallel calls, unique response IDs and safe status reporting during generation.
 - Inkling-2-Mini code and build targets have been removed.
 
 ## Quickstart
 
-Install CMake 3.24 or newer, a C++20 compiler with OpenMP, PCRE2 development headers and library, ROCm HIP and hipBLAS, and the `hf` CLI. Download the model and build from the repository root. The recommended K4V4 configuration uses no Tier 2 flags.
+Install CMake 3.24 or newer, a C++20 compiler with OpenMP, PCRE2 development headers and library, ROCm HIP and hipBLAS, and the `hf` CLI. Download the model and build from the repository root. The recommended K4V2 configuration uses no Tier 2 flags.
 
 ```bash
 MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-MACaQ-R-EXL3}"
@@ -36,8 +36,8 @@ unset NEFON_KV_CACHE
   --host 127.0.0.1 \
   --port 8080 \
   --vram-arena-mib 23329 \
-  --vram-kv-cap 0 \
-  --max-context 0 \
+  --vram-kv-cap 262144 \
+  --max-context 262144 \
   --mtp \
   --draft-k 3 \
   --photon "$ADAPTER_DIR/photon_qwen4_adapter_v3.hfp" \
@@ -45,10 +45,10 @@ unset NEFON_KV_CACHE
   --photon-front-exact 32768 \
   --prefix-ring-gib 8 \
   --prefill-chunk 2048 \
-  --kv-cache kvarn-k4v4
+  --kv-cache kvarn-k4v2
 ```
 
-The executable defaults to INT8 if no KV mode is selected. This example explicitly selects K4V4 and unsets `NEFON_KV_CACHE` so an inherited environment value cannot override the choice. Use `--kv-cache kvarn-k4v2` for K4V2 or `--kv-cache int8` for INT8. K4V2 and K4V4 are lossy, so evaluate quality for your workload. Add `--mmap-ngram` when host memory is constrained.
+The executable defaults to INT8 if no KV mode is selected. This example explicitly selects K4V2, the recommended mode, and unsets `NEFON_KV_CACHE` so an inherited environment value cannot override the choice. For K4V4 (`--kv-cache kvarn-k4v4`) or INT8 (`--kv-cache int8`), set `--vram-kv-cap 0 --max-context 0` so both caps auto-fit to available memory. K4V2 and K4V4 are lossy, so evaluate quality for your workload. Add `--mmap-ngram` when host memory is constrained.
 
 The example uses the optional PHOTON v3 adapter. To run without it, omit the adapter download and all three `--photon` options. See [nefon/README.md](nefon/README.md) for adapter details. The arena and prefix ring require available GPU and host memory. Reduce them if your system cannot reserve the requested capacity.
 
@@ -63,9 +63,17 @@ The APIs are available at `/v1/chat/completions` and `/v1/messages`. Status and 
 
 ## v0.4.5 measurements
 
-On one RX 7900 XTX with Qwen4-35B-A3B-MACaQ-R-EXL3, K4V4, MTP `draft-k 3`, a 23,329 MiB arena and Tier 2 disabled, median prefill was **3,712 tok/s** and decode was **256.9 tok/s**. The result is the median of three runs with 5,631 input tokens, 96 output tokens and zero cached tokens. GPU KV capacity was 221,952 tokens in that configuration. These figures are workload and hardware dependent and are not guaranteed on other systems.
+Measured on one RX 7900 XTX with Qwen4-35B-A3B-MACaQ-R-EXL3, MTP `--draft-k 3`, a 23,329 MiB arena, Tier 2 disabled, the prefix ring disabled and KV caps on auto (0). Each row is the median of five post-warmup runs with 5,631 input tokens, 96 generated tokens and zero cached tokens.
 
-The release passed 14 CTest tests and 24 HTTP checks. Mock tool tests covered Korean nested arguments, parallel calls, streaming and follow-up responses. See the release for the full conditions and changes.
+| KV cache | Prefill (tok/s) | Decode (tok/s) | Raw GPU KV capacity (tokens) |
+|---|---:|---:|---:|
+| **K4V2** · recommended | **3,794** | **264.2** | 280,576 |
+| K4V4 | 3,757 | 262.8 | 221,952 |
+| INT8 | 3,778 | 259.9 | 118,784 |
+
+The Quickstart caps the context at 262,144 tokens. The table shows the capacity allocated with automatic sizing. Throughput and capacity vary by workload and hardware.
+
+All 14 CTest tests passed. We checked the server health and generated a chat response with K4V2.
 
 <details>
 <summary>Historical v0.4.0-macaq-opt results and configuration</summary>

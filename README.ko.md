@@ -6,14 +6,14 @@
 
 ## 주요 개선
 
-- KVarN K4V4 및 K4V2 KV 캐시를 지원합니다. gfx1100의 K4V4 프리필과 디코드를 최적화하고 동일 입력의 양자화 재현성을 개선했습니다.
+- KVarN K4V4 및 K4V2 KV 캐시를 지원합니다. gfx1100에서 K4V2와 K4V4 프리필과 디코드를 최적화하고 동일 입력의 양자화 재현성을 개선했습니다.
 - MTP 추측 디코딩과 프리픽스 캐시 복원을 지원하며 기존 INT8 Tier 2 경로를 유지합니다.
 - OpenAI 채팅 및 Anthropic Messages API에서 스트리밍, 도구 호출, 병렬 호출 제어를 지원합니다. 응답 ID 중복과 생성 중 상태 조회 경합을 수정했습니다.
 - Inkling-2-Mini 코드와 빌드 대상을 제거했습니다.
 
 ## 빠른 시작
 
-CMake 3.24 이상, OpenMP를 지원하는 C++20 컴파일러, PCRE2 개발 헤더와 라이브러리, ROCm HIP과 hipBLAS, `hf` CLI를 설치합니다. 저장소 루트에서 모델을 받고 빌드합니다. 권장 K4V4 설정에는 Tier 2 옵션을 사용하지 않습니다.
+CMake 3.24 이상, OpenMP를 지원하는 C++20 컴파일러, PCRE2 개발 헤더와 라이브러리, ROCm HIP과 hipBLAS, `hf` CLI를 설치합니다. 저장소 루트에서 모델을 받고 빌드합니다. 권장 K4V2 설정에는 Tier 2 옵션을 사용하지 않습니다.
 
 ```bash
 MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-MACaQ-R-EXL3}"
@@ -36,8 +36,8 @@ unset NEFON_KV_CACHE
   --host 127.0.0.1 \
   --port 8080 \
   --vram-arena-mib 23329 \
-  --vram-kv-cap 0 \
-  --max-context 0 \
+  --vram-kv-cap 262144 \
+  --max-context 262144 \
   --mtp \
   --draft-k 3 \
   --photon "$ADAPTER_DIR/photon_qwen4_adapter_v3.hfp" \
@@ -45,10 +45,10 @@ unset NEFON_KV_CACHE
   --photon-front-exact 32768 \
   --prefix-ring-gib 8 \
   --prefill-chunk 2048 \
-  --kv-cache kvarn-k4v4
+  --kv-cache kvarn-k4v2
 ```
 
-KV 모드를 지정하지 않은 실행 파일의 기본값은 INT8입니다. 이 예시는 K4V4를 명시하고 상속된 `NEFON_KV_CACHE`가 선택을 덮어쓰지 않도록 해제합니다. K4V2는 `--kv-cache kvarn-k4v2`, INT8은 `--kv-cache int8`을 사용합니다. K4V2와 K4V4는 손실 양자화이므로 사용하는 작업에서 품질을 확인하세요. 시스템 메모리가 부족하면 `--mmap-ngram`을 추가하세요.
+KV 모드를 지정하지 않은 실행 파일의 기본값은 INT8입니다. 이 예시는 권장 모드인 K4V2를 명시하고 상속된 `NEFON_KV_CACHE`가 선택을 덮어쓰지 않도록 해제합니다. K4V4(`--kv-cache kvarn-k4v4`)나 INT8(`--kv-cache int8`)을 사용할 때는 `--vram-kv-cap 0 --max-context 0`으로 두 상한을 0으로 두어 가용 메모리에 맞게 자동 조정하세요. K4V2와 K4V4는 손실 양자화이므로 사용하는 작업에서 품질을 확인하세요. 시스템 메모리가 부족하면 `--mmap-ngram`을 추가하세요.
 
 예시는 선택 사항인 PHOTON v3 어댑터를 사용합니다. 어댑터 없이 실행하려면 다운로드와 세 개의 `--photon` 옵션을 모두 생략하세요. 자세한 내용은 [nefon/README.md](nefon/README.md)를 확인하세요. 아레나와 프리픽스 링에는 GPU 및 시스템 메모리 여유가 필요합니다. 할당할 수 없다면 크기를 줄이세요.
 
@@ -63,9 +63,17 @@ API는 `/v1/chat/completions`와 `/v1/messages`에서 사용할 수 있습니다
 
 ## v0.4.5 실측
 
-RX 7900 XTX 한 장에서 Qwen4-35B-A3B-MACaQ-R-EXL3, K4V4, MTP `draft-k 3`, 아레나 23,329 MiB, Tier 2 비활성 조건으로 프리필 중앙값 **3,712 tok/s**, 디코드 중앙값 **256.9 tok/s**를 기록했습니다. 입력 5,631토큰, 출력 96토큰, 캐시 적중 0토큰인 세 번의 측정 중앙값입니다. 같은 설정에서 GPU KV 용량은 221,952토큰이었습니다. 처리 속도와 용량은 작업과 하드웨어에 따라 달라집니다.
+RX 7900 XTX 한 장에서 Qwen4-35B-A3B-MACaQ-R-EXL3, MTP `--draft-k 3`, 아레나 23,329 MiB, Tier 2 비활성, 프리픽스 링 비활성, KV 상한 자동(0) 조건으로 측정했습니다. 각 행은 워밍업 후 5회 측정의 중앙값이며 입력 5,631토큰, 생성 96토큰, 캐시 적중 0토큰 조건입니다.
 
-릴리스 검증에서 CTest 14개와 HTTP 검사 24개가 통과했습니다. 모의 도구로 한국어 중첩 인자, 병렬 호출, 스트리밍 및 도구 결과를 이용한 후속 응답을 확인했습니다. 자세한 조건과 변경 사항은 릴리스를 참고하세요.
+| KV 캐시 | 프리필 (tok/s) | 디코드 (tok/s) | GPU KV 원시 용량 (토큰) |
+|---|---:|---:|---:|
+| **K4V2** · 권장 | **3,794** | **264.2** | 280,576 |
+| K4V4 | 3,757 | 262.8 | 221,952 |
+| INT8 | 3,778 | 259.9 | 118,784 |
+
+빠른 시작에서는 최대 문맥 길이를 262,144토큰으로 제한합니다. 표에는 자동 설정으로 할당한 용량을 표시했습니다. 처리 속도와 용량은 작업과 하드웨어에 따라 달라집니다.
+
+CTest 14개가 모두 통과했습니다. K4V2로 서버 상태와 채팅 응답을 확인했습니다.
 
 <details>
 <summary>이전 v0.4.0-macaq-opt 실측과 설정</summary>
