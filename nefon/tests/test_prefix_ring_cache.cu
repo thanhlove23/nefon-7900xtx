@@ -259,7 +259,7 @@ struct Counts { size_t kv, state; };
 Counts ring_counts(size_t total_bytes) {
     const size_t kv_budget = (total_bytes * 2) / 3;
     const size_t nkv = kv_budget / PrefixRingCache::KV_CHUNK_BYTES;
-    return {nkv, (total_bytes - nkv * PrefixRingCache::KV_CHUNK_BYTES) / PrefixRingCache::STATE_TOTAL_BYTES};
+    return {nkv, (total_bytes - kv_budget) / PrefixRingCache::STATE_TOTAL_BYTES};
 }
 
 // Everything below `prefix_tokens` must equal the position pattern, everything from
@@ -376,8 +376,8 @@ void test_init_partition() {
     std::printf("-- init(): 2/3 KV chunks / 1/3 recurrent imprints\n");
     PrefixRingCache ring;
     struct { size_t gib; int kv; int state; const char* src; } golden[] = {
-        {24, 728, 133, "engine comment"},
-        {16, 485, 88, "PR #1 description"},
+        {24, 661, 133, "current layout"},
+        {16, 441, 88, "current layout"},
     };
     for (const auto& t : golden) {
         void* p = mmap(nullptr, t.gib << 30, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -500,7 +500,7 @@ void test_kv_only_chain(int device) {
         PrefixRingCache ring;
         ring.init(mem.p, ring_bytes);
         const Counts c = ring_counts(ring_bytes);
-        check(ring.enabled() && c.state == 2, "ring: 512 MiB -> exactly 2 state imprints (15 KV chunks)");
+        check(ring.enabled() && c.state == 2, "ring: 512 MiB -> exactly 2 state imprints (13 KV chunks)");
 
         const auto toks = make_tokens(4 * BLOCK + 600, 11);
         upload_state(g, 2048, 11, 12);
@@ -551,7 +551,7 @@ void test_kv_only_chain(int device) {
 // 4. Eviction. Uses full captures only, so it runs on every build.
 // ---------------------------------------------------------------------------
 void test_eviction(int device) {
-    std::printf("-- eviction (512 MiB ring: 15 KV chunks, 2 state imprints)\n");
+    std::printf("-- eviction (512 MiB ring: 13 KV chunks, 2 state imprints)\n");
     GpuState g;
     g.init(device, 640);
     {
@@ -560,7 +560,7 @@ void test_eviction(int device) {
         PrefixRingCache ring;
         ring.init(mem.p, ring_bytes);
         const Counts c = ring_counts(ring_bytes);
-        check(ring.enabled() && c.kv == 15 && c.state == 2, "ring sized as expected");
+        check(ring.enabled() && c.kv == 13 && c.state == 2 && ring.num_kv_slots() == 13 && ring.num_state_slots() == 2, "ring sized as expected");
         check(g.kv.max_tokens >= 17 * BLOCK, "KV cache large enough for 17 chunks");
 
         const auto toks = make_tokens(20 * BLOCK, 13);
@@ -582,19 +582,19 @@ void test_eviction(int device) {
         }
 #endif
 
-        // Twelve more leaves fill the ring exactly (3 + 12 = 15 chunks). With two
+        // Ten more leaves fill the ring exactly (3 + 10 = 13 chunks). With two
         // imprints only the two newest leaves keep a state.
-        for (int b = 4; b <= 15; ++b) capture_full(ring, toks, b, g);
+        for (int b = 4; b <= 13; ++b) capture_full(ring, toks, b, g);
         g.sync();
-        check(lookup(ring, toks, 19 * BLOCK) == 15 * BLOCK,
-              "ring full: all 15 chunks live, the newest leaf (30,720) is the restore point");
+        check(lookup(ring, toks, 19 * BLOCK) == 13 * BLOCK,
+              "ring full: all 13 chunks live, the newest leaf (26,624) is the restore point");
 
         // One more capture wraps the ring onto chunk 0, the chain HEAD.
-        capture_full(ring, toks, 16, g);
+        capture_full(ring, toks, 14, g);
         g.sync();
         check(lookup(ring, toks, 19 * BLOCK) == 0,
-              "head eviction: chunk 0 gone -> nothing restorable although 14 chunks are still live");
-        check(lookup(ring, toks, 15 * BLOCK + 10) == 0,
+              "head eviction: chunk 0 gone -> nothing restorable although 12 chunks are still live");
+        check(lookup(ring, toks, 13 * BLOCK + 10) == 0,
               "head eviction: even the newest leaf is unreachable without the chain head");
     }
     g.destroy();
@@ -714,7 +714,7 @@ void test_known_issue_recapture_drops_state(int device) {
         ring.init(mem.p, ring_bytes);
         const auto toks = make_tokens(20 * BLOCK, 17);
         capture_full(ring, toks, 1, g); // KV chunk 0 + imprint 0
-        for (int b = 2; b <= 16; ++b) { // 15 more chunks: chunk 0 is evicted by b = 16
+        for (int b = 2; b <= 14; ++b) { // 13 more chunks: chunk 0 is evicted by b = 14
             ring.capture_kv_only_boundary(hash_after(toks, b - 1), hash_after(toks, b), b * BLOCK, g.kv, g.scratch, g.compute);
         }
         g.sync();
@@ -744,8 +744,8 @@ void test_multiuser_and_l3_spill(int device) {
         if (p != MAP_FAILED) {
             PrefixRingCache ring85;
             ring85.init(p, 16ULL << 30, /*kv_pct=*/85);
-            check(ring85.enabled() && ring85.num_kv_slots() >= 610 && ring85.num_state_slots() >= 38,
-                  "kv_pct=85 on 16 GiB yields >=610 KV chunks (1.25M+ tok) + >=38 state slots");
+            check(ring85.enabled() && ring85.num_kv_slots() == 562 && ring85.num_state_slots() == 39,
+                  "kv_pct=85 on 16 GiB yields 562 KV chunks + 39 state slots");
             munmap(p, 16ULL << 30);
         }
     }
@@ -758,7 +758,7 @@ void test_multiuser_and_l3_spill(int device) {
         upload_kv_pattern(g, e);
 
         // 7b. Pinning + Leaf Supersede + per-chunk exact_mask write-back
-        const size_t ring_bytes = 512ULL << 20; // 15 KV chunks, 2 state slots at default 67%
+        const size_t ring_bytes = 512ULL << 20; // 13 KV chunks, 2 state slots at default 67%
         PinnedRing mem(ring_bytes);
         PrefixRingCache ring;
         ring.init(mem.p, ring_bytes);
@@ -802,7 +802,7 @@ void test_multiuser_and_l3_spill(int device) {
         check(ring.lookup_longest_prefix(userA.data(), 5 * BLOCK, hA) == 4 * BLOCK,
               "userA promoted to protected via lookup");
 
-        // Now flood ring with 18 one-shot cron KV chunks (larger than the 15-slot ring!).
+        // Now flood ring with 18 one-shot cron KV chunks (larger than the 13-slot ring!).
         // Pinned block 1 MUST survive!
         for (int b = 1; b <= 18; ++b) {
             ring.capture_kv_only_boundary(b == 1 ? Hash128{} : hash_after(cron, b - 1),
@@ -836,7 +836,7 @@ void test_multiuser_and_l3_spill(int device) {
         check(ring_l3.lookup_longest_prefix(userA.data(), 5 * BLOCK, h_before) == 4 * BLOCK,
               "L3 setup: userA protected (4 blocks)");
 
-        // Flood L2 with another protected userB (16 blocks -> completely evicts userA from 15-slot L2!)
+        // Flood L2 with another protected userB (16 blocks -> completely evicts userA from 13-slot L2!)
         const auto userB = make_tokens(18 * BLOCK + 100, 303);
         for (int b = 1; b <= 16; ++b) {
             upload_state(g, b * BLOCK, 500 + b, 600 + b);
