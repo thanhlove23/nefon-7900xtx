@@ -382,6 +382,10 @@ private:
     bool     mtp_shortlist_enabled_  = false;
     float    mtp_margin_threshold_   = 0.0f;
 
+    uint8_t* d_foreign_tok_mask_     = nullptr; // [VOCAB_SIZE] 1 = non-KO/EN token to suppress
+    float    foreign_logit_penalty_  = 0.0f;    // NEFON_FOREIGN_PENALTY (<0 to suppress; "ban" -> -1e9)
+    void apply_foreign_logit_penalty(float* logits, int M);
+
     void capture_m1_graph(int slot, int is_sparse);
     void capture_verify_graph(int slot, int M, int is_sparse);
     void destroy_m1_graphs();

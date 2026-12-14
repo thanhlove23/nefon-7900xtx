@@ -1169,6 +1169,102 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     d_mtp_logits_    = sb.alloc_typed<float>(ModelConfig::VOCAB_SIZE);
     d_mtp_shortlist_blocks_ = sb.alloc_typed<int32_t>((ModelConfig::VOCAB_SIZE + 127) / 128);
     d_mtp_margin_out_       = sb.alloc_typed<float>(1);
+    d_foreign_tok_mask_     = sb.alloc_typed<uint8_t>(ModelConfig::VOCAB_SIZE);
+    foreign_logit_penalty_  = 0.0f;
+    if (const char* fp = std::getenv("NEFON_FOREIGN_PENALTY")) {
+        if (std::strcmp(fp, "ban") == 0 || std::strcmp(fp, "inf") == 0) {
+            foreign_logit_penalty_ = -1e9f;
+        } else {
+            float v = std::strtof(fp, nullptr);
+            if (v > 0.0f) v = -v;
+            if (v < 0.0f) foreign_logit_penalty_ = v;
+        }
+    }
+    if (foreign_logit_penalty_ < 0.0f) {
+        std::vector<uint8_t> h_fmask(ModelConfig::VOCAB_SIZE, 0);
+        size_t f_cnt = 0;
+        if (std::FILE* tf = std::fopen((model_dir + "/tiktoken.model").c_str(), "rb")) {
+            auto b64val = [](unsigned char c) -> int {
+                if (c >= 'A' && c <= 'Z') return c - 'A';
+                if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+                if (c >= '0' && c <= '9') return c - '0' + 52;
+                if (c == '+') return 62;
+                if (c == '/') return 63;
+                return -1;
+            };
+            auto is_allowed_cp = [](uint32_t cp) -> bool {
+                if (cp < 0x80u) return true; // ASCII (English, digits, code, punctuation)
+                // Hangul syllables + Jamo
+                if ((cp >= 0xAC00u && cp <= 0xD7A3u) || (cp >= 0x1100u && cp <= 0x11FFu) ||
+                    (cp >= 0x3130u && cp <= 0x318Fu)) return true;
+                // General punctuation, math, arrows, box-drawing, CJK punct, fullwidth ASCII/punct, emoji
+                if ((cp >= 0x2000u && cp <= 0x2BFFu) || (cp >= 0x3000u && cp <= 0x303Fu) ||
+                    (cp >= 0xFE00u && cp <= 0xFEFFu) || (cp >= 0xFF00u && cp <= 0xFF64u) ||
+                    (cp >= 0xFFA0u && cp <= 0xFFEFu) || (cp >= 0x1F000u && cp <= 0x1FFFFu)) return true;
+                return false;
+            };
+            char line[1024];
+            uint8_t bytes[512];
+            while (std::fgets(line, sizeof(line), tf)) {
+                const char* sp = std::strchr(line, ' ');
+                if (!sp) continue;
+                int tid = std::atoi(sp + 1);
+                if (tid < 0 || tid >= ModelConfig::VOCAB_SIZE) continue;
+                size_t nbytes = 0;
+                int val = 0, valb = -8;
+                for (const char* p = line; p < sp && nbytes < sizeof(bytes); ++p) {
+                    int d = b64val(static_cast<unsigned char>(*p));
+                    if (d < 0) break;
+                    val = (val << 6) + d;
+                    valb += 6;
+                    if (valb >= 0) {
+                        bytes[nbytes++] = static_cast<uint8_t>((val >> valb) & 0xFF);
+                        valb -= 8;
+                    }
+                }
+                // Decode strict UTF-8; keep incomplete UTF-8 byte pieces so rare Hangul/emoji work.
+                bool valid_utf8 = true;
+                bool has_foreign = false;
+                size_t i = 0;
+                while (i < nbytes) {
+                    uint8_t c0 = bytes[i];
+                    uint32_t cp = 0;
+                    size_t len = 0;
+                    if (c0 < 0x80u) { cp = c0; len = 1; }
+                    else if ((c0 & 0xE0u) == 0xC0u && i + 1 < nbytes && (bytes[i+1] & 0xC0u) == 0x80u) {
+                        cp = ((c0 & 0x1Fu) << 6) | (bytes[i+1] & 0x3Fu);
+                        if (cp < 0x80u) { valid_utf8 = false; break; }
+                        len = 2;
+                    } else if ((c0 & 0xF0u) == 0xE0u && i + 2 < nbytes &&
+                               (bytes[i+1] & 0xC0u) == 0x80u && (bytes[i+2] & 0xC0u) == 0x80u) {
+                        cp = ((c0 & 0x0Fu) << 12) | ((bytes[i+1] & 0x3Fu) << 6) | (bytes[i+2] & 0x3Fu);
+                        if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) { valid_utf8 = false; break; }
+                        len = 3;
+                    } else if ((c0 & 0xF8u) == 0xF0u && i + 3 < nbytes &&
+                               (bytes[i+1] & 0xC0u) == 0x80u && (bytes[i+2] & 0xC0u) == 0x80u &&
+                               (bytes[i+3] & 0xC0u) == 0x80u) {
+                        cp = ((c0 & 0x07u) << 18) | ((bytes[i+1] & 0x3Fu) << 12) |
+                             ((bytes[i+2] & 0x3Fu) << 6) | (bytes[i+3] & 0x3Fu);
+                        if (cp < 0x10000u || cp > 0x10FFFFu) { valid_utf8 = false; break; }
+                        len = 4;
+                    } else {
+                        valid_utf8 = false;
+                        break;
+                    }
+                    if (!is_allowed_cp(cp)) has_foreign = true;
+                    i += len;
+                }
+                if (valid_utf8 && has_foreign) {
+                    h_fmask[tid] = 1;
+                    ++f_cnt;
+                }
+            }
+            std::fclose(tf);
+        }
+        HF_CUDA_CHECK(cudaMemcpy(d_foreign_tok_mask_, h_fmask.data(), h_fmask.size(), cudaMemcpyHostToDevice));
+        std::fprintf(stderr, "[LogitFilter] NEFON_FOREIGN_PENALTY=%.2f enabled: suppressing %zu / %d non-KO/EN tokens\n",
+                     foreign_logit_penalty_, f_cnt, ModelConfig::VOCAB_SIZE);
+    }
     {
         const char* sl = std::getenv("NEFON_MTP_SHORTLIST");
         mtp_shortlist_enabled_ = (sl != nullptr && (std::strcmp(sl, "auto") == 0 || std::strcmp(sl, "1") == 0));
@@ -1435,6 +1531,7 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
                                   static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM * sizeof(float),
                                   cudaMemcpyDeviceToDevice, stream_compute_));
     launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, M, stream_compute_);
+    apply_foreign_logit_penalty(d_logits_, M);
 
     HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
     HF_CUDA_CHECK(cudaGraphInstantiate(&graph_ver_exec_[slot][M][is_sparse], graph, nullptr, nullptr, 0));
@@ -1514,6 +1611,7 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
                                   ModelConfig::HIDDEN_SIZE * sizeof(half),
                                   cudaMemcpyDeviceToDevice, stream_compute_));
     launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, 1, stream_compute_);
+    apply_foreign_logit_penalty(d_logits_, 1);
     launch_fast_argmax_vocab(d_logits_, d_work_scratch_, d_argmax_out_, ModelConfig::VOCAB_SIZE, stream_compute_);
 
     HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
@@ -2185,6 +2283,7 @@ const float* HyperFoldEngine::forward_tokens(
                                           ModelConfig::HIDDEN_SIZE * sizeof(half),
                                           cudaMemcpyDeviceToDevice, stream_compute_));
             launch_exl3_linear(last_hidden, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, 1, stream_compute_);
+            apply_foreign_logit_penalty(d_logits_, 1);
             last_logits_ptr = d_logits_;
         } else if (weights_.mtp.loaded) {
             const float* last_streams = d_streams_ + static_cast<size_t>(chunk - 1) * ModelConfig::HC_FLAT_DIM;
@@ -4775,6 +4874,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
     // Project ALL M verify positions through 6-bpw lm_head -> d_logits_ [M, 248320]!
     pb();
     launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, M, stream_compute_);
+    apply_foreign_logit_penalty(d_logits_, M);
     pe(t_lm);
     if (do_prof_ver) {
         std::fprintf(stderr, "[PROF-VER M=%d past=%d] PLE=%.2fms HC=%.2fms GDN=%.2fms QSA=%.2fms MoE=%.2fms LM=%.2fms TOTAL=%.2fms\n",
@@ -4815,6 +4915,31 @@ void HyperFoldEngine::commit_speculative(const int64_t* verify_tokens, int num_a
     }
 }
 
+__global__ __launch_bounds__(256)
+void apply_vocab_mask_bias_kernel(
+    float* __restrict__ logits,
+    const uint8_t* __restrict__ mask,
+    float bias,
+    int M,
+    int V
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= V) return;
+    if (mask[idx]) {
+        for (int m = 0; m < M; ++m) {
+            logits[static_cast<size_t>(m) * V + idx] += bias;
+        }
+    }
+}
+
+void HyperFoldEngine::apply_foreign_logit_penalty(float* logits, int M) {
+    if (foreign_logit_penalty_ >= 0.0f || d_foreign_tok_mask_ == nullptr || logits == nullptr || M <= 0) return;
+    constexpr int V = ModelConfig::VOCAB_SIZE;
+    apply_vocab_mask_bias_kernel<<<(V + 255) / 256, 256, 0, stream_compute_>>>(
+        logits, d_foreign_tok_mask_, foreign_logit_penalty_, M, V);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse, int sl_mode) {
     if (draft_k < 1 || draft_k > 5 || sl_mode < 0 || sl_mode > 2) return;
     if (graph_mtp_exec_[draft_k][is_sparse][sl_mode] != nullptr) return;
@@ -4840,6 +4965,7 @@ void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse, int sl_mode)
             sl_on ? d_mtp_shortlist_blocks_ : nullptr,
             sl_on ? &d_mtp_pkt_->num_sl_blocks : nullptr,
             sl_on ? sl_grid : 0);
+        apply_foreign_logit_penalty(d_mtp_logits_, 1);
         if (sl_on) {
             launch_mtp_argmax_blocks128_margin(
                 d_mtp_logits_, d_mtp_shortlist_blocks_, 0,
@@ -4968,6 +5094,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
             next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_,
             (num_sl_blocks > 0) ? d_mtp_shortlist_blocks_ : nullptr,
             nullptr, num_sl_blocks);
+        apply_foreign_logit_penalty(d_mtp_logits_, 1);
         float margin = 1e9f;
         if (num_sl_blocks > 0) {
             launch_mtp_argmax_blocks128_margin(
