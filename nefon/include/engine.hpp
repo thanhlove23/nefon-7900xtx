@@ -235,7 +235,10 @@ public:
         return 0;
     }
     int  mtp_remaining_slots() const {
-        return weights_.mtp.loaded ? std::max(0, mtp_kv_.max_tokens - mtp_kv_.seq_len) : 0;
+        if (!weights_.mtp.loaded) return 0;
+        const int remaining = std::max(0, mtp_kv_.max_tokens - mtp_kv_.seq_len);
+        // Drafting can restart with the last backbone stream when the cache is full.
+        return remaining <= 1 && mtp_prev_valid_ ? mtp_kv_.max_tokens : remaining;
     }
     SpeculativeAcceptResult decode_step_speculative(
         int64_t pending_token,
@@ -267,6 +270,9 @@ public:
     bool has_tier2_kv() const { return tier2_kv_.enabled; }
     int  total_context_capacity() const { return kv_.max_tokens + (tier2_kv_.enabled ? tier2_kv_.cold_max_tokens : 0); }
 
+    // True when the last forward used the single-token graph path.
+    bool last_forward_used_m1_graph() const { return last_fwd_computed_argmax_; }
+
     // Greedy argmax on GPU from the last computed logits (zero 1MB D2H copy!)
     int64_t sample_argmax_gpu();
 
@@ -277,9 +283,25 @@ public:
     void copy_last_logits_to_host(std::vector<float>& out_logits) const;
 
     // Telemetry / state accessors
+    static constexpr int MAX_BATCH_SLOTS = 8;
+    int max_batch_slots() const { return max_batch_slots_; }
+    int slot_kv_cap() const { return slot_kv_cap_; }
+    int slot_seq_len(int slot) const;
+    void reset_slot(int slot);
+    const float* prefill_slot(int slot, const int64_t* tokens, int M, bool compute_logits = true);
+    const float* forward_batch_decode_logits(const int32_t* slot_ids, const int64_t* tokens, int B);
+    void forward_batch_decode(
+        const int32_t* slot_ids,
+        const int64_t* tokens,
+        const SamplingParams* params,
+        const uint64_t* step_counters,
+        int B,
+        int64_t* out_tokens
+    );
+
     int seq_len() const { return kv_.seq_len; }
     int max_context_tokens() const { return kv_.max_tokens; }
-    size_t vram_total_mib() const { return arena_.capacity() >> 20; }
+    size_t vram_total_mib() const { return arena_.physical_capacity() >> 20; }
     size_t vram_weights_mib() const { return weights_.total_gpu_weight_bytes >> 20; }
     cudaStream_t compute_stream() const { return stream_compute_; }
 
@@ -305,6 +327,9 @@ private:
     DualSlotRecurrentState state_;
     QsaPagedKvCache kv_;
     QsaPagedKvCache mtp_kv_;
+    // Absolute backbone position corresponding to compact MTP slot zero.
+    int mtp_origin_ = 0;
+    bool mtp_prev_valid_ = false;
     PrefixRingCache prefix_ring_;
     DFly2Weights dfly2_;
     Qwen4DFlash2 dflash2_;
@@ -371,19 +396,46 @@ private:
     int32_t*       d_m1_seq16_  = nullptr;      // static [0, 1, ..., 15] on GPU
     cudaGraphExec_t graph_m1_exec_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}}; // [committed_slot][is_sparse]
 
-    // Static CUDA Graph for M=2..8 Speculative Target Verify (eliminates ~1,000 eager kernel launches!)
+    // Static CUDA/HIP Graph for M=2..16 Speculative Target Verify (eliminates ~1,000 eager kernel launches!)
     struct alignas(256) VerifyInputPacket {
-        __nv_bfloat16 embed[8 * ModelConfig::HIDDEN_SIZE];
-        int16_t       ngram_rows[8 * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_MAX_ROW_WORDS];
+        __nv_bfloat16 embed[DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::HIDDEN_SIZE];
+        int16_t       ngram_rows[DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_MAX_ROW_WORDS];
         int32_t       past_len;
-        int32_t       branch_b_idx; // 0 = linear chain; >0 (== M-1) = slot forks from anchor 0
+        int32_t       branch_b_idx; // 0 = linear; >0 = branch_b_start | (fork_depth << 8)
         int32_t       _pad[14];
     };
     VerifyInputPacket* h_ver_pkt_   = nullptr;
     VerifyInputPacket* d_ver_pkt_   = nullptr;
-    int32_t*           d_ver_inv_   = nullptr; // static [0..127]
-    int32_t*           d_ver_heads_ = nullptr; // static [0..15 repeated 8x]
-    cudaGraphExec_t graph_ver_exec_[2][9][2] = {}; // [committed_slot][M in 1..8][is_sparse]
+    int32_t*           d_ver_inv_   = nullptr; // static [0..MAX_VERIFY_TOK*16-1]
+    int32_t*           d_ver_heads_ = nullptr; // static [0..15 repeated MAX_VERIFY_TOK x]
+    cudaGraphExec_t graph_ver_exec_[2][DualSlotRecurrentState::MAX_VERIFY_TOK + 1][2] = {}; // [committed_slot][M][is_sparse]
+
+    // Continuous Batching (B = 1..MAX_BATCH_SLOTS concurrent requests)
+    struct BatchSlotState {
+        float*  gdn_state   = nullptr; // [30][32][128][128] FP32 (120 MiB)
+        half*   gdn_conv    = nullptr; // [30][8192][3] FP16 (2.81 MiB)
+        half*   ple_conv    = nullptr; // [8192][9] FP16 (0.28 MiB)
+        half*   qsa_idx_raw = nullptr; // [10][4][128] FP16 (10 KiB)
+        int     seq_len     = 0;
+        int64_t ple_last_ids[2] = {ModelConfig::PLE_EOS_TOKEN_ID, ModelConfig::PLE_EOS_TOKEN_ID};
+    };
+    struct alignas(256) BatchDecodePacket {
+        __nv_bfloat16 embed[MAX_BATCH_SLOTS * ModelConfig::HIDDEN_SIZE];
+        int16_t       ngram_rows[MAX_BATCH_SLOTS * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_MAX_ROW_WORDS];
+        int32_t       past_len[MAX_BATCH_SLOTS];
+        int32_t       kv_base[MAX_BATCH_SLOTS];
+        float*        gdn_state_ptrs[MAX_BATCH_SLOTS];
+        half*         gdn_conv_ptrs[MAX_BATCH_SLOTS];
+        half*         ple_conv_ptrs[MAX_BATCH_SLOTS];
+        half*         idx_raw_ptrs[MAX_BATCH_SLOTS];
+    };
+    int                max_batch_slots_ = 1;
+    int                slot_kv_cap_     = 0;
+    BatchSlotState     extra_slots_[MAX_BATCH_SLOTS - 1] = {};
+    BatchDecodePacket* h_batch_pkt_     = nullptr;
+    BatchDecodePacket* d_batch_pkt_     = nullptr;
+    cudaEvent_t        ev_batch_dma_    = nullptr;
+    cudaGraphExec_t    graph_batch_exec_[MAX_BATCH_SLOTS + 1][2] = {}; // [B][is_sparse]
 
     bool last_fwd_computed_argmax_ = false;
     bool use_m1_cuda_graph_ = true;
@@ -410,6 +462,7 @@ private:
 
     void capture_m1_graph(int slot, int is_sparse);
     void capture_verify_graph(int slot, int M, int is_sparse);
+    void capture_batch_graph(int B, int is_sparse);
     void destroy_m1_graphs();
 
     // Shared Batched Halo-Warmed Seeded Contiguous Exact 1x Span Refresher (Prefill Stage 3b + LazyPHOTON Decode!)

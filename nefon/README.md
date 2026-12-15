@@ -1,5 +1,7 @@
 # Nefon (`nefon-serve`)
 
+For this fork’s RX 7900 XTX Mia and MACaQ builds and launch commands, see the [fork Quickstart](../README.md#quickstart) ([한국어](../README.ko.md#빠른-시작)).
+
 Standalone C++20 inference server for **Qwen4-35B-A3B EXL3 4.0bpw** on a single 24 GB+ NVIDIA GPU (CUDA) or an AMD GPU / APU with enough memory (HIP). Zero Python at runtime.
 
 Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE APIs directly from a single binary.
@@ -214,11 +216,15 @@ Confirm active settings at runtime via `GET /health`: it reports `photon_dsa_ena
 
 ## What runs where
 
-| Machine | Build | Model that fits | Measured |
+| Machine | Build | Model that fits | Best Recorded Speeds |
 | :--- | :--- | :--- | :--- |
-| NVIDIA 24 GB (RTX 3090, `sm_86`) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON + DFly2, ~455K tokens of KV | prefill 16K tokens in 2.0 s exact-free (PHOTON), decode 125-240 tok/s with DFly2 |
-| NVIDIA 32 GB (RTX 5090, `sm_120`) | CUDA, `--vram-arena-mib 30720` | same, larger KV | not measured here |
-| AMD APU, shared memory (gfx1150, 62 GiB) | HIP, `--vram-arena-mib 20480` | same weights at a lower arena (~200K tokens of KV) | reported by the HIP port's author on a laptop; slower than a discrete card |
+| AMD 24 GB (RX 7900 XTX, `gfx1100`, 96 CUs) | HIP | Qwen4-35B-A3B EXL3 + PHOTON + KVarN + DFlash-2/D-Spark + `--max-batch 1..8` | Qwen4: **19,845 tok/s** PHOTON prefill (142K), **131–220 tok/s** tree decode, **555 tok/s** B=8 GPU |
+| NVIDIA 24 GB (RTX 3090 Ti, `sm_86`, 350 W) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON-DSA + DFly2, ~400K tokens of KV | prefill up to **14,419 tok/s** (174K PHOTON-DSA), decode **252–291 tok/s** code / **174–191 tok/s** prose ([report](../reports/rtx3090ti-tr-pro-5975wx/README.md)) |
+| NVIDIA 24 GB (RTX 3090, `sm_86`) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON + DFly2, ~455K tokens of KV | prefill up to **11,750 tok/s** (205K PHOTON-DSA), decode up to **256.3 tok/s** (mean 190.8 tok/s with DFly2) |
+| NVIDIA 32 GB (RTX 5090, `sm_120`) | CUDA, `--vram-arena-mib 30720` | same, larger KV | community report welcome |
+| AMD APU, shared memory (Radeon 890M `gfx1150`, UMA) | HIP, `--vram-arena-mib 20480` | Qwen4-35B-A3B (up to 1M QSA tokens with KVarN K4V4) | Qwen4: up to **1,553.6 tok/s** prefill, **30.1 tok/s** decode (DFlash-2) |
+
+See the [fork measurements](../README.md#v045-measurements) and [credits](#credits--acknowledgments).
 
 The model side is one checkpoint (EXL3 4.0bpw, ~30 GB of weights and n-gram tables) plus two optional adapters; the machine side only decides the backend, how much KV fits and how fast it runs.
 

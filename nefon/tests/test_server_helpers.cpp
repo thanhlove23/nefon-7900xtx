@@ -921,6 +921,22 @@ int main() {
               openai_a != response_id("chatcmpl-hf-", 1700000000, 43, 1),
               "response IDs preserve prefix and separate process and sequence values");
     }
+    {
+        const char* a[] = {"nefon-serve", "--max-context", "262144", "--vram-kv-cap", "8192"};
+        auto o = parse_serve_cli(5, a);
+        check(o.ecfg.vram_arena_mib == 0 && o.ecfg.arena_context_tokens == 262144 && o.ecfg.vram_kv_cap_override == 8192, "auto arena carries limits");
+        for (const char* v : {"auto", "0", "23329"}) {
+            const char* b[] = {"nefon-serve", "--vram-arena-mib", v};
+            auto x = parse_serve_cli(3, b);
+            check(x.ecfg.vram_arena_mib == (std::string(v) == "23329" ? 23329u : 0u), "arena CLI value");
+        }
+        for (const char* v : {"-1", "1x", "999999999999999999999999"}) {
+            bool threw = false;
+            try { const char* b[] = {"nefon-serve", "--vram-arena-mib", v}; (void)parse_serve_cli(3, b); }
+            catch (const std::exception&) { threw = true; }
+            check(threw, "invalid arena CLI value rejected");
+        }
+    }
     std::printf("== server helpers ==\n");
     test_p0_2_empty_tools_gating();
     test_p0_1_tool_choice();

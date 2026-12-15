@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #define HF_CUDA_CHECK(call)                                                      \
     do {                                                                         \
@@ -33,7 +34,7 @@ public:
     StaticGpuArena& operator=(const StaticGpuArena&) = delete;
 
     // Allocates `total_bytes` (or auto-caps to free_vram - driver_headroom_bytes).
-    void init(int device_id, size_t target_bytes, size_t driver_headroom_bytes = 320ULL << 20);
+    void init(int device_id, size_t target_bytes, size_t driver_headroom_bytes = 320ULL << 20, bool segmented = false);
     void release();
 
     // Bump-allocate a 256-byte aligned slice from the static arena.
@@ -56,13 +57,24 @@ public:
     void reset_l2_policy(cudaStream_t stream);
 
     void* base() const { return base_; }
-    size_t capacity() const { return capacity_; }
+    size_t capacity() const;
+    size_t physical_capacity() const { return segmented_ ? physical_ : capacity_; }
+    size_t largest_available() const;
     size_t used() const { return offset_; }
-    size_t remaining() const { return capacity_ - offset_; }
+    size_t remaining() const { return capacity() - offset_; }
     int device_id() const { return device_id_; }
     size_t max_l2_persist_bytes() const { return max_l2_persist_bytes_; }
 
 private:
+    size_t safe_free() const;
+    struct Block { void* ptr; size_t size; size_t used; };
+    std::string vram_sysfs_;
+    mutable bool vram_warning_printed_ = false;
+    bool use_global_vram_ = false;
+    std::vector<Block> blocks_;
+    size_t physical_ = 0;
+    size_t headroom_ = 0;
+    bool segmented_ = false;
     int device_id_ = 0;
     void* base_ = nullptr;
     size_t capacity_ = 0;

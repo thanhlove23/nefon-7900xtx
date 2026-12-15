@@ -1,6 +1,7 @@
 #include "safetensors_loader.hpp"
 #include "arena_allocator.cuh"
 #include "hyperfold_config.hpp"
+#include "exl3_width_contract.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -60,18 +61,17 @@ void SafetensorsLoader::add_file(const std::string& path) {
 
     uint64_t hdr_len = 0;
     std::memcpy(&hdr_len, addr, sizeof(uint64_t));
-    if (8 + hdr_len > fsize) {
+    if (hdr_len > fsize - 8) {
         munmap(addr, fsize);
         ::close(fd);
         throw std::runtime_error("SafetensorsLoader: corrupt header length in " + path);
     }
 
+    int fidx = static_cast<int>(files_.size());
+    files_.push_back(MappedFile{path, fd, addr, fsize});
     const char* hdr_ptr = static_cast<const char*>(addr) + 8;
     auto j = nlohmann::json::parse(hdr_ptr, hdr_ptr + hdr_len);
     const size_t data_base = 8 + static_cast<size_t>(hdr_len);
-
-    int fidx = static_cast<int>(files_.size());
-    files_.push_back(MappedFile{path, fd, addr, fsize});
 
     for (auto it = j.begin(); it != j.end(); ++it) {
         if (it.key() == "__metadata__") continue;
@@ -81,6 +81,8 @@ void SafetensorsLoader::add_file(const std::string& path) {
         info.dtype = val.at("dtype").get<std::string>();
         info.shape = val.at("shape").get<std::vector<int64_t>>();
         auto offs = val.at("data_offsets").get<std::vector<size_t>>();
+        if (!tensor_offsets_valid(data_base, fsize, offs))
+            throw std::runtime_error("SafetensorsLoader: invalid tensor offsets for " + info.name);
         info.file_idx = fidx;
         info.data_offset = data_base + offs[0];
         info.nbytes = offs[1] - offs[0];

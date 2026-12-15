@@ -211,6 +211,7 @@ void PrefixDiskSpill::scan_existing() {
         m.prefix_tokens = hdr.prefix_tokens;
         std::memcpy(m.exact_mask, hdr.exact_mask, sizeof(m.exact_mask));
         m.has_exact_mask = (hdr.flags & 1u) != 0;
+        m.has_mtp_kv = (hdr.flags & 16u) != 0;
         m.last_epoch = ++epoch_;
         m.file_bytes = static_cast<uint64_t>(st.st_size);
         kv_index_[h] = m;
@@ -257,6 +258,7 @@ void PrefixDiskSpill::scan_existing() {
         m.ple_last_ids[0] = hdr.ple_last_ids[0];
         m.ple_last_ids[1] = hdr.ple_last_ids[1];
         m.kv_has_exact_mask = (hdr.flags & 1u) != 0;
+        m.has_mtp_kv = (hdr.flags & 16u) != 0;
         m.last_epoch = ++epoch_;
         m.file_bytes = static_cast<uint64_t>(st.st_size);
         st_index_[h] = m;
@@ -365,7 +367,7 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
         hdr.parent_hi = pw.kv_meta.parent_hash.hi;
         hdr.parent_lo = pw.kv_meta.parent_hash.lo;
         hdr.prefix_tokens = pw.kv_meta.prefix_tokens;
-        hdr.flags = (pw.kv_meta.has_exact_mask ? 1u : 0u) | (kv_layout_tag_ << KV_LAYOUT_SHIFT);
+        hdr.flags = (pw.kv_meta.has_exact_mask ? 1u : 0u) | (pw.kv_meta.has_mtp_kv ? 16u : 0u) | (kv_layout_tag_ << KV_LAYOUT_SHIFT);
         std::memcpy(hdr.exact_mask, pw.kv_meta.exact_mask, sizeof(hdr.exact_mask));
         hdr.payload_bytes = pw.payload.size();
 
@@ -395,7 +397,7 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
         hdr.comp_start = pw.st_meta.comp_start;
         hdr.comp_end = pw.st_meta.comp_end;
         hdr.n_tiles = std::clamp(pw.st_meta.n_tiles, 0, MAX_HDR_TILES);
-        hdr.flags = (pw.st_meta.kv_has_exact_mask ? 1u : 0u) | (kv_layout_tag_ << KV_LAYOUT_SHIFT);
+        hdr.flags = (pw.st_meta.kv_has_exact_mask ? 1u : 0u) | (pw.st_meta.has_mtp_kv ? 16u : 0u) | (kv_layout_tag_ << KV_LAYOUT_SHIFT);
         hdr.ple_last_ids[0] = pw.st_meta.ple_last_ids[0];
         hdr.ple_last_ids[1] = pw.st_meta.ple_last_ids[1];
         hdr.payload_bytes = pw.payload.size();

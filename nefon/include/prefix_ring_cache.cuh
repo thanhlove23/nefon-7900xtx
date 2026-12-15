@@ -46,6 +46,7 @@ public:
     static constexpr size_t MTP_CHUNK_SC_BYTES = 1ULL * BLOCK_TOKENS * 2 * 8 * sizeof(half);
     static constexpr size_t MTP_CHUNK_IDX_BYTES= 1ULL * BLOCK_IDX_BLKS * 128 * sizeof(half);
     static constexpr size_t MTP_CHUNK_BYTES    = 2 * MTP_CHUNK_K_BYTES + 2 * MTP_CHUNK_SC_BYTES + MTP_CHUNK_IDX_BYTES; // 2,359,296 B (2.25 MiB)
+    static constexpr size_t KVARN_SINK_BYTES   = 20ULL * 128 * 2 * 256 * sizeof(half);
     static constexpr size_t KV_CHUNK_BYTES     = MAIN_KV_CHUNK_BYTES + MTP_CHUNK_BYTES; // 25,952,256 B (24.75 MiB)
 
     // Recurrent imprint blob at a 2048-token boundary:
@@ -63,7 +64,9 @@ public:
 
     // Initialize ring pools inside the pre-allocated HugePage region (`host_dma.prefix_ring_ptr()`).
     // `kv_pct` defaults to 67 (2/3 KV / 1/3 state); raise to 85 for 200K+ multi-user workloads.
-    void init(void* hugepage_base, size_t total_bytes, int kv_pct = 67);
+    void init(void* hugepage_base, size_t total_bytes, int kv_pct = 67,
+              int kvarn_tile_bytes = 0, bool enable_mtp = true);
+    size_t kv_slot_bytes() const { return kv_slot_bytes_; }
     bool init_disk_spill(const std::string& spill_dir, size_t max_bytes, uint32_t kv_layout_tag = 0);
     void spill_all_live_to_disk();
     void flush_disk_spill();
@@ -223,6 +226,10 @@ private:
     static void pack_exact_mask_512(const uint8_t* bytes_512, uint64_t out_mask[8]);
     static void unpack_exact_mask_512(const uint64_t in_mask[8], uint8_t* out_bytes_512);
 
+    size_t main_chunk_bytes_ = MAIN_KV_CHUNK_BYTES;
+    size_t kv_slot_bytes_ = KV_CHUNK_BYTES;
+    int kvarn_tile_bytes_ = 0;
+    bool mtp_enabled_ = true;
     bool enabled_ = false;
     uint8_t* kv_pool_base_ = nullptr;
     uint8_t* state_pool_base_ = nullptr;

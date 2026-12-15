@@ -101,6 +101,7 @@ struct ModelConfig {
 
 struct EngineRuntimeConfig {
     int device_id = 0;
+    int arena_context_tokens = 0;          // Serve auto arena: per-slot context limit
     size_t vram_arena_mib = 24256;       // Static GPU arena target (leaves ~320 MiB driver headroom on 3090)
     bool load_mtp = false;               // Milestone 2 temporary 432 MiB built-in MTP shard
     bool load_dfly2 = false;             // Milestone 3 130 MiB DFly2 Cross-QSA drafter
@@ -142,6 +143,8 @@ struct EngineRuntimeConfig {
     int photon_lazy_tiles  = -1;
     // KV cache quantization mode ("int8" default, "kvarn-k4v2", or "kvarn-k4v4")
     std::string kv_cache_mode = "int8";
+    // Continuous batching concurrent request slots (0 = auto: 4 on discrete GPU >= 20 GiB INT8 KV, else 1; 1 = off; 2..8 = explicit)
+    int max_batch_slots = 0;
 };
 
 } // namespace hf

@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 #include <stdexcept>
 
@@ -16,7 +17,7 @@ void launch_qsa_select_top512_blocks(
 
 using namespace hf;
 
-// 1. Test EXL3 mul1 decode (unsigned __dp4a + __byte_perm + __hfma2)
+// 1. Test the selected EXL3 codebook decode
 __global__ void test_mul1_kernel(const uint32_t* in_w, float* out_f, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n / 2) {
@@ -134,7 +135,17 @@ __global__ void test_hip_wmma_repack_kernel(const half* A, const half* B8, float
 }
 #endif
 
-static float cpu_mul1_ref(uint32_t w) {
+#if defined(NEFON_MCG)
+static float cpu_codebook_ref(uint32_t w) {
+    uint32_t x = (((w & 0xffffu) * 0xCBAC1FEDu) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    uint16_t lo = static_cast<uint16_t>(x), hi = static_cast<uint16_t>(x >> 16);
+    _Float16 a, b;
+    std::memcpy(&a, &lo, sizeof(a));
+    std::memcpy(&b, &hi, sizeof(b));
+    return static_cast<float>(static_cast<_Float16>(static_cast<float>(a) + static_cast<float>(b)));
+}
+#else
+static float cpu_codebook_ref(uint32_t w) {
     uint32_t x = (w & 0xFFFFu) * EXL3_MUL1_CONST;
     uint32_t sum = EXL3_MUL1_ACC
         + ((x >> 0) & 0xFFu)
@@ -149,6 +160,7 @@ static float cpu_mul1_ref(uint32_t w) {
     };
     return h2f(h16) * h2f(0x1eeeu) + h2f(0xc931u);
 }
+#endif
 
 int main() {
     HF_CUDA_CHECK(cudaSetDevice(0));
@@ -157,7 +169,7 @@ int main() {
     std::printf("Running HIP primitive parity tests on %s (%s, %d CUs)\n",
                 prop.name, prop.gcnArchName, prop.multiProcessorCount);
 
-    // --- 1. EXL3 mul1 ---
+    // --- 1. EXL3 codebook ---
     {
         constexpr int N = 1024;
         std::vector<uint32_t> h_in(N);
@@ -173,12 +185,17 @@ int main() {
         HF_CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, N * sizeof(float), cudaMemcpyDeviceToHost));
         float max_err = 0.0f;
         for (int i = 0; i < N; ++i) {
-            float ref = cpu_mul1_ref(h_in[i]);
+            float ref = cpu_codebook_ref(h_in[i]);
             max_err = std::max(max_err, std::fabs(h_out[i] - ref));
         }
         cudaFree(d_in); cudaFree(d_out);
-        std::printf("[PASS=%d] EXL3 mul1 decode (unsigned dp4a + byte_perm): max_err = %.6g\n",
-                    max_err < 1e-2f, max_err);
+#if defined(NEFON_MCG)
+        const char* codebook = "MCG";
+#else
+        const char* codebook = "MUL1";
+#endif
+        std::printf("[PASS=%d] EXL3 %s decode: max_err = %.6g\n",
+                    max_err < 1e-2f, codebook, max_err);
         if (max_err >= 1e-2f) return 1;
     }
 

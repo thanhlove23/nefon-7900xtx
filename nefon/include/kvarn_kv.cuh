@@ -354,6 +354,8 @@ __device__ __forceinline__ void kvarn_sinkhorn_cta(
         }
         out_min = fmaxf(gmin, 1e-8f);
         out_max = gmax;
+        // All warps must finish reading warp_red before the next reduction reuses it.
+        __syncthreads();
     };
 
     // Initial imbalance

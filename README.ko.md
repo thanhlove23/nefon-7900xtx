@@ -1,65 +1,73 @@
-# Nefon — RX 7900 XTX / MACaQ-R-EXL3 (`v0.4.5-macaq`)
+# Nefon — RX 7900 XTX (`v0.4.7-macaq`)
 
 **언어**: [English](README.md) | **한국어**
 
-[catonooka/nefon](https://github.com/catonooka/nefon) 포크로 AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)와 [Qwen4-35B-A3B-MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3)를 지원합니다. [v0.4.5-macaq 릴리스](https://github.com/thanhlove23/nefon-7900xtx/releases/tag/v0.4.5-macaq)와 [변경 내역](https://github.com/thanhlove23/nefon-7900xtx/compare/v0.4.1-macaq...v0.4.5-macaq)을 확인하세요.
+[catonooka/nefon](https://github.com/catonooka/nefon) 포크로 AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)를 대상으로 합니다. [MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3)와 [Mia AI (Mia-AiLab) EXL3 24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB)를 지원합니다. 두 모델은 코드북이 달라 각각 빌드해야 합니다.
 
 ## 주요 개선
 
-- KVarN K4V4 및 K4V2 KV 캐시를 지원합니다. gfx1100에서 K4V2와 K4V4 프리필과 디코드를 최적화하고 동일 입력의 양자화 재현성을 개선했습니다.
-- MTP 추측 디코딩과 프리픽스 캐시 복원을 지원하며 기존 INT8 Tier 2 경로를 유지합니다.
-- OpenAI 채팅 및 Anthropic Messages API에서 스트리밍, 도구 호출, 병렬 호출 제어를 지원합니다. 응답 ID 중복과 생성 중 상태 조회 경합을 수정했습니다.
-- Inkling-2-Mini 코드와 빌드 대상을 제거했습니다.
+- MACaQ mul1 빌드와 별도로 Mia MCG 코드북을 지원합니다.
+- gfx1100에서 KVarN K4V4·K4V2 캐시, MTP 추측 디코딩, 프리픽스 캐시 복원을 지원합니다.
+- VRAM arena 자동 크기 조절, OpenAI 채팅 및 Anthropic Messages API를 지원합니다.
+- 한국어 MTP 후보를 조정하고 8 GiB 프리픽스 링의 KV 슬롯을 늘렸습니다.
 
 ## 빠른 시작
 
-CMake 3.24 이상, OpenMP를 지원하는 C++20 컴파일러, PCRE2 개발 헤더와 라이브러리, ROCm HIP과 hipBLAS, `hf` CLI를 설치합니다. 저장소 루트에서 모델을 받고 빌드합니다. 권장 K4V2 설정에는 Tier 2 옵션을 사용하지 않습니다.
+CMake 3.24 이상, OpenMP를 지원하는 C++20 컴파일러, PCRE2 개발 헤더와 라이브러리, ROCm HIP과 hipBLAS, `hf` CLI를 설치합니다. 저장소 루트에서 아래 예시 중 하나를 실행하세요. 원하는 모델 경로가 있으면 실행 전에 `MODEL_DIR`을 지정합니다. 모델을 전환할 때는 새 셸을 사용하거나 `MODEL_DIR`을 다시 설정하세요.
+
+| 모델 | 권장 KV 캐시 | 옵션 |
+|---|---|---|
+| Mia AI (Mia-AiLab) | INT8 또는 K4V4 | `--kv-cache int8` 또는 `--kv-cache kvarn-k4v4` |
+| MACaQ | K4V4 또는 K4V2 | `--kv-cache kvarn-k4v4` 또는 `--kv-cache kvarn-k4v2` |
+
+실제 컨텍스트 용량은 가용 VRAM에 따라 달라집니다.
+
+### Mia
+
+Mia 저장소에는 `tiktoken.model`이 없으므로 두 번째 명령으로 Qwen4 BF16과 일치함을 검증한 파일을 받습니다 (SHA-256: `0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315`). BF16 ngram을 메모리에 적재할 때 호스트 RAM 약 38 GiB가 필요하며, `--mmap-ngram`으로 상주 메모리 부담을 줄일 수 있습니다.
+
+```bash
+MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-EXL3-24GB}"
+hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB --local-dir "$MODEL_DIR"
+hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 tiktoken.model --local-dir "$MODEL_DIR"
+cmake -S nefon -B nefon/build-mia \
+  -DNEFON_USE_HIP=ON -DNEFON_MCG=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_BUILD_TYPE=Release
+cmake --build nefon/build-mia --target nefon-serve -j"$(nproc)"
+export HF_HC_FP16=1 HF_HIP_DUAL_STREAM_MOE=1 NEFON_MTP_KO_MAX_BLKS=448
+export NEFON_MTP_SHORTLIST="${NEFON_MTP_SHORTLIST:-auto}"
+unset NEFON_KV_CACHE
+./nefon/build-mia/nefon-serve \
+  --model "$MODEL_DIR" --model-id qwen4-35b-a3b-exl3-24gb \
+  --host 127.0.0.1 --port 8080 --max-batch 1 \
+  --vram-kv-cap 262144 --max-context 262144 \
+  --mtp --draft-k 3 --prefix-ring-gib 8 --prefill-chunk 2048 \
+  --kv-cache kvarn-k4v4
+```
+
+### MACaQ
 
 ```bash
 MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-MACaQ-R-EXL3}"
-ADAPTER_DIR="${ADAPTER_DIR:-./models/nefon-adapters}"
 hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 --local-dir "$MODEL_DIR"
-hf download catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold \
-  --include photon_qwen4_adapter_v3.hfp --local-dir "$ADAPTER_DIR"
-
 cmake -S nefon -B nefon/build \
-  -DNEFON_USE_HIP=ON \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
-  -DCMAKE_BUILD_TYPE=Release
-cmake --build nefon/build --target nefon-serve -j$(nproc)
-
+  -DNEFON_USE_HIP=ON -DNEFON_MCG=OFF \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_BUILD_TYPE=Release
+cmake --build nefon/build --target nefon-serve -j"$(nproc)"
+export HF_HC_FP16=1 HF_HIP_DUAL_STREAM_MOE=1 NEFON_MTP_KO_MAX_BLKS=448
 export NEFON_MTP_SHORTLIST="${NEFON_MTP_SHORTLIST:-auto}"
 unset NEFON_KV_CACHE
 ./nefon/build/nefon-serve \
-  --model "$MODEL_DIR" \
-  --model-id qwen4-35b-a3b-macaq-r-exl3 \
-  --host 127.0.0.1 \
-  --port 8080 \
-  --vram-arena-mib 23329 \
-  --vram-kv-cap 262144 \
-  --max-context 262144 \
-  --mtp \
-  --draft-k 3 \
-  --photon "$ADAPTER_DIR/photon_qwen4_adapter_v3.hfp" \
-  --photon-threshold 65536 \
-  --photon-front-exact 32768 \
-  --prefix-ring-gib 8 \
-  --prefill-chunk 2048 \
+  --model "$MODEL_DIR" --model-id qwen4-35b-a3b-macaq-r-exl3 \
+  --host 127.0.0.1 --port 8080 --max-batch 1 \
+  --vram-kv-cap 262144 --max-context 262144 \
+  --mtp --draft-k 3 --prefix-ring-gib 8 --prefill-chunk 2048 \
   --kv-cache kvarn-k4v2
 ```
 
-KV 모드를 지정하지 않은 실행 파일의 기본값은 INT8입니다. 이 예시는 권장 모드인 K4V2를 명시하고 상속된 `NEFON_KV_CACHE`가 선택을 덮어쓰지 않도록 해제합니다. K4V4(`--kv-cache kvarn-k4v4`)나 INT8(`--kv-cache int8`)을 사용할 때는 `--vram-kv-cap 0 --max-context 0`으로 두 상한을 0으로 두어 가용 메모리에 맞게 자동 조정하세요. K4V2와 K4V4는 손실 양자화이므로 사용하는 작업에서 품질을 확인하세요. 시스템 메모리가 부족하면 `--mmap-ngram`을 추가하세요.
+각 예시는 VRAM arena 자동 크기 조절, 8 GiB 호스트 프리픽스 링과 MTP draft 3을 사용합니다. 262,144토큰은 상한이며 실제 용량은 가용 VRAM과 다른 할당량에 따라 줄어들 수 있습니다. 호스트 메모리가 부족하면 프리픽스 링 크기를 줄이세요. K4V4와 K4V2는 손실 양자화이므로 작업별 품질을 확인하세요. 상속된 값이 선택을 덮어쓰지 않도록 `NEFON_KV_CACHE`를 해제합니다.
 
-예시는 선택 사항인 PHOTON v3 어댑터를 사용합니다. 어댑터 없이 실행하려면 다운로드와 세 개의 `--photon` 옵션을 모두 생략하세요. 자세한 내용은 [nefon/README.md](nefon/README.md)를 확인하세요. 아레나와 프리픽스 링에는 GPU 및 시스템 메모리 여유가 필요합니다. 할당할 수 없다면 크기를 줄이세요.
-
-실행 후 서버와 캐시 상태를 확인합니다.
-
-```bash
-curl -s http://127.0.0.1:8080/health
-curl -s http://127.0.0.1:8080/api/stats
-```
-
-API는 `/v1/chat/completions`와 `/v1/messages`에서 사용할 수 있습니다. 상태와 캐시 용량은 실제 가용 메모리와 설정에 따라 달라집니다.
+실행 후 `http://127.0.0.1:8080/health`와 `/api/stats`에서 상태를 확인하세요. API는 `/v1/chat/completions`와 `/v1/messages`에서 사용할 수 있습니다. 엔진 상세 내용은 [nefon/README.md](nefon/README.md)를 참고하세요.
 
 ## v0.4.5 실측
 
@@ -67,7 +75,7 @@ RX 7900 XTX 한 장에서 Qwen4-35B-A3B-MACaQ-R-EXL3, MTP `--draft-k 3`, 아레�
 
 | KV 캐시 | 프리필 (tok/s) | 디코드 (tok/s) | GPU KV 원시 용량 (토큰) |
 |---|---:|---:|---:|
-| **K4V2** · 권장 | **3,794** | **264.2** | 280,576 |
+| **K4V2** | **3,794** | **264.2** | 280,576 |
 | K4V4 | 3,757 | 262.8 | 221,952 |
 | INT8 | 3,778 | 259.9 | 118,784 |
 

@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -35,6 +36,7 @@
 #include "arena_allocator.cuh"
 #include "kernel_contract.cuh"
 #include "prefix_ring_cache.cuh"
+#include "kvarn_kv.cuh"
 
 using namespace hf;
 
@@ -403,6 +405,20 @@ void test_init_partition() {
         check(ring.enabled() && static_cast<size_t>(ring.num_kv_slots()) == c.kv &&
                   static_cast<size_t>(ring.num_state_slots()) == c.state, buf);
         munmap(p, mib << 20);
+    }
+    // KVarN slots contain exactly their tiles, index and one sink pair; no MTP when disabled.
+    {
+        constexpr int tile_bytes = 13056;
+        constexpr size_t total = 1ULL << 30;
+        void* p = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p != MAP_FAILED) {
+            ring.init(p, total, 67, tile_bytes, false);
+            const size_t expected = 320ULL * tile_bytes + PrefixRingCache::KV_CHUNK_IDX_BYTES + PrefixRingCache::KVARN_SINK_BYTES;
+            check(ring.enabled() && ring.kv_slot_bytes() == expected &&
+                  ring.num_kv_slots() == static_cast<int>(((total * 2) / 3) / expected),
+                  "KVarN compact slot sizing without MTP");
+            munmap(p, total);
+        }
     }
     // Degenerate sizes must disable the ring instead of dividing by zero.
     {
@@ -898,6 +914,131 @@ void test_multiuser_and_l3_spill(int device) {
 
 } // namespace
 
+
+// Exercise the shifted MTP boundary together with compact K4V2 slots and disk reload.
+void test_k4v2_mtp_and_l3(int device) {
+    GpuState g;
+    g.init(device, 640);
+    constexpr int n = 2 * BLOCK;
+    const auto layout = kvarn::KVarNTileLayout::make(256, 4, 2);
+    g.kv.kvarn_mode = kvarn::KVarNMode::K4V2;
+    g.kv.kvarn_num_tiles = n / 128;
+    g.kv.kvarn_tile_bytes = layout.tile_bytes;
+    g.kv.num_pages = n / PAGE;
+    g.kv.max_tokens = n;
+    const size_t tile_bytes = 10ULL * g.kv.kvarn_num_tiles * 2 * layout.tile_bytes;
+    const size_t sink_bytes = 10ULL * 128 * 2 * 256 * sizeof(half);
+    HF_CUDA_CHECK(cudaMalloc(&g.kv.kvarn_tiles, tile_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&g.kv.k_kvarn_sink, sink_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&g.kv.v_kvarn_sink, sink_bytes));
+    std::vector<uint8_t> tiles(tile_bytes), got_tiles(tile_bytes);
+    for (size_t i = 0; i < tiles.size(); ++i) tiles[i] = static_cast<uint8_t>((i * 13 + i / 4096) & 255);
+    HF_CUDA_CHECK(cudaMemcpy(g.kv.kvarn_tiles, tiles.data(), tile_bytes, cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemset(g.kv.k_kvarn_sink, 0x31, sink_bytes));
+    HF_CUDA_CHECK(cudaMemset(g.kv.v_kvarn_sink, 0x52, sink_bytes));
+    HF_CUDA_CHECK(cudaMemset(g.kv.idx_pool, 0x73, 10ULL * (n / 4) * 128 * sizeof(half)));
+
+    QsaPagedKvCache mtp{};
+    mtp.max_tokens = n;
+    const size_t kv_bytes = static_cast<size_t>(n) * 512;
+    const size_t scale_bytes = static_cast<size_t>(n) * 16 * sizeof(half);
+    const size_t idx_bytes = static_cast<size_t>(n / 4) * 128 * sizeof(half);
+    HF_CUDA_CHECK(cudaMalloc(&mtp.k_int8, kv_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&mtp.v_int8, kv_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&mtp.k_scale, scale_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&mtp.v_scale, scale_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&mtp.idx_pool, idx_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&mtp.idx_raw, PrefixRingCache::STATE_MTP_IDX_RAW_BYTES));
+    float* prev = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&prev, PrefixRingCache::STATE_PREV_STREAMS_BYTES));
+    std::vector<uint8_t> pattern(kv_bytes), got(kv_bytes);
+    for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<uint8_t>((i * 29 + i / 512) & 255);
+    HF_CUDA_CHECK(cudaMemcpy(mtp.k_int8, pattern.data(), kv_bytes, cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemset(mtp.v_int8, 0x35, kv_bytes));
+    HF_CUDA_CHECK(cudaMemset(mtp.k_scale, 0x46, scale_bytes));
+    HF_CUDA_CHECK(cudaMemset(mtp.v_scale, 0x57, scale_bytes));
+    HF_CUDA_CHECK(cudaMemset(mtp.idx_pool, 0x68, idx_bytes));
+    HF_CUDA_CHECK(cudaMemset(mtp.idx_raw, 0x79, PrefixRingCache::STATE_MTP_IDX_RAW_BYTES));
+    HF_CUDA_CHECK(cudaMemset(prev, 0x2a, PrefixRingCache::STATE_PREV_STREAMS_BYTES));
+
+    const auto toks = make_tokens(n + 1, 818);
+    const std::string dir = (std::filesystem::temp_directory_path() / ("nefon_mtp_l3_" + std::to_string(getpid()))).string();
+    std::filesystem::remove_all(dir);
+    PinnedRing mem(512ULL << 20);
+    {
+        PrefixRingCache ring;
+        ring.init(mem.p, 512ULL << 20, 67, layout.tile_bytes, true);
+        ring.attach_mtp_kv(&mtp, prev);
+        check(ring.init_disk_spill(dir, 1ULL << 30, 1), "K4V2 MTP L3 initialized");
+        upload_state(g, 10, 101, 102);
+        mtp.seq_len = BLOCK - 1;
+        capture_full(ring, toks, 1, g);
+        upload_state(g, 20, 201, 202);
+        mtp.seq_len = n - 1;
+        capture_full(ring, toks, 2, g);
+        ring.pin_boundary(hash_after(toks, 2));
+        ring.spill_all_live_to_disk();
+    }
+    wipe(g);
+    HF_CUDA_CHECK(cudaMemset(g.kv.kvarn_tiles, 0, tile_bytes));
+    HF_CUDA_CHECK(cudaMemset(g.kv.k_kvarn_sink, 0, sink_bytes));
+    HF_CUDA_CHECK(cudaMemset(g.kv.v_kvarn_sink, 0, sink_bytes));
+    HF_CUDA_CHECK(cudaMemset(mtp.k_int8, 0xcc, kv_bytes));
+    HF_CUDA_CHECK(cudaMemset(mtp.v_int8, 0xcc, kv_bytes));
+    HF_CUDA_CHECK(cudaMemset(mtp.k_scale, 0xcc, scale_bytes));
+    HF_CUDA_CHECK(cudaMemset(mtp.v_scale, 0xcc, scale_bytes));
+    HF_CUDA_CHECK(cudaMemset(mtp.idx_pool, 0xcc, idx_bytes));
+    HF_CUDA_CHECK(cudaMemset(mtp.idx_raw, 0xcc, PrefixRingCache::STATE_MTP_IDX_RAW_BYTES));
+    HF_CUDA_CHECK(cudaMemset(prev, 0xcc, PrefixRingCache::STATE_PREV_STREAMS_BYTES));
+    {
+        PrefixRingCache ring;
+        ring.init(mem.p, 512ULL << 20, 67, layout.tile_bytes, true);
+        ring.attach_mtp_kv(&mtp, prev);
+        check(ring.init_disk_spill(dir, 1ULL << 30, 1), "K4V2 MTP L3 reopened");
+        check(restore(ring, toks, n + 1, g) == n, "K4V2 MTP L3 restored two chunks");
+        check(mtp.seq_len == n - 1, "MTP restored sequence length");
+        HF_CUDA_CHECK(cudaMemcpy(got.data(), mtp.k_int8, kv_bytes, cudaMemcpyDeviceToHost));
+        check(std::equal(got.begin(), got.begin() + (n - 1) * 512, pattern.begin()) && got[(n - 1) * 512] == 0xcc,
+              "shifted MTP K chunks restored without touching last token");
+        auto check_bytes = [&](const void* ptr, size_t bytes, size_t valid, uint8_t value, const char* label) {
+            std::vector<uint8_t> data(bytes);
+            HF_CUDA_CHECK(cudaMemcpy(data.data(), ptr, bytes, cudaMemcpyDeviceToHost));
+            check(std::all_of(data.begin(), data.begin() + valid, [=](uint8_t b) { return b == value; }) &&
+                  (valid == bytes || data[valid] == 0xcc), label);
+        };
+        check_bytes(mtp.v_int8, kv_bytes, (n - 1) * 512, 0x35, "shifted MTP V restored");
+        check_bytes(mtp.k_scale, scale_bytes, (n - 1) * 16 * sizeof(half), 0x46, "MTP K scales restored");
+        check_bytes(mtp.v_scale, scale_bytes, (n - 1) * 16 * sizeof(half), 0x57, "MTP V scales restored");
+        check_bytes(mtp.idx_pool, idx_bytes, (n / 4 - 1) * 128 * sizeof(half), 0x68, "shifted MTP index restored");
+        check_bytes(mtp.idx_raw, PrefixRingCache::STATE_MTP_IDX_RAW_BYTES, PrefixRingCache::STATE_MTP_IDX_RAW_BYTES, 0x79, "MTP raw state restored");
+        check_bytes(prev, PrefixRingCache::STATE_PREV_STREAMS_BYTES, PrefixRingCache::STATE_PREV_STREAMS_BYTES, 0x2a, "MTP previous streams restored");
+        HF_CUDA_CHECK(cudaMemcpy(got_tiles.data(), g.kv.kvarn_tiles, tile_bytes, cudaMemcpyDeviceToHost));
+        check(got_tiles == tiles, "compact K4V2 tiles restored");
+        check_bytes(g.kv.k_kvarn_sink, sink_bytes, sink_bytes, 0x31, "K4V2 K sink restored");
+        check_bytes(g.kv.v_kvarn_sink, sink_bytes, sink_bytes, 0x52, "K4V2 V sink restored");
+        check(verify_state(g, 20, 201, 202) == 0, "recurrent leaf state preserved with MTP");
+    }
+    {
+        PrefixRingCache ring;
+        ring.init(mem.p, 512ULL << 20, 67, layout.tile_bytes, false);
+        ring.attach_mtp_kv(&mtp, prev);
+        mtp.seq_len = BLOCK - 1;
+        capture_full(ring, toks, 1, g);
+        HF_CUDA_CHECK(cudaMemset(prev, 0xcc, PrefixRingCache::STATE_PREV_STREAMS_BYTES));
+        check(restore(ring, toks, BLOCK + 1, g) == BLOCK && mtp.seq_len == 0,
+              "MTP disabled capture restores main KV without MTP");
+        std::vector<uint8_t> prev_bytes(PrefixRingCache::STATE_PREV_STREAMS_BYTES);
+        HF_CUDA_CHECK(cudaMemcpy(prev_bytes.data(), prev, prev_bytes.size(), cudaMemcpyDeviceToHost));
+        check(std::all_of(prev_bytes.begin(), prev_bytes.end(), [](uint8_t b) { return b == 0xcc; }),
+              "MTP disabled leaves previous streams untouched");
+    }
+    std::filesystem::remove_all(dir);
+    cudaFree(mtp.k_int8); cudaFree(mtp.v_int8); cudaFree(mtp.k_scale); cudaFree(mtp.v_scale);
+    cudaFree(mtp.idx_pool); cudaFree(mtp.idx_raw); cudaFree(prev);
+    cudaFree(g.kv.kvarn_tiles); cudaFree(g.kv.k_kvarn_sink); cudaFree(g.kv.v_kvarn_sink);
+    g.destroy();
+}
+
 int main(int argc, char** argv) {
     int device = 0;
     for (int i = 1; i < argc; ++i) {
@@ -906,6 +1047,7 @@ int main(int argc, char** argv) {
     std::printf("== prefix ring cache (device %d) ==\n", device);
 
     test_init_partition();
+    test_k4v2_mtp_and_l3(device);
     test_round_trip(device);
     test_kv_only_chain(device);
     test_eviction(device);

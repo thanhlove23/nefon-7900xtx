@@ -436,7 +436,7 @@ void prefix_pack_kvarn_chunk_kernel(
     }
 
     // 2. Indexer pool at fixed 16 MiB offset: 512 * 128 halfs = 131,072 B per layer (1.25 MiB total)
-    constexpr size_t IDX_BASE = 16ULL << 20;
+    const size_t IDX_BASE = static_cast<size_t>(TILES_CHUNK) * 2 * kvarn_tile_bytes * 10;
     constexpr int IDX_U4 = (B * 128 * 2) / 16;
     const size_t l_idx_stride = static_cast<size_t>(max_blocks) * 128;
     const int blk_start = tok_start >> 2;
@@ -448,7 +448,7 @@ void prefix_pack_kvarn_chunk_kernel(
 
     // 3. Rotated FP16 sink tile 0 (only when tok_start == 0) at fixed 18 MiB offset (2.5 MiB total)
     if (tok_start == 0) {
-        constexpr size_t SINK_BASE = 18ULL << 20;
+        const size_t SINK_BASE = IDX_BASE + PrefixRingCache::KV_CHUNK_IDX_BYTES;
         constexpr size_t SINK_LAYER_BYTES = 128ULL * 2ULL * 256ULL * sizeof(half); // 131,072 B
         constexpr size_t SINK_U4 = SINK_LAYER_BYTES / 16;
         const uint4* src_ks = reinterpret_cast<const uint4*>(k_sink + l * (128ULL * 2ULL * 256ULL));
@@ -491,7 +491,7 @@ void prefix_unpack_kvarn_chunk_kernel(
         dst_t[i] = src_t[i];
     }
 
-    constexpr size_t IDX_BASE = 16ULL << 20;
+    const size_t IDX_BASE = static_cast<size_t>(TILES_CHUNK) * 2 * kvarn_tile_bytes * 10;
     constexpr int IDX_U4 = (B * 128 * 2) / 16;
     const size_t l_idx_stride = static_cast<size_t>(max_blocks) * 128;
     const int blk_start = tok_start >> 2;
@@ -502,7 +502,7 @@ void prefix_unpack_kvarn_chunk_kernel(
     }
 
     if (tok_start == 0) {
-        constexpr size_t SINK_BASE = 18ULL << 20;
+        const size_t SINK_BASE = IDX_BASE + PrefixRingCache::KV_CHUNK_IDX_BYTES;
         constexpr size_t SINK_LAYER_BYTES = 128ULL * 2ULL * 256ULL * sizeof(half);
         constexpr size_t SINK_U4 = SINK_LAYER_BYTES / 16;
         const uint4* src_ks = reinterpret_cast<const uint4*>(packed_src + SINK_BASE + static_cast<size_t>(l) * SINK_LAYER_BYTES);
@@ -627,9 +627,13 @@ bool PrefixRingCache::state_slot_live(const ImprintEntry& e) const {
     return e.state_slot >= 0 && e.state_slot < num_state_slots_ && state_slot_gen_[e.state_slot] == e.state_gen;
 }
 
-void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct) {
+void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct, int kvarn_tile_bytes, bool enable_mtp) {
     clear(/*clear_disk=*/false);
-    if (!hugepage_base || total_bytes < KV_CHUNK_BYTES + STATE_TOTAL_BYTES) {
+    kvarn_tile_bytes_ = kvarn_tile_bytes;
+    mtp_enabled_ = enable_mtp;
+    main_chunk_bytes_ = kvarn_tile_bytes > 0 ? 320ULL * kvarn_tile_bytes + KV_CHUNK_IDX_BYTES + KVARN_SINK_BYTES : MAIN_KV_CHUNK_BYTES;
+    kv_slot_bytes_ = main_chunk_bytes_ + (enable_mtp ? MTP_CHUNK_BYTES : 0);
+    if (!hugepage_base || total_bytes < kv_slot_bytes_ + STATE_TOTAL_BYTES) {
         enabled_ = false;
         return;
     }
@@ -641,10 +645,10 @@ void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct) 
         : ((total_bytes * static_cast<size_t>(std::clamp(kv_pct, 50, 92))) / 100);
     const size_t state_budget = total_bytes - kv_budget;
 
-    num_kv_slots_    = static_cast<int>(kv_budget / KV_CHUNK_BYTES);
+    num_kv_slots_    = static_cast<int>(kv_budget / kv_slot_bytes_);
     num_state_slots_ = static_cast<int>(state_budget / STATE_TOTAL_BYTES);
     kv_pool_base_    = static_cast<uint8_t*>(hugepage_base);
-    state_pool_base_ = kv_pool_base_ + static_cast<size_t>(num_kv_slots_) * KV_CHUNK_BYTES;
+    state_pool_base_ = kv_pool_base_ + static_cast<size_t>(num_kv_slots_) * kv_slot_bytes_;
 
     kv_slot_gen_.assign(num_kv_slots_, 0);
     kv_slot_owner_.assign(num_kv_slots_, Hash128{});
@@ -673,7 +677,7 @@ void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct) 
 
 bool PrefixRingCache::init_disk_spill(const std::string& spill_dir, size_t max_bytes, uint32_t kv_layout_tag) {
     if (!enabled_ || spill_dir.empty()) return false;
-    return spill_.init(spill_dir, max_bytes, KV_CHUNK_BYTES, STATE_TOTAL_BYTES, kv_layout_tag);
+    return spill_.init(spill_dir, max_bytes, kv_slot_bytes_, STATE_TOTAL_BYTES, kv_layout_tag);
 }
 
 void PrefixRingCache::spill_all_live_to_disk() {
@@ -710,9 +714,10 @@ void PrefixRingCache::spill_all_live_to_disk() {
                 km.parent_hash = ce.parent_hash;
                 km.prefix_tokens = ce.prefix_len;
                 km.has_exact_mask = (kv_slot_has_exact_mask_[ce.kv_slot] != 0);
+                km.has_mtp_kv = kv_slot_has_mtp_[ce.kv_slot] != 0;
                 std::memcpy(km.exact_mask, &kv_slot_exact_mask_[static_cast<size_t>(ce.kv_slot) * 8], sizeof(km.exact_mask));
-                const uint8_t* payload = kv_pool_base_ + static_cast<size_t>(ce.kv_slot) * KV_CHUNK_BYTES;
-                spill_.enqueue_kv(cur, km, payload, KV_CHUNK_BYTES);
+                const uint8_t* payload = kv_pool_base_ + static_cast<size_t>(ce.kv_slot) * kv_slot_bytes_;
+                spill_.enqueue_kv(cur, km, payload, kv_slot_bytes_);
                 if (++queued >= 4) {
                     spill_.flush();
                     queued = 0;
@@ -808,9 +813,10 @@ void PrefixRingCache::spill_kv_slot_if_protected(int slot) const {
     meta.parent_hash = e.parent_hash;
     meta.prefix_tokens = e.prefix_len;
     meta.has_exact_mask = (kv_slot_has_exact_mask_[slot] != 0);
+    meta.has_mtp_kv = kv_slot_has_mtp_[slot] != 0;
     std::memcpy(meta.exact_mask, &kv_slot_exact_mask_[static_cast<size_t>(slot) * 8], sizeof(meta.exact_mask));
-    const uint8_t* payload = kv_pool_base_ + static_cast<size_t>(slot) * KV_CHUNK_BYTES;
-    spill_.enqueue_kv(owner, meta, payload, KV_CHUNK_BYTES);
+    const uint8_t* payload = kv_pool_base_ + static_cast<size_t>(slot) * kv_slot_bytes_;
+    spill_.enqueue_kv(owner, meta, payload, kv_slot_bytes_);
 }
 
 void PrefixRingCache::spill_state_slot_if_protected(int slot) const {
@@ -831,6 +837,7 @@ void PrefixRingCache::spill_state_slot_if_protected(int slot) const {
     meta.ple_last_ids[0] = e.ple_last_ids[0];
     meta.ple_last_ids[1] = e.ple_last_ids[1];
     meta.kv_has_exact_mask = e.kv_has_exact_mask;
+    meta.has_mtp_kv = e.has_mtp_kv;
     const uint8_t* payload = state_pool_base_ + static_cast<size_t>(slot) * STATE_TOTAL_BYTES;
     spill_.enqueue_state(owner, meta, payload, STATE_TOTAL_BYTES);
 }
@@ -1103,6 +1110,7 @@ int PrefixRingCache::restore_prefix(
             e.ple_last_ids[0] = sm.ple_last_ids[0];
             e.ple_last_ids[1] = sm.ple_last_ids[1];
             e.kv_has_exact_mask = sm.kv_has_exact_mask;
+            e.has_mtp_kv = sm.has_mtp_kv;
             leaf_meta = e;
             leaf_state_slot = st_slot;
         } else {
@@ -1144,9 +1152,9 @@ int PrefixRingCache::restore_prefix(
         const int ks = alloc_kv_slot_locked(chain_hashes.data(), chain_hashes.size());
         if (ks < 0) return 0;
         kv_slot_gen_[ks] = 0; // invalidate victim before overwriting its buffer
-        uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(ks) * KV_CHUNK_BYTES;
+        uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(ks) * kv_slot_bytes_;
         PrefixDiskSpill::KvDiskMeta km{};
-        if (!spill_.read_kv(ch, h_kv, KV_CHUNK_BYTES, &km)) return 0;
+        if (!spill_.read_kv(ch, h_kv, kv_slot_bytes_, &km)) return 0;
         const uint64_t kg = ++gen_counter_;
         kv_slot_gen_[ks] = kg;
         kv_slot_owner_[ks] = ch;
@@ -1154,7 +1162,7 @@ int PrefixRingCache::restore_prefix(
         kv_slot_hits_[ks] = 1;
         kv_slot_pinned_[ks] = 0;
         kv_slot_has_exact_mask_[ks] = km.has_exact_mask ? 1 : 0;
-        kv_slot_has_mtp_[ks] = 0;
+        kv_slot_has_mtp_[ks] = km.has_mtp_kv ? 1 : 0;
         std::memcpy(&kv_slot_exact_mask_[static_cast<size_t>(ks) * 8], km.exact_mask, 8 * sizeof(uint64_t));
 
         ImprintEntry& ce = entries_[ch];
@@ -1167,7 +1175,7 @@ int PrefixRingCache::restore_prefix(
     }
 
     // 4. Blast 61.56 MiB recurrent state directly into GPU committed slot on stream_dma!
-    bool restore_mtp = (mtp_kv_ != nullptr && mtp_kv_->max_tokens > 0 && d_prev_streams_ != nullptr &&
+    bool restore_mtp = (mtp_enabled_ && mtp_kv_ != nullptr && mtp_kv_->max_tokens > 0 && d_prev_streams_ != nullptr &&
                         leaf_meta.has_mtp_kv && leaf_meta.prefix_len <= mtp_kv_->max_tokens);
     if (restore_mtp) {
         for (int c = 0; c < num_chunks; ++c) {
@@ -1196,8 +1204,8 @@ int PrefixRingCache::restore_prefix(
     // 5. Double-buffered 22.5 MiB contiguous DMA + GPU unpack for all KV chunks (100% PCIe wire speed!)
     ScratchBumpAllocator sb(gpu_scratch, 64ULL << 20);
     uint8_t* stage[2] = {
-        static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256)),
-        static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256))
+        static_cast<uint8_t*>(sb.alloc(kv_slot_bytes_, 256)),
+        static_cast<uint8_t*>(sb.alloc(kv_slot_bytes_, 256))
     };
 
     cudaEvent_t ev_dma_done[2], ev_gpu_done[2];
@@ -1216,8 +1224,10 @@ int PrefixRingCache::restore_prefix(
             HF_CUDA_CHECK(cudaStreamWaitEvent(stream_dma, ev_gpu_done[buf], 0));
         }
         const int ks = kv_slots[static_cast<size_t>(c)];
-        const uint8_t* h_chunk = kv_pool_base_ + static_cast<size_t>(ks) * KV_CHUNK_BYTES;
-        HF_CUDA_CHECK(cudaMemcpyAsync(stage[buf], h_chunk, KV_CHUNK_BYTES, cudaMemcpyHostToDevice, stream_dma));
+        const uint8_t* h_chunk = kv_pool_base_ + static_cast<size_t>(ks) * kv_slot_bytes_;
+        const size_t main_copy = (kvarn_tile_bytes_ > 0 && c > 0) ? main_chunk_bytes_ - KVARN_SINK_BYTES : main_chunk_bytes_;
+        HF_CUDA_CHECK(cudaMemcpyAsync(stage[buf], h_chunk, main_copy, cudaMemcpyHostToDevice, stream_dma));
+        if (restore_mtp) HF_CUDA_CHECK(cudaMemcpyAsync(stage[buf] + main_chunk_bytes_, h_chunk + main_chunk_bytes_, MTP_CHUNK_BYTES, cudaMemcpyHostToDevice, stream_dma));
         HF_CUDA_CHECK(cudaEventRecord(ev_dma_done[buf], stream_dma));
 
         if (out_exact_blk_mask) {
@@ -1230,7 +1240,7 @@ int PrefixRingCache::restore_prefix(
         kv_chunk_unpack(kv, c * BLOCK_TOKENS, stage[buf], stream_compute, tier2_kv_);
         if (restore_mtp) {
             prefix_unpack_mtp_chunk_kernel<<<64, 256, 0, stream_compute>>>(
-                stage[buf] + MAIN_KV_CHUNK_BYTES,
+                stage[buf] + main_chunk_bytes_,
                 mtp_kv_->k_int8, mtp_kv_->v_int8, mtp_kv_->k_scale, mtp_kv_->v_scale, mtp_kv_->idx_pool,
                 c * BLOCK_TOKENS);
         }
@@ -1297,11 +1307,12 @@ bool PrefixRingCache::update_kv_chunk_exact(
 
     const int kv_slot = it->second.kv_slot;
     ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
-    uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
+    uint8_t* stage = static_cast<uint8_t*>(sb.alloc(kv_slot_bytes_, 256));
     kv_chunk_pack(kv, prefix_len - BLOCK_TOKENS, stage, stream_compute, tier2_kv_);
 
-    uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * KV_CHUNK_BYTES;
-    HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, MAIN_KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
+    uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * kv_slot_bytes_;
+    const size_t main_copy = (kvarn_tile_bytes_ > 0 && prefix_len > BLOCK_TOKENS) ? main_chunk_bytes_ - KVARN_SINK_BYTES : main_chunk_bytes_;
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, main_copy, cudaMemcpyDeviceToHost, stream_compute));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute));
 
     uint64_t new_mask[8];
@@ -1321,8 +1332,9 @@ bool PrefixRingCache::update_kv_chunk_exact(
         meta.parent_hash = it->second.parent_hash;
         meta.prefix_tokens = it->second.prefix_len;
         meta.has_exact_mask = true;
+        meta.has_mtp_kv = kv_slot_has_mtp_[kv_slot] != 0;
         std::memcpy(meta.exact_mask, dst_mask, sizeof(meta.exact_mask));
-        spill_.enqueue_kv(chunk_hash, meta, h_kv, KV_CHUNK_BYTES);
+        spill_.enqueue_kv(chunk_hash, meta, h_kv, kv_slot_bytes_);
     }
     return true;
 }
@@ -1395,6 +1407,7 @@ bool PrefixRingCache::copy_gdn_state(const Hash128& leaf_hash, void* dst_gpu, cu
         e.ple_last_ids[0] = sm.ple_last_ids[0];
         e.ple_last_ids[1] = sm.ple_last_ids[1];
         e.kv_has_exact_mask = sm.kv_has_exact_mask;
+        e.has_mtp_kv = sm.has_mtp_kv;
 
         HF_CUDA_CHECK(cudaMemcpyAsync(dst_gpu, h_st, STATE_GDN_BYTES, cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1443,6 +1456,7 @@ void PrefixRingCache::capture_boundary(
     const int kv_slot = (existing != entries_.end() && kv_slot_live(existing->second))
         ? existing->second.kv_slot
         : alloc_kv_slot_locked();
+    if (kv_slot < 0) return;
     const bool reuse_live_kv = (existing != entries_.end() && kv_slot_live(existing->second));
     const uint64_t kv_gen = reuse_live_kv ? existing->second.kv_gen : ++gen_counter_;
     if (!reuse_live_kv) {
@@ -1461,21 +1475,26 @@ void PrefixRingCache::capture_boundary(
     state_slot_hits_[st_slot] = 0;
     state_slot_pinned_[st_slot] = 0;
 
-    const bool cap_mtp = (mtp_kv_ != nullptr && mtp_kv_->max_tokens > 0 && d_prev_streams_ != nullptr &&
+    const bool cap_mtp = (mtp_enabled_ && mtp_kv_ != nullptr && mtp_kv_->max_tokens > 0 && d_prev_streams_ != nullptr &&
                           prefix_len <= mtp_kv_->max_tokens && mtp_kv_->seq_len == prefix_len - 1);
     if (!reuse_live_kv) {
         // Pack the newest 2,048-token QSA KV chunk (+ optional 1-layer MTP KV) -> D2H
         ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
-        uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
+        uint8_t* stage = static_cast<uint8_t*>(sb.alloc(kv_slot_bytes_, 256));
         kv_chunk_pack(kv, prefix_len - BLOCK_TOKENS, stage, stream_compute, tier2_kv_);
         if (cap_mtp) {
+            if (prefix_len == BLOCK_TOKENS) HF_CUDA_CHECK(cudaMemsetAsync(stage + main_chunk_bytes_, 0, MTP_CHUNK_BYTES, stream_compute));
             prefix_pack_mtp_chunk_kernel<<<64, 256, 0, stream_compute>>>(
                 mtp_kv_->k_int8, mtp_kv_->v_int8, mtp_kv_->k_scale, mtp_kv_->v_scale, mtp_kv_->idx_pool,
-                stage + MAIN_KV_CHUNK_BYTES, prefix_len - BLOCK_TOKENS);
+                stage + main_chunk_bytes_, prefix_len - BLOCK_TOKENS);
         }
 
-        uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * KV_CHUNK_BYTES;
-        HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
+        uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * kv_slot_bytes_;
+        const size_t main_copy = (kvarn_tile_bytes_ > 0 && prefix_len > BLOCK_TOKENS) ? main_chunk_bytes_ - KVARN_SINK_BYTES : main_chunk_bytes_;
+        if (main_copy < main_chunk_bytes_) std::memset(h_kv + main_copy, 0, main_chunk_bytes_ - main_copy);
+        if (mtp_enabled_ && !cap_mtp) std::memset(h_kv + main_chunk_bytes_, 0, MTP_CHUNK_BYTES);
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, main_copy, cudaMemcpyDeviceToHost, stream_compute));
+        if (cap_mtp) HF_CUDA_CHECK(cudaMemcpyAsync(h_kv + main_chunk_bytes_, stage + main_chunk_bytes_, MTP_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
 
         pack_exact_mask_512(chunk_exact_blk_mask_512, &kv_slot_exact_mask_[static_cast<size_t>(kv_slot) * 8]);
         kv_slot_has_exact_mask_[kv_slot] = (chunk_exact_blk_mask_512 != nullptr) ? 1 : 0;
@@ -1494,6 +1513,7 @@ void PrefixRingCache::capture_boundary(
     HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_gdn_conv, state.gdn_conv[state.committed],  STATE_GDN_CONV_BYTES, cudaMemcpyDeviceToHost, stream_compute));
     HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_ple_conv, state.ple_conv[state.committed],  STATE_PLE_CONV_BYTES, cudaMemcpyDeviceToHost, stream_compute));
     HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_idx_raw,  kv.idx_raw,                       STATE_IDX_RAW_BYTES,  cudaMemcpyDeviceToHost, stream_compute));
+    if (!cap_mtp) std::memset(h_st + off_mtp_idx_raw, 0, STATE_MTP_IDX_RAW_BYTES + STATE_PREV_STREAMS_BYTES);
     if (cap_mtp) {
         HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_mtp_idx_raw,  mtp_kv_->idx_raw, STATE_MTP_IDX_RAW_BYTES,  cudaMemcpyDeviceToHost, stream_compute));
         HF_CUDA_CHECK(cudaMemcpyAsync(h_st + off_prev_streams, d_prev_streams_,  STATE_PREV_STREAMS_BYTES, cudaMemcpyDeviceToHost, stream_compute));
@@ -1542,6 +1562,7 @@ void PrefixRingCache::capture_kv_only_boundary(
     }
 
     const int kv_slot = alloc_kv_slot_locked();
+    if (kv_slot < 0) return;
     const uint64_t kv_gen = ++gen_counter_;
     kv_slot_gen_[kv_slot] = kv_gen;
     kv_slot_owner_[kv_slot] = boundary_hash;
@@ -1550,18 +1571,23 @@ void PrefixRingCache::capture_kv_only_boundary(
     kv_slot_pinned_[kv_slot] = 0;
 
     ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
-    uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
-    const bool cap_mtp = (mtp_kv_ != nullptr && mtp_kv_->max_tokens > 0 && d_prev_streams_ != nullptr &&
+    uint8_t* stage = static_cast<uint8_t*>(sb.alloc(kv_slot_bytes_, 256));
+    const bool cap_mtp = (mtp_enabled_ && mtp_kv_ != nullptr && mtp_kv_->max_tokens > 0 && d_prev_streams_ != nullptr &&
                           prefix_len <= mtp_kv_->max_tokens && mtp_kv_->seq_len == prefix_len - 1);
     kv_chunk_pack(kv, prefix_len - BLOCK_TOKENS, stage, stream_compute, tier2_kv_);
     if (cap_mtp) {
+        if (prefix_len == BLOCK_TOKENS) HF_CUDA_CHECK(cudaMemsetAsync(stage + main_chunk_bytes_, 0, MTP_CHUNK_BYTES, stream_compute));
         prefix_pack_mtp_chunk_kernel<<<64, 256, 0, stream_compute>>>(
             mtp_kv_->k_int8, mtp_kv_->v_int8, mtp_kv_->k_scale, mtp_kv_->v_scale, mtp_kv_->idx_pool,
-            stage + MAIN_KV_CHUNK_BYTES, prefix_len - BLOCK_TOKENS);
+            stage + main_chunk_bytes_, prefix_len - BLOCK_TOKENS);
     }
 
-    uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * KV_CHUNK_BYTES;
-    HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
+    uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * kv_slot_bytes_;
+    const size_t main_copy = (kvarn_tile_bytes_ > 0 && prefix_len > BLOCK_TOKENS) ? main_chunk_bytes_ - KVARN_SINK_BYTES : main_chunk_bytes_;
+    if (main_copy < main_chunk_bytes_) std::memset(h_kv + main_copy, 0, main_chunk_bytes_ - main_copy);
+    if (mtp_enabled_ && !cap_mtp) std::memset(h_kv + main_chunk_bytes_, 0, MTP_CHUNK_BYTES);
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, main_copy, cudaMemcpyDeviceToHost, stream_compute));
+    if (cap_mtp) HF_CUDA_CHECK(cudaMemcpyAsync(h_kv + main_chunk_bytes_, stage + main_chunk_bytes_, MTP_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute));
 
     pack_exact_mask_512(chunk_exact_blk_mask_512, &kv_slot_exact_mask_[static_cast<size_t>(kv_slot) * 8]);

@@ -24,8 +24,12 @@ struct Exl3Linear {
 
 struct GatedResidualWeights {
     const half* hc_norm_plus1 = nullptr; // [4 * 2048] fp16 pre-added (raw + 1.0)
-    const half* down = nullptr;          // [256, 8192] fp16
-    const half* up = nullptr;            // [8192, 256] fp16
+    const half* down = nullptr;          // [256, 8192] fp16 (nullable when INT8 quantized)
+    const half* up = nullptr;            // [8192, 256] fp16 (nullable when INT8 quantized)
+    const int8_t* down_i8 = nullptr;     // [256, 8192] symmetric per-row INT8
+    const float* down_scale = nullptr;   // [256] fp32 per-row scale (amax / 127)
+    const int8_t* up_i8 = nullptr;       // [8192, 256] symmetric per-row INT8
+    const float* up_scale = nullptr;     // [8192] fp32 per-row scale (amax / 127)
     const half* inject = nullptr;        // [4, 8192] fp16 (nullptr for final hyper_connection_mixer)
     bool has_inject = true;
 };
@@ -118,6 +122,8 @@ struct MTPWeights {
     const float* pre_fc_norm_embed_p1 = nullptr;  // [2048] fp32 (+1.0)
     Exl3Linear fc_hidden;                         // 2048 -> 2048 (4 bpw)
     Exl3Linear fc_embedding;                      // 2048 -> 2048 (4 bpw)
+    const half* fc_hidden_f16 = nullptr;
+    const half* fc_embedding_f16 = nullptr;
     LayerWeights layer0;                          // QSA + MoE (4 bpw)
     GatedResidualWeights final_mixer;
 };

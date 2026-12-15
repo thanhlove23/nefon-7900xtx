@@ -56,18 +56,24 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     } else if (opt.prefill_profile == "lossless") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
+#if !defined(NEFON_USE_HIP)
         setenv("HF_MOE_TILE_M", "32", 1);
+#endif
         setenv("HF_MOE_FUSED_GATHER", "1", 1);
     } else if (opt.prefill_profile == "photon-dsa") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
+#if !defined(NEFON_USE_HIP)
         setenv("HF_MOE_TILE_M", "32", 1);
+#endif
         setenv("HF_MOE_FUSED_GATHER", "1", 1);
         setenv("HF_PHOTON_DSA", "1", 1);
     } else if (opt.prefill_profile == "photon-dsa-fast") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
+#if !defined(NEFON_USE_HIP)
         setenv("HF_MOE_TILE_M", "32", 1);
+#endif
         setenv("HF_MOE_FUSED_GATHER", "1", 1);
         setenv("HF_PHOTON_DSA", "1", 1);
         setenv("HF_PHOTON_DSA_MIN_TAIL", "12288", 1);
@@ -101,6 +107,7 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
 
 inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
     ServeCliOptions opt;
+    opt.ecfg.vram_arena_mib = 0;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -223,7 +230,17 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--no-photon-v4-mask") opt.photon_v4_mask = 0;
         else if (a == "--photon-dsa-debug") opt.photon_dsa_debug = 1;
         else if (a == "--vram-kv-cap") opt.ecfg.vram_kv_cap_override = std::stoi(next());
-        else if (a == "--vram-arena-mib") { opt.ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next())); }
+        else if (a == "--vram-arena-mib") {
+            const std::string value = next();
+            if (value == "auto") opt.ecfg.vram_arena_mib = 0;
+            else {
+                if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+                    throw std::invalid_argument("--vram-arena-mib requires auto or a nonnegative integer");
+                const auto mib = std::stoull(value);
+                if (mib > (SIZE_MAX >> 20)) throw std::out_of_range("--vram-arena-mib too large");
+                opt.ecfg.vram_arena_mib = static_cast<size_t>(mib);
+            }
+        }
         else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());
         else if (a == "--default-max-tokens") {
             int dmt = std::stoi(next());
@@ -271,6 +288,11 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--web-search") opt.scfg.web_search_enabled = true;
         else if (a == "--no-web-search") opt.scfg.web_search_enabled = false;
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
+        else if (a == "--max-batch") {
+            int mb = std::stoi(next());
+            if (mb < 1 || mb > 8) throw std::invalid_argument("--max-batch must be in [1, 8]");
+            opt.ecfg.max_batch_slots = mb;
+        }
         else if (a == "--kv-cache") {
             std::string v = next();
             if (v != "int8" && v != "kvarn-k4v2" && v != "kvarn_k4v2_g128" && v != "k4v2" &&
@@ -287,6 +309,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.unknown_flags.push_back(a);
         }
     }
+    opt.ecfg.arena_context_tokens = opt.scfg.max_context_override;
     opt.scfg.photon_threshold = opt.ecfg.photon_threshold;
     if (opt.scfg.vision_min_pixels > opt.scfg.vision_max_pixels)
         throw std::invalid_argument("--vision-min-pixels must not exceed --vision-max-pixels");
@@ -297,7 +320,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
 
 inline void print_serve_usage() {
     std::printf("Usage: nefon-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
-                "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
+                "[--model-id <name>] [--device 0] [--vram-arena-mib <auto|MiB>] "
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] [--ple-dir <dir>] [--tier2-kv] [--tier2-kv-gib 4] [--mtp] [--no-ngram-draft] "
                 "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--photon <path.hfp>] "
@@ -308,7 +331,7 @@ inline void print_serve_usage() {
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
-                "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] "
+                "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"

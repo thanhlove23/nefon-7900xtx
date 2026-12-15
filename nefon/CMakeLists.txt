@@ -1,16 +1,17 @@
 cmake_minimum_required(VERSION 3.24)
 option(NEFON_USE_HIP "Build Nefon with AMD ROCm/HIP backend instead of CUDA" OFF)
+option(NEFON_MCG "Build for EXL3 MCG codebook models" OFF)
 
 if(NEFON_USE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES "gfx1150" CACHE STRING "AMD HIP target architectures")
     endif()
-    project(nefon VERSION 0.4.5 LANGUAGES C CXX HIP)
+    project(nefon VERSION 0.4.7 LANGUAGES C CXX HIP)
 else()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 86)
     endif()
-    project(nefon VERSION 0.4.5 LANGUAGES C CXX CUDA)
+    project(nefon VERSION 0.4.7 LANGUAGES C CXX CUDA)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -104,6 +105,9 @@ endif()
 
 add_library(nefon_core STATIC ${NEFON_CORE_SOURCES})
 target_compile_definitions(nefon_core PUBLIC NEFON_VERSION="${PROJECT_VERSION}")
+if(NEFON_MCG)
+    target_compile_definitions(nefon_core PUBLIC NEFON_MCG=1)
+endif()
 if(LIBCURL_FOUND)
     target_compile_definitions(nefon_core PUBLIC NEFON_HAS_CURL=1)
     target_include_directories(nefon_core PUBLIC ${LIBCURL_INCLUDE_DIRS})
@@ -161,8 +165,23 @@ if(BUILD_TESTING)
     if(NEFON_USE_HIP)
         set_source_files_properties(
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
+            tests/test_mtp_transitions.cu
             PROPERTIES LANGUAGE HIP)
     endif()
+    add_executable(test_arena_sizing tests/test_arena_sizing.cpp)
+    target_include_directories(test_arena_sizing PRIVATE include)
+    add_test(NAME arena_sizing COMMAND test_arena_sizing)
+    if(NEFON_MCG AND NEFON_USE_HIP)
+        set_source_files_properties(tests/test_mcg_codebook.cu PROPERTIES LANGUAGE HIP)
+        add_executable(test_mcg_codebook tests/test_mcg_codebook.cu)
+        target_include_directories(test_mcg_codebook PRIVATE csrc)
+        target_link_libraries(test_mcg_codebook PRIVATE nefon_core)
+        add_test(NAME mcg_codebook COMMAND test_mcg_codebook)
+    endif()
+    add_executable(test_mixed_widths tests/test_mixed_widths.cpp)
+    target_include_directories(test_mixed_widths PRIVATE include)
+    add_test(NAME mixed_widths COMMAND test_mixed_widths)
+
     # Streaming UTF-8 decoder (CPU).
     add_executable(test_utf8_stream tests/test_utf8_stream.cpp)
     target_link_libraries(test_utf8_stream PRIVATE nefon_core)
@@ -232,7 +251,7 @@ if(BUILD_TESTING)
     add_executable(test_kvarn_kv tests/test_kvarn_kv.cu)
     target_link_libraries(test_kvarn_kv PRIVATE nefon_core)
     add_test(NAME kvarn_kv COMMAND test_kvarn_kv)
-
+    set_tests_properties(kvarn_kv PROPERTIES LABELS "gpu")
     if(NEFON_USE_HIP AND CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1100")
         set_source_files_properties(tests/test_qsa_kvarn_four.cu PROPERTIES LANGUAGE HIP)
         add_executable(test_qsa_kvarn_four tests/test_qsa_kvarn_four.cu)
@@ -240,7 +259,6 @@ if(BUILD_TESTING)
         add_test(NAME qsa_kvarn_four COMMAND test_qsa_kvarn_four)
         set_tests_properties(qsa_kvarn_four PROPERTIES LABELS gpu)
     endif()
-    set_tests_properties(kvarn_kv PROPERTIES LABELS "gpu")
     # A test may only use API that this checkout has. The flags are detected from the
     # headers so the same test files build before and after the change that added
     # the API; checks for a missing feature report SKIP instead of failing.
@@ -251,6 +269,10 @@ if(BUILD_TESTING)
     if(_nefon_prefix_ring_cuh MATCHES "LeafInfo")
         target_compile_definitions(test_prefix_ring_cache PRIVATE NEFON_HAS_LEAF_INFO=1)
     endif()
+
+    # Model-backed MTP regression: invoke manually with MODEL_DIR [PHOTON_ADAPTER].
+    add_executable(test_mtp_transitions tests/test_mtp_transitions.cu)
+    target_link_libraries(test_mtp_transitions PRIVATE nefon_core)
 
     add_executable(test_photon_prefix_capture tests/test_photon_prefix_capture.cu)
     target_link_libraries(test_photon_prefix_capture PRIVATE nefon_core)

@@ -41,6 +41,7 @@ public:
         uint64_t last_epoch = 0;
         uint64_t file_bytes = 0;
         bool     has_exact_mask = false;
+        bool     has_mtp_kv = false;
     };
 
     struct StateDiskMeta {
@@ -52,6 +53,7 @@ public:
         int      tiles[MAX_HDR_TILES] = {};
         int64_t  ple_last_ids[2] = {248044, 248044};
         bool     kv_has_exact_mask = false;
+        bool     has_mtp_kv = false;
         uint64_t last_epoch = 0;
         uint64_t file_bytes = 0;
     };

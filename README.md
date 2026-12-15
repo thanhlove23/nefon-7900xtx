@@ -1,65 +1,73 @@
-# Nefon — RX 7900 XTX / MACaQ-R-EXL3 (`v0.4.5-macaq`)
+# Nefon — RX 7900 XTX (`v0.4.7-macaq`)
 
 **Language**: **English** | [한국어](README.ko.md)
 
-This fork of [catonooka/nefon](https://github.com/catonooka/nefon) targets AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB) and supports [Qwen4-35B-A3B-MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3). See the [v0.4.5-macaq release](https://github.com/thanhlove23/nefon-7900xtx/releases/tag/v0.4.5-macaq) and [changelog](https://github.com/thanhlove23/nefon-7900xtx/compare/v0.4.1-macaq...v0.4.5-macaq).
+This fork of [catonooka/nefon](https://github.com/catonooka/nefon) targets AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB). It supports [MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3) and [Mia AI (Mia-AiLab) EXL3 24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB). The models use different codebooks and need separate builds.
 
 ## Highlights
 
-- KVarN K4V4 and K4V2 KV caches, with optimized K4V2 and K4V4 prefill and decode on gfx1100 and reproducible quantization.
-- MTP speculative decoding and prefix cache restoration, including the existing INT8 Tier 2 path.
-- OpenAI chat completions and Anthropic Messages APIs with streaming, tool calls, controlled parallel calls, unique response IDs and safe status reporting during generation.
-- Inkling-2-Mini code and build targets have been removed.
+- Mia MCG codebook support alongside the MACaQ mul1 build.
+- KVarN K4V4 and K4V2 caches, MTP speculative decoding, and prefix cache restoration on gfx1100.
+- Automatic VRAM arena sizing, OpenAI chat completions and Anthropic Messages APIs.
+- Korean MTP draft candidate tuning and a larger 8 GiB prefix-ring KV slot count.
 
 ## Quickstart
 
-Install CMake 3.24 or newer, a C++20 compiler with OpenMP, PCRE2 development headers and library, ROCm HIP and hipBLAS, and the `hf` CLI. Download the model and build from the repository root. The recommended K4V2 configuration uses no Tier 2 flags.
+Install CMake 3.24 or newer, a C++20 compiler with OpenMP, PCRE2 development headers and library, ROCm HIP and hipBLAS, and the `hf` CLI. Run one of the following from the repository root. Set `MODEL_DIR` to your preferred model location before running the block. Use a fresh shell or reset `MODEL_DIR` when switching models.
+
+| Model | Recommended KV cache | Flag |
+|---|---|---|
+| Mia AI (Mia-AiLab) | INT8 or K4V4 | `--kv-cache int8` or `--kv-cache kvarn-k4v4` |
+| MACaQ | K4V4 or K4V2 | `--kv-cache kvarn-k4v4` or `--kv-cache kvarn-k4v2` |
+
+Actual context capacity depends on available VRAM.
+
+### Mia
+
+The Mia repository lacks `tiktoken.model`; the second download supplies the file verified against Qwen4 BF16 (SHA-256: `0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315`). The BF16 ngram requires approximately 38 GiB of host RAM when loaded; `--mmap-ngram` can reduce resident memory pressure.
+
+```bash
+MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-EXL3-24GB}"
+hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB --local-dir "$MODEL_DIR"
+hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 tiktoken.model --local-dir "$MODEL_DIR"
+cmake -S nefon -B nefon/build-mia \
+  -DNEFON_USE_HIP=ON -DNEFON_MCG=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_BUILD_TYPE=Release
+cmake --build nefon/build-mia --target nefon-serve -j"$(nproc)"
+export HF_HC_FP16=1 HF_HIP_DUAL_STREAM_MOE=1 NEFON_MTP_KO_MAX_BLKS=448
+export NEFON_MTP_SHORTLIST="${NEFON_MTP_SHORTLIST:-auto}"
+unset NEFON_KV_CACHE
+./nefon/build-mia/nefon-serve \
+  --model "$MODEL_DIR" --model-id qwen4-35b-a3b-exl3-24gb \
+  --host 127.0.0.1 --port 8080 --max-batch 1 \
+  --vram-kv-cap 262144 --max-context 262144 \
+  --mtp --draft-k 3 --prefix-ring-gib 8 --prefill-chunk 2048 \
+  --kv-cache kvarn-k4v4
+```
+
+### MACaQ
 
 ```bash
 MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-MACaQ-R-EXL3}"
-ADAPTER_DIR="${ADAPTER_DIR:-./models/nefon-adapters}"
 hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 --local-dir "$MODEL_DIR"
-hf download catonooka/Qwen4-35B-A3B-Heretic-EXL3-4bpw-HyperFold \
-  --include photon_qwen4_adapter_v3.hfp --local-dir "$ADAPTER_DIR"
-
 cmake -S nefon -B nefon/build \
-  -DNEFON_USE_HIP=ON \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1100 \
-  -DCMAKE_BUILD_TYPE=Release
-cmake --build nefon/build --target nefon-serve -j$(nproc)
-
+  -DNEFON_USE_HIP=ON -DNEFON_MCG=OFF \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_BUILD_TYPE=Release
+cmake --build nefon/build --target nefon-serve -j"$(nproc)"
+export HF_HC_FP16=1 HF_HIP_DUAL_STREAM_MOE=1 NEFON_MTP_KO_MAX_BLKS=448
 export NEFON_MTP_SHORTLIST="${NEFON_MTP_SHORTLIST:-auto}"
 unset NEFON_KV_CACHE
 ./nefon/build/nefon-serve \
-  --model "$MODEL_DIR" \
-  --model-id qwen4-35b-a3b-macaq-r-exl3 \
-  --host 127.0.0.1 \
-  --port 8080 \
-  --vram-arena-mib 23329 \
-  --vram-kv-cap 262144 \
-  --max-context 262144 \
-  --mtp \
-  --draft-k 3 \
-  --photon "$ADAPTER_DIR/photon_qwen4_adapter_v3.hfp" \
-  --photon-threshold 65536 \
-  --photon-front-exact 32768 \
-  --prefix-ring-gib 8 \
-  --prefill-chunk 2048 \
+  --model "$MODEL_DIR" --model-id qwen4-35b-a3b-macaq-r-exl3 \
+  --host 127.0.0.1 --port 8080 --max-batch 1 \
+  --vram-kv-cap 262144 --max-context 262144 \
+  --mtp --draft-k 3 --prefix-ring-gib 8 --prefill-chunk 2048 \
   --kv-cache kvarn-k4v2
 ```
 
-The executable defaults to INT8 if no KV mode is selected. This example explicitly selects K4V2, the recommended mode, and unsets `NEFON_KV_CACHE` so an inherited environment value cannot override the choice. For K4V4 (`--kv-cache kvarn-k4v4`) or INT8 (`--kv-cache int8`), set `--vram-kv-cap 0 --max-context 0` so both caps auto-fit to available memory. K4V2 and K4V4 are lossy, so evaluate quality for your workload. Add `--mmap-ngram` when host memory is constrained.
+Each example uses an automatically sized VRAM arena, an 8 GiB host prefix ring and MTP draft 3. The 262,144-token values are upper bounds, not guaranteed capacity: available VRAM and other allocations determine the actual capacity. Reduce the prefix ring if host memory is limited. K4V4 and K4V2 are lossy; evaluate quality for your workload. `NEFON_KV_CACHE` is unset so an inherited value cannot override the selected mode.
 
-The example uses the optional PHOTON v3 adapter. To run without it, omit the adapter download and all three `--photon` options. See [nefon/README.md](nefon/README.md) for adapter details. The arena and prefix ring require available GPU and host memory. Reduce them if your system cannot reserve the requested capacity.
-
-Check the server and cache after launch.
-
-```bash
-curl -s http://127.0.0.1:8080/health
-curl -s http://127.0.0.1:8080/api/stats
-```
-
-The APIs are available at `/v1/chat/completions` and `/v1/messages`. Status and cache fields report the current runtime, whose capacity depends on available memory and configuration.
+Check `http://127.0.0.1:8080/health` and `/api/stats` after launch. The APIs are available at `/v1/chat/completions` and `/v1/messages`. See [nefon/README.md](nefon/README.md) for engine details.
 
 ## v0.4.5 measurements
 
@@ -67,7 +75,7 @@ Measured on one RX 7900 XTX with Qwen4-35B-A3B-MACaQ-R-EXL3, MTP `--draft-k 3`, 
 
 | KV cache | Prefill (tok/s) | Decode (tok/s) | Raw GPU KV capacity (tokens) |
 |---|---:|---:|---:|
-| **K4V2** · recommended | **3,794** | **264.2** | 280,576 |
+| **K4V2** | **3,794** | **264.2** | 280,576 |
 | K4V4 | 3,757 | 262.8 | 221,952 |
 | INT8 | 3,778 | 259.9 | 118,784 |
 
@@ -247,7 +255,7 @@ n-gram hybrid as **static + hyb8 on prose** (+5-8%), EXL3 5.0bpw-h8 drafter quan
 
 ```
 hyperfold/  Standalone C++20/CUDA server (hyperfold-serve) for Qwen4-35B-A3B EXL3 4.0bpw
-            (OpenAI + Anthropic Messages APIs; see hyperfold/README.md)
+            (OpenAI + Anthropic Messages APIs; see nefon/README.md)
 engine/     exllamav3 v1.6.6 campaign diff (one patch) + dspine.py / tree_engine.py
 benches/    every harness that produced a reported number, + raw result JSONs
 serve/      serve_prose.py - OpenAI-compatible server (stdlib only, no deps)
@@ -301,7 +309,7 @@ the copies in `benches/results/`.
 - **Qwen Team (Alibaba Cloud)** - Qwen3.8-27B and Qwen4-35B-A3B model architectures.
 - **Tencent's DSpine & [AngelSlim](https://github.com/Tencent/AngelSlim) teams** - the DSpine drafter architecture ([paper (arXiv 2609.36173)](https://arxiv.org/abs/2609.36173), [GitHub](https://github.com/Tencent/DSpine), [HF drafter](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16)) and AngelSpec / DFly speculative decoding lineage.
 - **[z-lab](https://github.com/z-lab/dflash)** - DFlash / DFlash2, used as the comparison lane and block-diffusion drafter inspiration.
-- **Fujitsu / PHOTON authors** (Ichikawa et al.), **Flash Linear Attention** ([fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention)), **Leviathan et al.** ([arXiv:2211.17192](https://arxiv.org/abs/2211.17192)), **Xiao et al.** (StreamingLLM, [arXiv:2309.17453](https://arxiv.org/abs/2309.17453)), **Fu et al.** (LazyLLM, [arXiv:2407.14057](https://arxiv.org/abs/2407.14057)), and third-party libraries ([cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), [PCRE2](https://github.com/PCRE2Project/pcre2)) — see [hyperfold/README.md#credits--acknowledgments](hyperfold/README.md#credits--acknowledgments) for full attribution.
+- **Fujitsu / PHOTON authors** (Ichikawa et al.), **Flash Linear Attention** ([fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention)), **Leviathan et al.** ([arXiv:2211.17192](https://arxiv.org/abs/2211.17192)), **Xiao et al.** (StreamingLLM, [arXiv:2309.17453](https://arxiv.org/abs/2309.17453)), **Fu et al.** (LazyLLM, [arXiv:2407.14057](https://arxiv.org/abs/2407.14057)), and third-party libraries ([cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), [PCRE2](https://github.com/PCRE2Project/pcre2)) — see [nefon/README.md#credits--acknowledgments](nefon/README.md#credits--acknowledgments) for full attribution.
 - Target EXL3 quants published at
   [catonooka/Qwen3.8-27B-EXL3-4.0bpw-h8](https://huggingface.co/catonooka/Qwen3.8-27B-EXL3-4.0bpw-h8) and
   [catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw).

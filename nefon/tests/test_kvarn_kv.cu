@@ -348,8 +348,9 @@ bool test_qwen4_prefix_ring_kvarn_roundtrip(KVarNMode mode) {
     HF_CUDA_CHECK(cudaMalloc(&kv.v_kvarn_sink, sink_bytes));
     HF_CUDA_CHECK(cudaMalloc(&kv.idx_pool, idx_bytes));
     uint8_t *d_stage0 = nullptr, *d_stage1 = nullptr;
-    HF_CUDA_CHECK(cudaMalloc(&d_stage0, PrefixRingCache::KV_CHUNK_BYTES));
-    HF_CUDA_CHECK(cudaMalloc(&d_stage1, PrefixRingCache::KV_CHUNK_BYTES));
+    const size_t packed_bytes = 320ULL * L.tile_bytes + PrefixRingCache::KV_CHUNK_IDX_BYTES + 2 * sink_bytes;
+    HF_CUDA_CHECK(cudaMalloc(&d_stage0, packed_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&d_stage1, packed_bytes));
 
     std::vector<uint8_t> h_tiles(tiles_bytes), h_sink_k(sink_bytes), h_sink_v(sink_bytes), h_idx(idx_bytes);
     for (size_t i = 0; i < tiles_bytes; ++i) h_tiles[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFF);

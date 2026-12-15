@@ -29,6 +29,20 @@ static constexpr float    WHT128_RSCALE    = 0.08838834764831845f; // 2^(-7/2) =
 
 // Decode two 16-bit trellis states using EXL3 mul1 codebook -> half2 (bit-exact with ExLlamaV3).
 __device__ __forceinline__ half2 decode_mul1_2(uint32_t w0, uint32_t w1) {
+#if defined(NEFON_MCG)
+    uint32_t x0 = (w0 & 0xFFFFu) * 0xCBAC1FEDu;
+    uint32_t x1 = (w1 & 0xFFFFu) * 0xCBAC1FEDu;
+    x0 = (x0 & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    x1 = (x1 & 0x8FFF8FFFu) ^ 0x3B603B60u;
+#if defined(__gfx1100__)
+    uint32_t lo = __builtin_amdgcn_perm(x1, x0, 0x05040100u);
+    uint32_t hi = __builtin_amdgcn_perm(x1, x0, 0x07060302u);
+#else
+    uint32_t lo = __byte_perm(x0, x1, 0x5410u);
+    uint32_t hi = __byte_perm(x0, x1, 0x7632u);
+#endif
+    return __hadd2(*reinterpret_cast<const half2*>(&lo), *reinterpret_cast<const half2*>(&hi));
+#else
     uint32_t x0 = (w0 & 0xFFFFu) * EXL3_MUL1_CONST;
     uint32_t x1 = (w1 & 0xFFFFu) * EXL3_MUL1_CONST;
     uint32_t sum0 = __dp4a(x0, 0x01010101u, EXL3_MUL1_ACC);
@@ -39,6 +53,7 @@ __device__ __forceinline__ half2 decode_mul1_2(uint32_t w0, uint32_t w1) {
     return __hfma2(*reinterpret_cast<const half2*>(&h01),
                    *reinterpret_cast<const half2*>(&ki),
                    *reinterpret_cast<const half2*>(&kb));
+#endif
 }
 
 // Single-value EXL3 mul1 decode (used by PLE tail-biting ring dequant).
@@ -468,6 +483,27 @@ __device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv_lds(
     return res;
 }
 
+// Ping-pong variant of mma_a_to_wmma_hv_lds: caller alternates between two disjoint s_w[2][16][12]
+// slots per iteration so the trailing waitcnt/barrier is eliminated (1 stall instead of 2).
+__device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv_lds_pp(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int lane, uint32_t (*s_w)[12]
+) {
+    const int wr  = lane >> 2;
+    const int wc  = lane & 3;
+    const int l16 = lane & 15;
+    const int hi  = lane >> 4;
+    s_w[wr][wc]         = a0;
+    s_w[wr + 8][wc]     = a1;
+    s_w[wr][wc + 4]     = a2;
+    s_w[wr + 8][wc + 4] = a3;
+#if defined(NEFON_HIP_WMMA_GFX11)
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+    __syncthreads();
+#endif
+    return ld_wmma_hv(&s_w[l16][0], hi);
+}
+
 // Convert Ampere m16n8k16 Operand-B registers (b0,b1 holding 8 rows x 16 cols across the warp)
 // into native 16x16x16 WMMA operand layout (rows 0..7 valid, rows 8..15 zero-padded).
 __device__ __forceinline__ wmma_hv_t mma_b8_to_wmma_hv(uint32_t b0, uint32_t b1, int lane) {
@@ -730,6 +766,46 @@ __device__ __forceinline__ void dq8_exl3_8bit_vara_mma_a(
     a3 = *reinterpret_cast<const uint32_t*>(&f11);
 }
 
+#if defined(NEFON_MCG)
+__device__ __forceinline__ void dq8_exl3_3bit_vara_mma_a(
+    const uint32_t* __restrict__ tile_ptr,
+    int lane_id,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    const int b_hi = 24 * lane_id + 24 + 768;
+    const int w_hi = (b_hi - 1) >> 5;
+    const int idx2 = w_hi % 24;
+    const int idx1 = (idx2 + 23) % 24;
+    const int idx0 = (idx2 + 22) % 24;
+    const uint32_t s2 = static_cast<uint32_t>((w_hi + 1) * 32 - b_hi);
+    uint32_t u0 = __ldg(tile_ptr + idx0);
+    uint32_t u1 = __ldg(tile_ptr + idx1);
+    uint32_t u2 = __ldg(tile_ptr + idx2);
+    uint32_t lo  = __funnelshift_r(u2, u1, s2);
+    uint32_t mid = __funnelshift_r(u1, u0, s2);
+
+    uint32_t w7 = lo & 0xFFFFu;
+    uint32_t w6 = (lo >> 3) & 0xFFFFu;
+    uint32_t w5 = (lo >> 6) & 0xFFFFu;
+    uint32_t w4 = (lo >> 9) & 0xFFFFu;
+    uint32_t w3 = (lo >> 12) & 0xFFFFu;
+    uint32_t w2 = (lo >> 15) & 0xFFFFu;
+    uint32_t w1 = __funnelshift_r(lo, mid, 18u) & 0xFFFFu;
+    uint32_t w0 = __funnelshift_r(lo, mid, 21u) & 0xFFFFu;
+
+    half2 f00 = decode_mul1_2(w0, w1);
+    half2 f01 = decode_mul1_2(w2, w3);
+    half2 f10 = decode_mul1_2(w4, w5);
+    half2 f11 = decode_mul1_2(w6, w7);
+
+    a0 = *reinterpret_cast<const uint32_t*>(&f00);
+    a1 = *reinterpret_cast<const uint32_t*>(&f10);
+    a2 = *reinterpret_cast<const uint32_t*>(&f01);
+    a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
+#endif
+
 template <int BITS>
 __device__ __forceinline__ void dq8_mul1_bits_mma_a(
     const uint32_t* __restrict__ tile_ptr,
@@ -738,6 +814,11 @@ __device__ __forceinline__ void dq8_mul1_bits_mma_a(
     const Dq6LaneMeta& m6,
     uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
 ) {
+#if defined(NEFON_MCG)
+    if constexpr (BITS == 3) {
+        dq8_exl3_3bit_vara_mma_a(tile_ptr, lane_id, a0, a1, a2, a3);
+    } else
+#endif
     if constexpr (BITS == 4) {
         dq8_mul1_4bit_reg_mma_a(__ldg(tile_ptr + lane_id), lane_id, a0, a1, a2, a3);
     } else if constexpr (BITS == 5) {

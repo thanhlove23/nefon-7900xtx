@@ -124,6 +124,135 @@ void mtp_combine_streams_kernel(
     streams_out[idx] = h_f32[idx] + e_f32[m * D + d];
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+using mtp_half2_t = _Float16 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ float mtp_fdot2_u32(uint32_t a_u32, uint32_t b_u32, float acc) {
+    mtp_half2_t a = *reinterpret_cast<const mtp_half2_t*>(&a_u32);
+    mtp_half2_t b = *reinterpret_cast<const mtp_half2_t*>(&b_u32);
+    return __builtin_amdgcn_fdot2(a, b, acc, false);
+}
+#else
+__device__ __forceinline__ float mtp_fdot2_u32(uint32_t a_u32, uint32_t b_u32, float acc) {
+    half2 a = *reinterpret_cast<const half2*>(&a_u32);
+    half2 b = *reinterpret_cast<const half2*>(&b_u32);
+    float2 af = __half22float2(a);
+    float2 bf = __half22float2(b);
+    return fmaf(af.x, bf.x, fmaf(af.y, bf.y, acc));
+}
+#endif
+
+// Fused custom FP16 GEMV + stream combine for MTP FC (eliminates 2 hipBLAS calls + combine kernel!):
+//   streams_out[s, d] = dot(norm_h[s, :], fc_hidden_f16[d, :]) + dot(norm_e[:], fc_embedding_f16[d, :])
+// 128 threads/CTA (4 warps), 1 warp per output row d, grid = D / 4 = 512 CTAs.
+__global__ __launch_bounds__(128)
+void mtp_fc_combine_f16_fdot2_kernel(
+    const half* __restrict__ norm_h,         // [4, 2048] FP16
+    const half* __restrict__ norm_e,         // [2048] FP16
+    const half* __restrict__ fc_hidden_f16,  // [2048, 2048] row-major FP16
+    const half* __restrict__ fc_embed_f16,   // [2048, 2048] row-major FP16
+    float* __restrict__ streams_out          // [4, 2048] FP32
+) {
+    constexpr int D = ModelConfig::HIDDEN_SIZE; // 2048
+    constexpr int D_U4 = D / 8;                 // 256 uint4s per row
+    __shared__ uint4 s_h[4][D_U4];              // 16 KB
+    __shared__ uint4 s_e[D_U4];                 // 4 KB
+
+    const int tid = threadIdx.x;                // 0..127
+    const uint4* g_h = reinterpret_cast<const uint4*>(norm_h);
+    const uint4* g_e = reinterpret_cast<const uint4*>(norm_e);
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        s_h[s][tid]       = g_h[s * D_U4 + tid];
+        s_h[s][tid + 128] = g_h[s * D_U4 + tid + 128];
+    }
+    s_e[tid]       = g_e[tid];
+    s_e[tid + 128] = g_e[tid + 128];
+    __syncthreads();
+
+    const int warp = tid >> 5;   // 0..3
+    const int lane = tid & 31;   // 0..31
+    const int d = blockIdx.x * 4 + warp;
+    if (d >= D) return;
+
+    const uint4* wh_row = reinterpret_cast<const uint4*>(fc_hidden_f16 + static_cast<size_t>(d) * D);
+    const uint4* we_row = reinterpret_cast<const uint4*>(fc_embed_f16  + static_cast<size_t>(d) * D);
+
+    float ah0 = 0.0f, ah1 = 0.0f, ah2 = 0.0f, ah3 = 0.0f, ae = 0.0f;
+    #pragma unroll 2
+    for (int i = lane; i < D_U4; i += 32) {
+        const uint4 wh = wh_row[i];
+        const uint4 we = we_row[i];
+
+        const uint4 x0 = s_h[0][i];
+        ah0 = mtp_fdot2_u32(wh.x, x0.x, ah0);
+        ah0 = mtp_fdot2_u32(wh.y, x0.y, ah0);
+        ah0 = mtp_fdot2_u32(wh.z, x0.z, ah0);
+        ah0 = mtp_fdot2_u32(wh.w, x0.w, ah0);
+
+        const uint4 x1 = s_h[1][i];
+        ah1 = mtp_fdot2_u32(wh.x, x1.x, ah1);
+        ah1 = mtp_fdot2_u32(wh.y, x1.y, ah1);
+        ah1 = mtp_fdot2_u32(wh.z, x1.z, ah1);
+        ah1 = mtp_fdot2_u32(wh.w, x1.w, ah1);
+
+        const uint4 x2 = s_h[2][i];
+        ah2 = mtp_fdot2_u32(wh.x, x2.x, ah2);
+        ah2 = mtp_fdot2_u32(wh.y, x2.y, ah2);
+        ah2 = mtp_fdot2_u32(wh.z, x2.z, ah2);
+        ah2 = mtp_fdot2_u32(wh.w, x2.w, ah2);
+
+        const uint4 x3 = s_h[3][i];
+        ah3 = mtp_fdot2_u32(wh.x, x3.x, ah3);
+        ah3 = mtp_fdot2_u32(wh.y, x3.y, ah3);
+        ah3 = mtp_fdot2_u32(wh.z, x3.z, ah3);
+        ah3 = mtp_fdot2_u32(wh.w, x3.w, ah3);
+
+        const uint4 xe = s_e[i];
+        ae = mtp_fdot2_u32(we.x, xe.x, ae);
+        ae = mtp_fdot2_u32(we.y, xe.y, ae);
+        ae = mtp_fdot2_u32(we.z, xe.z, ae);
+        ae = mtp_fdot2_u32(we.w, xe.w, ae);
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        ah0 += __shfl_down_sync(0xFFFFFFFFu, ah0, off);
+        ah1 += __shfl_down_sync(0xFFFFFFFFu, ah1, off);
+        ah2 += __shfl_down_sync(0xFFFFFFFFu, ah2, off);
+        ah3 += __shfl_down_sync(0xFFFFFFFFu, ah3, off);
+        ae  += __shfl_down_sync(0xFFFFFFFFu, ae,  off);
+    }
+
+    if (lane == 0) {
+        streams_out[0 * D + d] = ah0 + ae;
+        streams_out[1 * D + d] = ah1 + ae;
+        streams_out[2 * D + d] = ah2 + ae;
+        streams_out[3 * D + d] = ah3 + ae;
+    }
+}
+
+
+void launch_mtp_input_projections(const MTPWeights& mtp, const half* hidden, const half* embedding,
+                                  float* out_hidden, float* out_embedding, void* scratch,
+                                  int tokens, cublasHandle_t cublas, cudaStream_t stream) {
+    if (mtp.fc_hidden_f16) {
+        constexpr int D = ModelConfig::HIDDEN_SIZE;
+        const float alpha = 1.0f, beta = 0.0f;
+        if (cublasSetStream(cublas, stream) != CUBLAS_STATUS_SUCCESS ||
+            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, D, tokens * ModelConfig::HC_MULT, D,
+                         &alpha, mtp.fc_hidden_f16, CUDA_R_16F, D, hidden, CUDA_R_16F, D,
+                         &beta, out_hidden, CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS ||
+            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, D, tokens, D,
+                         &alpha, mtp.fc_embedding_f16, CUDA_R_16F, D, embedding, CUDA_R_16F, D,
+                         &beta, out_embedding, CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("MTP native input projection failed");
+    } else {
+        launch_exl3_linear(hidden, scratch, mtp.fc_hidden, out_hidden, nullptr, tokens * ModelConfig::HC_MULT, stream);
+        launch_exl3_linear(embedding, scratch, mtp.fc_embedding, out_embedding, nullptr, tokens, stream);
+    }
+}
+
 } // namespace
 
 // Allocate a compact 1-layer QSA KV cache for the temporary M2 MTP drafter (16,384 tokens = ~18 MiB)
@@ -145,7 +274,7 @@ void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_t
     mtp_kv.idx_pool       = arena.alloc_typed<half>(idx_elem, "mtp_kv_idx");
     mtp_kv.idx_raw        = arena.alloc_typed<half>(4 * 128, "mtp_kv_raw");
     mtp_kv.idx_raw_saved  = arena.alloc_typed<half>(4 * 128, "mtp_kv_raw_sav");
-    mtp_kv.idx_raw_replay = arena.alloc_typed<half>(8 * 128, "mtp_kv_raw_rep");
+    mtp_kv.idx_raw_replay = arena.alloc_typed<half>(DualSlotRecurrentState::MAX_VERIFY_TOK * 128, "mtp_kv_raw_rep");
 }
 
 // Run 1 autoregressive MTP draft step:
@@ -194,10 +323,14 @@ void launch_mtp_single_step(
     mtp_norm_embed_kernel<<<1, 256, 0, stream>>>(
         d_emb_bf16, weights.mtp.pre_fc_norm_embed_p1, d_norm_e);
 
-    launch_exl3_linear(d_norm_h, work, weights.mtp.fc_hidden,    d_fc_h, nullptr, 4, stream);
-    launch_exl3_linear(d_norm_e, work, weights.mtp.fc_embedding, d_fc_e, nullptr, 1, stream);
-    mtp_combine_streams_kernel<<<(ModelConfig::HC_FLAT_DIM + 255) / 256, 256, 0, stream>>>(
-        d_fc_h, d_fc_e, d_out_streams, 1);
+    if (weights.mtp.fc_hidden_f16) {
+        mtp_fc_combine_f16_fdot2_kernel<<<ModelConfig::HIDDEN_SIZE / 4, 128, 0, stream>>>(
+            d_norm_h, d_norm_e, weights.mtp.fc_hidden_f16, weights.mtp.fc_embedding_f16, d_out_streams);
+    } else {
+        launch_mtp_input_projections(weights.mtp, d_norm_h, d_norm_e, d_fc_h, d_fc_e, work, 1, cublas, stream);
+        mtp_combine_streams_kernel<<<(ModelConfig::HC_FLAT_DIM + 255) / 256, 256, 0, stream>>>(
+            d_fc_h, d_fc_e, d_out_streams, 1);
+    }
 
     // 3. Single Qwen4 QSA + MoE decoder block (`mtp.layers.0`)
     const auto& l0 = weights.mtp.layer0;
@@ -278,10 +411,14 @@ void launch_mtp_single_step_gpu_tok(
     mtp_norm_embed_kernel<<<1, 256, 0, stream>>>(
         d_emb_bf16, weights.mtp.pre_fc_norm_embed_p1, d_norm_e);
 
-    launch_exl3_linear(d_norm_h, work, weights.mtp.fc_hidden,    d_fc_h, nullptr, 4, stream);
-    launch_exl3_linear(d_norm_e, work, weights.mtp.fc_embedding, d_fc_e, nullptr, 1, stream);
-    mtp_combine_streams_kernel<<<(ModelConfig::HC_FLAT_DIM + 255) / 256, 256, 0, stream>>>(
-        d_fc_h, d_fc_e, d_out_streams, 1);
+    if (weights.mtp.fc_hidden_f16) {
+        mtp_fc_combine_f16_fdot2_kernel<<<ModelConfig::HIDDEN_SIZE / 4, 128, 0, stream>>>(
+            d_norm_h, d_norm_e, weights.mtp.fc_hidden_f16, weights.mtp.fc_embedding_f16, d_out_streams);
+    } else {
+        launch_mtp_input_projections(weights.mtp, d_norm_h, d_norm_e, d_fc_h, d_fc_e, work, 1, cublas, stream);
+        mtp_combine_streams_kernel<<<(ModelConfig::HC_FLAT_DIM + 255) / 256, 256, 0, stream>>>(
+            d_fc_h, d_fc_e, d_out_streams, 1);
+    }
 
     const auto& l0 = weights.mtp.layer0;
     launch_gated_residual_mix(
@@ -430,8 +567,7 @@ void launch_mtp_prefill_chunk(
         mtp_norm_embed_kernel<<<sub, 256, 0, stream>>>(
             d_emb_bf16, weights.mtp.pre_fc_norm_embed_p1, d_norm_e);
 
-        launch_exl3_linear(d_norm_h, work, weights.mtp.fc_hidden,    d_fc_h, nullptr, sub * ModelConfig::HC_MULT, stream);
-        launch_exl3_linear(d_norm_e, work, weights.mtp.fc_embedding, d_fc_e, nullptr, sub, stream);
+        launch_mtp_input_projections(weights.mtp, d_norm_h, d_norm_e, d_fc_h, d_fc_e, work, sub, cublas, stream);
         const size_t total_hd = static_cast<size_t>(sub) * ModelConfig::HC_FLAT_DIM;
         mtp_combine_streams_kernel<<<(total_hd + 255) / 256, 256, 0, stream>>>(
             d_fc_h, d_fc_e, d_streams, sub);

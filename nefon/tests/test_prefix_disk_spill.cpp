@@ -80,6 +80,7 @@ int main(int argc, char** argv) {
         km1.parent_hash = Hash128{};
         km1.prefix_tokens = 2048;
         km1.has_exact_mask = true;
+        km1.has_mtp_kv = true;
         km1.exact_mask[0] = 0xDEADBEEFCAFEBABEULL;
         km1.exact_mask[7] = 0x0123456789ABCDEFULL;
 
@@ -98,6 +99,7 @@ int main(int argc, char** argv) {
         sm2.ple_last_ids[0] = 12345;
         sm2.ple_last_ids[1] = 67890;
         sm2.kv_has_exact_mask = true;
+        sm2.has_mtp_kv = true;
 
         sp.enqueue_kv(h1, km1, kv1.data(), KV_SZ);
         sp.enqueue_kv(h2, km2, kv2.data(), KV_SZ);
@@ -108,7 +110,7 @@ int main(int argc, char** argv) {
         PrefixDiskSpill::KvDiskMeta out_km{};
         check(sp.read_kv(h1, rd_kv1.data(), KV_SZ, &out_km) && rd_kv1 == kv1,
               "immediate read_kv() is bit-exact before/during flush");
-        check(out_km.has_exact_mask && out_km.exact_mask[0] == 0xDEADBEEFCAFEBABEULL &&
+        check(out_km.has_exact_mask && out_km.has_mtp_kv && out_km.exact_mask[0] == 0xDEADBEEFCAFEBABEULL &&
                   out_km.exact_mask[7] == 0x0123456789ABCDEFULL,
               "exact_mask preserved in KvDiskMeta");
 
@@ -182,11 +184,11 @@ int main(int argc, char** argv) {
         PrefixDiskSpill::KvDiskMeta out_km{};
         PrefixDiskSpill::StateDiskMeta out_sm{};
         check(sp2.read_kv(h1, rd_kv1.data(), KV_SZ, &out_km) && rd_kv1 == mk_payload(KV_SZ, 11) &&
-                  out_km.exact_mask[0] == 0xDEADBEEFCAFEBABEULL,
+                  out_km.has_mtp_kv && out_km.exact_mask[0] == 0xDEADBEEFCAFEBABEULL,
               "restart: KV chunk + exact_mask recovered bit-exact");
         check(sp2.read_state(h2, rd_st2.data(), ST_SZ, &out_sm) && rd_st2 == mk_payload(ST_SZ, 33) &&
                   out_sm.ple_last_ids[0] == 12345 && out_sm.ple_last_ids[1] == 67890 &&
-                  out_sm.comp_start == 2048 && out_sm.comp_end == 4096 && out_sm.kv_has_exact_mask,
+                  out_sm.comp_start == 2048 && out_sm.comp_end == 4096 && out_sm.kv_has_exact_mask && out_sm.has_mtp_kv,
               "restart: state + ple_last_ids + comp range + kv_has_exact_mask recovered bit-exact");
 
         // Disk budget LRU eviction test (4 MiB budget, push 20 x 256 KiB = 5 MiB)
