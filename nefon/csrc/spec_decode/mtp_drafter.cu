@@ -2,26 +2,60 @@
 #include "arena_allocator.cuh"
 #include "host_hugepage_dma.cuh"
 #include "sampler_248k.cuh"
+#include "exl3_sm86/mcg_codebook.cuh"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <vector>
 
 namespace hf {
 
 namespace {
 
+
+inline bool mtp_can_prerotate(const MTPWeights& mtp, int tokens) {
+    // The fork's original linear dispatch switches to prefill WMMA at 32 rows,
+    // while its prerotated launcher is decode-only. Never change that algorithm here.
+    if (tokens <= 0 || tokens >= 32 / ModelConfig::HC_MULT) return false;
+    const auto valid = [](const Exl3Linear& w) {
+        return w.trellis && w.suh && w.svh &&
+               w.in_features == ModelConfig::HIDDEN_SIZE &&
+               w.out_features == ModelConfig::HIDDEN_SIZE &&
+               (w.bits == 3 || w.bits == 4 || w.bits == 5 || w.bits == 6 || w.bits == 8);
+    };
+    return mtp.loaded && !mtp.fc_hidden_f16 && !mtp.fc_embedding_f16 &&
+           valid(mtp.fc_hidden) && valid(mtp.fc_embedding);
+}
+
+inline bool mtp_fused_norm_wht_enabled(const MTPWeights& mtp, int tokens) {
+#if defined(NEFON_HIP_WMMA_GFX1100)
+    static const bool enabled = [] {
+        const char* s = std::getenv("NEFON_HIP_MTP_FUSED_NORM_WHT");
+        return s && std::atoi(s) != 0;
+    }();
+    return enabled && mtp_can_prerotate(mtp, tokens);
+#else
+    (void)mtp;
+    (void)tokens;
+    return false;
+#endif
+}
+
 // Flat RMSNorm over all HC_FLAT_DIM = 8192 elements per token with pre_fc_norm_hidden (+1.0) -> [M, 8192] FP16.
 // Qwen4ExpMTPInputLayer normalizes the flattened 4-stream stack with a single 8192-element RMS (not per-stream 2048).
+template <bool FUSED_WHT>
 __global__ __launch_bounds__(256)
 void mtp_norm_hidden_flat_kernel(
     const float* __restrict__ streams_f32, // [M, 8192]
     const float* __restrict__ norm_w_p1,   // [8192]
-    half* __restrict__ out_f16             // [M, 8192]
+    half* __restrict__ out_f16,            // [M, 8192]
+    const half* __restrict__ out_suh       // [2048] FP16 or nullptr (fused suh*WHT128)
 ) {
     constexpr int HD = ModelConfig::HC_FLAT_DIM; // 8192
+    constexpr int D  = ModelConfig::HIDDEN_SIZE; // 2048
     const int m = blockIdx.x;
     const int tid = threadIdx.x; // 0..255 -> 32 elems/thread (4 float4s x 2)
     const float* row_in = streams_f32 + static_cast<size_t>(m) * HD;
@@ -49,36 +83,71 @@ void mtp_norm_hidden_flat_kernel(
     __syncthreads();
     const float inv = s_red[0];
 
+    if constexpr (!FUSED_WHT) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int d0 = (k * 256 + tid) * 8;
+            float4 v0 = *reinterpret_cast<const float4*>(row_in + d0);
+            float4 v1 = *reinterpret_cast<const float4*>(row_in + d0 + 4);
+            float4 w0 = *reinterpret_cast<const float4*>(norm_w_p1 + d0);
+            float4 w1 = *reinterpret_cast<const float4*>(norm_w_p1 + d0 + 4);
+            half2 h0 = __floats2half2_rn(v0.x * inv * w0.x, v0.y * inv * w0.y);
+            half2 h1 = __floats2half2_rn(v0.z * inv * w0.z, v0.w * inv * w0.w);
+            half2 h2 = __floats2half2_rn(v1.x * inv * w1.x, v1.y * inv * w1.y);
+            half2 h3 = __floats2half2_rn(v1.z * inv * w1.z, v1.w * inv * w1.w);
+            uint4 ov;
+            ov.x = *reinterpret_cast<const uint32_t*>(&h0);
+            ov.y = *reinterpret_cast<const uint32_t*>(&h1);
+            ov.z = *reinterpret_cast<const uint32_t*>(&h2);
+            ov.w = *reinterpret_cast<const uint32_t*>(&h3);
+            *reinterpret_cast<uint4*>(row_out + d0) = ov;
+        }
+        return;
+    }
+
+    // Fused suh * WHT-128: same bit-exact path as norm half -> __hmul2(suh) -> wht128_warp_f32.
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int d0 = (k * 256 + tid) * 8;
-        float4 v0 = *reinterpret_cast<const float4*>(row_in + d0);
-        float4 v1 = *reinterpret_cast<const float4*>(row_in + d0 + 4);
-        float4 w0 = *reinterpret_cast<const float4*>(norm_w_p1 + d0);
-        float4 w1 = *reinterpret_cast<const float4*>(norm_w_p1 + d0 + 4);
-        half2 h0 = __floats2half2_rn(v0.x * inv * w0.x, v0.y * inv * w0.y);
-        half2 h1 = __floats2half2_rn(v0.z * inv * w0.z, v0.w * inv * w0.w);
-        half2 h2 = __floats2half2_rn(v1.x * inv * w1.x, v1.y * inv * w1.y);
-        half2 h3 = __floats2half2_rn(v1.z * inv * w1.z, v1.w * inv * w1.w);
-        uint4 ov;
-        ov.x = *reinterpret_cast<const uint32_t*>(&h0);
-        ov.y = *reinterpret_cast<const uint32_t*>(&h1);
-        ov.z = *reinterpret_cast<const uint32_t*>(&h2);
-        ov.w = *reinterpret_cast<const uint32_t*>(&h3);
-        *reinterpret_cast<uint4*>(row_out + d0) = ov;
+    for (int pass = 0; pass < 8; ++pass) {
+        const int b   = warp + pass * 8; // 0..63 = 4 rows x 16 blocks of 128
+        const int k   = b >> 4;          // 0..3
+        const int kb  = b & 15;          // 0..15
+        const int col = (kb << 7) + (lane << 2);
+        const int d0  = k * D + col;
+        float4 a = *reinterpret_cast<const float4*>(row_in + d0);
+        float4 w = *reinterpret_cast<const float4*>(norm_w_p1 + d0);
+        half2 y01 = __floats2half2_rn(a.x * inv * w.x, a.y * inv * w.y);
+        half2 y23 = __floats2half2_rn(a.z * inv * w.z, a.w * inv * w.w);
+        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(out_suh + col));
+        const half2 p01 = __hmul2(y01, *reinterpret_cast<const half2*>(&sv.x));
+        const half2 p23 = __hmul2(y23, *reinterpret_cast<const half2*>(&sv.y));
+        float v0 = __low2float(p01), v1 = __high2float(p01);
+        float v2 = __low2float(p23), v3 = __high2float(p23);
+        wht128_warp_f32(v0, v1, v2, v3, lane);
+        uint2 ov;
+        half2 o0 = __floats2half2_rn(v0, v1);
+        half2 o1 = __floats2half2_rn(v2, v3);
+        ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+        ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(row_out + d0) = ov;
     }
 }
 
 // RMSNorm [M, 2048] BF16 embedding with pre_fc_norm_embed (+1.0) -> [M, 2048] FP16
+template <bool FUSED_WHT>
 __global__ __launch_bounds__(256)
 void mtp_norm_embed_kernel(
     const __nv_bfloat16* __restrict__ emb_bf16, // [M, 2048]
     const float* __restrict__ norm_w_p1,        // [2048]
-    half* __restrict__ out_f16                  // [M, 2048]
+    half* __restrict__ out_f16,                 // [M, 2048]
+    const half* __restrict__ out_suh            // [2048] FP16 or nullptr (fused suh*WHT128)
 ) {
     constexpr int D = ModelConfig::HIDDEN_SIZE;
     const int m = blockIdx.x;
     const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const int d0 = tid * 8;
     const __nv_bfloat16* row_in = emb_bf16 + static_cast<size_t>(m) * D;
     half* row_out               = out_f16  + static_cast<size_t>(m) * D;
@@ -101,9 +170,51 @@ void mtp_norm_embed_kernel(
     }
     __syncthreads();
     const float inv = s_red[0];
+    if constexpr (!FUSED_WHT) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            row_out[d0 + i] = __float2half(v[i] * inv * norm_w_p1[d0 + i]);
+        }
+        return;
+    }
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        row_out[d0 + i] = __float2half(v[i] * inv * norm_w_p1[d0 + i]);
+    for (int pass = 0; pass < 2; ++pass) {
+        const int kb = warp + pass * 8; // 0..15
+        const int col = (kb << 7) + (lane << 2);
+        const __nv_bfloat16* p = row_in + col;
+        float4 a = make_float4(__bfloat162float(p[0]), __bfloat162float(p[1]),
+                               __bfloat162float(p[2]), __bfloat162float(p[3]));
+        float4 w = *reinterpret_cast<const float4*>(norm_w_p1 + col);
+        half2 y01 = __floats2half2_rn(a.x * inv * w.x, a.y * inv * w.y);
+        half2 y23 = __floats2half2_rn(a.z * inv * w.z, a.w * inv * w.w);
+        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(out_suh + col));
+        const half2 p01 = __hmul2(y01, *reinterpret_cast<const half2*>(&sv.x));
+        const half2 p23 = __hmul2(y23, *reinterpret_cast<const half2*>(&sv.y));
+        float v0 = __low2float(p01), v1 = __high2float(p01);
+        float v2 = __low2float(p23), v3 = __high2float(p23);
+        wht128_warp_f32(v0, v1, v2, v3, lane);
+        uint2 ov;
+        half2 o0 = __floats2half2_rn(v0, v1);
+        half2 o1 = __floats2half2_rn(v2, v3);
+        ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+        ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(row_out + col) = ov;
+    }
+}
+
+void launch_mtp_input_norms(
+    const float* streams, const __nv_bfloat16* embeddings, const MTPWeights& mtp,
+    half* hidden, half* embed, int tokens, bool prerotated, cudaStream_t stream) {
+    if (prerotated) {
+        mtp_norm_hidden_flat_kernel<true><<<tokens, 256, 0, stream>>>(
+            streams, mtp.pre_fc_norm_hidden_p1, hidden, mtp.fc_hidden.suh);
+        mtp_norm_embed_kernel<true><<<tokens, 256, 0, stream>>>(
+            embeddings, mtp.pre_fc_norm_embed_p1, embed, mtp.fc_embedding.suh);
+    } else {
+        mtp_norm_hidden_flat_kernel<false><<<tokens, 256, 0, stream>>>(
+            streams, mtp.pre_fc_norm_hidden_p1, hidden, nullptr);
+        mtp_norm_embed_kernel<false><<<tokens, 256, 0, stream>>>(
+            embeddings, mtp.pre_fc_norm_embed_p1, embed, nullptr);
     }
 }
 
@@ -235,7 +346,7 @@ void mtp_fc_combine_f16_fdot2_kernel(
 
 void launch_mtp_input_projections(const MTPWeights& mtp, const half* hidden, const half* embedding,
                                   float* out_hidden, float* out_embedding, void* scratch,
-                                  int tokens, cublasHandle_t cublas, cudaStream_t stream) {
+                                  int tokens, bool prerotated, cublasHandle_t cublas, cudaStream_t stream) {
     if (mtp.fc_hidden_f16) {
         constexpr int D = ModelConfig::HIDDEN_SIZE;
         const float alpha = 1.0f, beta = 0.0f;
@@ -247,6 +358,11 @@ void launch_mtp_input_projections(const MTPWeights& mtp, const half* hidden, con
                          &alpha, mtp.fc_embedding_f16, CUDA_R_16F, D, embedding, CUDA_R_16F, D,
                          &beta, out_embedding, CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("MTP native input projection failed");
+    } else if (prerotated) {
+        launch_exl3_linear_prerotated(hidden, scratch, mtp.fc_hidden, out_hidden, nullptr,
+                                     tokens * ModelConfig::HC_MULT, stream);
+        launch_exl3_linear_prerotated(embedding, scratch, mtp.fc_embedding, out_embedding,
+                                     nullptr, tokens, stream);
     } else {
         launch_exl3_linear(hidden, scratch, mtp.fc_hidden, out_hidden, nullptr, tokens * ModelConfig::HC_MULT, stream);
         launch_exl3_linear(embedding, scratch, mtp.fc_embedding, out_embedding, nullptr, tokens, stream);
@@ -318,16 +434,15 @@ void launch_mtp_single_step(
                                   cudaMemcpyHostToDevice, stream));
 
     // 2. Qwen4ExpMTPInputLayer: fc_hidden(rmsnorm_flat(streams)) + fc_embedding(rmsnorm(embed))
-    mtp_norm_hidden_flat_kernel<<<1, 256, 0, stream>>>(
-        d_in_streams, weights.mtp.pre_fc_norm_hidden_p1, d_norm_h);
-    mtp_norm_embed_kernel<<<1, 256, 0, stream>>>(
-        d_emb_bf16, weights.mtp.pre_fc_norm_embed_p1, d_norm_e);
+    const bool fused_nw = mtp_fused_norm_wht_enabled(weights.mtp, 1);
+    launch_mtp_input_norms(d_in_streams, d_emb_bf16, weights.mtp,
+                           d_norm_h, d_norm_e, 1, fused_nw, stream);
 
     if (weights.mtp.fc_hidden_f16) {
         mtp_fc_combine_f16_fdot2_kernel<<<ModelConfig::HIDDEN_SIZE / 4, 128, 0, stream>>>(
             d_norm_h, d_norm_e, weights.mtp.fc_hidden_f16, weights.mtp.fc_embedding_f16, d_out_streams);
     } else {
-        launch_mtp_input_projections(weights.mtp, d_norm_h, d_norm_e, d_fc_h, d_fc_e, work, 1, cublas, stream);
+        launch_mtp_input_projections(weights.mtp, d_norm_h, d_norm_e, d_fc_h, d_fc_e, work, 1, fused_nw, cublas, stream);
         mtp_combine_streams_kernel<<<(ModelConfig::HC_FLAT_DIM + 255) / 256, 256, 0, stream>>>(
             d_fc_h, d_fc_e, d_out_streams, 1);
     }
@@ -406,16 +521,15 @@ void launch_mtp_single_step_gpu_tok(
     void* work        = sb.alloc(32ULL << 20);
 
     mtp_gather_embed_gpu_tok_kernel<<<1, 256, 0, stream>>>(d_embed_mapped, d_token_id_ptr, d_emb_bf16);
-    mtp_norm_hidden_flat_kernel<<<1, 256, 0, stream>>>(
-        d_in_streams, weights.mtp.pre_fc_norm_hidden_p1, d_norm_h);
-    mtp_norm_embed_kernel<<<1, 256, 0, stream>>>(
-        d_emb_bf16, weights.mtp.pre_fc_norm_embed_p1, d_norm_e);
+    const bool fused_nw = mtp_fused_norm_wht_enabled(weights.mtp, 1);
+    launch_mtp_input_norms(d_in_streams, d_emb_bf16, weights.mtp,
+                           d_norm_h, d_norm_e, 1, fused_nw, stream);
 
     if (weights.mtp.fc_hidden_f16) {
         mtp_fc_combine_f16_fdot2_kernel<<<ModelConfig::HIDDEN_SIZE / 4, 128, 0, stream>>>(
             d_norm_h, d_norm_e, weights.mtp.fc_hidden_f16, weights.mtp.fc_embedding_f16, d_out_streams);
     } else {
-        launch_mtp_input_projections(weights.mtp, d_norm_h, d_norm_e, d_fc_h, d_fc_e, work, 1, cublas, stream);
+        launch_mtp_input_projections(weights.mtp, d_norm_h, d_norm_e, d_fc_h, d_fc_e, work, 1, fused_nw, cublas, stream);
         mtp_combine_streams_kernel<<<(ModelConfig::HC_FLAT_DIM + 255) / 256, 256, 0, stream>>>(
             d_fc_h, d_fc_e, d_out_streams, 1);
     }
@@ -562,12 +676,11 @@ void launch_mtp_prefill_chunk(
                                       cudaMemcpyHostToDevice, stream));
 
         const float* cur_in = d_in_streams + static_cast<size_t>(off) * ModelConfig::HC_FLAT_DIM;
-        mtp_norm_hidden_flat_kernel<<<sub, 256, 0, stream>>>(
-            cur_in, weights.mtp.pre_fc_norm_hidden_p1, d_norm_h);
-        mtp_norm_embed_kernel<<<sub, 256, 0, stream>>>(
-            d_emb_bf16, weights.mtp.pre_fc_norm_embed_p1, d_norm_e);
+        const bool fused_nw = mtp_fused_norm_wht_enabled(weights.mtp, sub);
+        launch_mtp_input_norms(cur_in, d_emb_bf16, weights.mtp,
+                               d_norm_h, d_norm_e, sub, fused_nw, stream);
 
-        launch_mtp_input_projections(weights.mtp, d_norm_h, d_norm_e, d_fc_h, d_fc_e, work, sub, cublas, stream);
+        launch_mtp_input_projections(weights.mtp, d_norm_h, d_norm_e, d_fc_h, d_fc_e, work, sub, fused_nw, cublas, stream);
         const size_t total_hd = static_cast<size_t>(sub) * ModelConfig::HC_FLAT_DIM;
         mtp_combine_streams_kernel<<<(total_hd + 255) / 256, 256, 0, stream>>>(
             d_fc_h, d_fc_e, d_streams, sub);
@@ -586,6 +699,43 @@ void launch_mtp_prefill_chunk(
         off += sub;
     }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+// Test-only wrappers for the MTP input path and metadata selection.
+bool test_mtp_can_prerotate(const MTPWeights& mtp, int tokens) {
+    return mtp_can_prerotate(mtp, tokens);
+}
+
+void test_launch_mtp_norm_hidden_flat(
+    const float* streams_f32,
+    const float* norm_w_p1,
+    const half* out_suh,
+    half* out_f16,
+    int M,
+    cudaStream_t stream
+) {
+    if (out_suh) {
+        mtp_norm_hidden_flat_kernel<true><<<M, 256, 0, stream>>>(streams_f32, norm_w_p1, out_f16, out_suh);
+    } else {
+        mtp_norm_hidden_flat_kernel<false><<<M, 256, 0, stream>>>(streams_f32, norm_w_p1, out_f16, nullptr);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void test_launch_mtp_norm_embed(
+    const __nv_bfloat16* emb_bf16,
+    const float* norm_w_p1,
+    const half* out_suh,
+    half* out_f16,
+    int M,
+    cudaStream_t stream
+) {
+    if (out_suh) {
+        mtp_norm_embed_kernel<true><<<M, 256, 0, stream>>>(emb_bf16, norm_w_p1, out_f16, out_suh);
+    } else {
+        mtp_norm_embed_kernel<false><<<M, 256, 0, stream>>>(emb_bf16, norm_w_p1, out_f16, nullptr);
+    }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

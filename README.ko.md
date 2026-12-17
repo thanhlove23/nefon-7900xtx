@@ -1,4 +1,4 @@
-# Nefon — RX 7900 XTX (`v0.4.7-macaq`)
+# Nefon — RX 7900 XTX (`v0.4.16`)
 
 **언어**: [English](README.md) | **한국어**
 

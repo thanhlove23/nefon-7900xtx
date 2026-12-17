@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace hf {
@@ -1051,6 +1052,31 @@ struct Exl3MultiKernelArgs {
     float*          gdn_qkv_silu;
 };
 
+__device__ __forceinline__ void wht128_in_multi_warp(
+    const half* x, const half* suh, half* x_rot_all, int p, int M, int K, int warp_g
+) {
+    const int k_blocks = K >> 7;
+    const int m = warp_g / k_blocks;
+    const int kb = warp_g - m * k_blocks;
+    const int lane = threadIdx.x & 31;
+    const int col = (kb << 7) + (lane << 2);
+
+    const uint2 xv = __ldg(reinterpret_cast<const uint2*>(x + static_cast<size_t>(m) * K + col));
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(suh + col));
+    half2 p0 = __hmul2(*reinterpret_cast<const half2*>(&xv.x), *reinterpret_cast<const half2*>(&sv.x));
+    half2 p1 = __hmul2(*reinterpret_cast<const half2*>(&xv.y), *reinterpret_cast<const half2*>(&sv.y));
+
+    float v0 = __low2float(p0), v1 = __high2float(p0), v2 = __low2float(p1), v3 = __high2float(p1);
+    wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    uint2 out_v;
+    half2 o0 = __floats2half2_rn(v0, v1);
+    half2 o1 = __floats2half2_rn(v2, v3);
+    out_v.x = *reinterpret_cast<const uint32_t*>(&o0);
+    out_v.y = *reinterpret_cast<const uint32_t*>(&o1);
+    *reinterpret_cast<uint2*>(x_rot_all + (static_cast<size_t>(p) * M + m) * K + col) = out_v;
+}
+
 __global__ __launch_bounds__(256)
 void wht128_in_multi_f16_kernel(
     const half* __restrict__ x,
@@ -1065,25 +1091,7 @@ void wht128_in_multi_f16_kernel(
     const int warp_g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (warp_g >= M * k_blocks) return;
 
-    const int m = warp_g / k_blocks;
-    const int kb = warp_g - m * k_blocks;
-    const int lane = threadIdx.x & 31;
-    const int col = (kb << 7) + (lane << 2);
-
-    const uint2 xv = __ldg(reinterpret_cast<const uint2*>(x + static_cast<size_t>(m) * K + col));
-    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(args.suh[p] + col));
-    half2 p0 = __hmul2(*reinterpret_cast<const half2*>(&xv.x), *reinterpret_cast<const half2*>(&sv.x));
-    half2 p1 = __hmul2(*reinterpret_cast<const half2*>(&xv.y), *reinterpret_cast<const half2*>(&sv.y));
-
-    float v0 = __low2float(p0), v1 = __high2float(p0), v2 = __low2float(p1), v3 = __high2float(p1);
-    wht128_warp_f32(v0, v1, v2, v3, lane);
-
-    uint2 out_v;
-    half2 o0 = __floats2half2_rn(v0, v1);
-    half2 o1 = __floats2half2_rn(v2, v3);
-    out_v.x = *reinterpret_cast<const uint32_t*>(&o0);
-    out_v.y = *reinterpret_cast<const uint32_t*>(&o1);
-    *reinterpret_cast<uint2*>(x_rot_all + (static_cast<size_t>(p) * M + m) * K + col) = out_v;
+    wht128_in_multi_warp(x, args.suh[p], x_rot_all, p, M, K, warp_g);
 }
 
 template <bool M_EQ_1>
@@ -3517,15 +3525,25 @@ void moe_verify_sum9_deterministic_kernel(
 //   - Pure 4-bpw zero-prefetch Gate+Up (48 warps/SM) -> 1-warp/CTA SwiGLU -> Pure 4-bpw Split-K=2 Down
 //   - Direct slot-indexed L2-resident down_partials -> deterministic fused sum9 (eliminates slot_out_f32!)
 // ============================================================================
-template <int M_CAP>
+template <int M_CAP, bool FUSED_WHT = false>
 __global__ __launch_bounds__(128)
 void moe_router_gemv_batch_splitk_kernel(
     const half* __restrict__ x,                  // [M, 2048]
     const half* __restrict__ router_gate,        // [256, 2048]
     const half* __restrict__ shared_expert_gate, // [1, 2048]
     float* __restrict__ router_partials,         // [2, M, 257]
-    int M_act = M_CAP
+    int M_act = M_CAP,
+    const half* gate_suh = nullptr, const half* up_suh = nullptr, half* x_rot_all = nullptr
 ) {
+    if constexpr (FUSED_WHT) {
+        if (blockIdx.y >= 257) {
+            const int p = blockIdx.x;
+            const int warp_g = (blockIdx.y - 257) * 4 + (threadIdx.x >> 5);
+            wht128_in_multi_warp(x, p == 0 ? gate_suh : up_suh, x_rot_all,
+                                 p, M_act, ModelConfig::HIDDEN_SIZE, warp_g);
+            return;
+        }
+    }
     const int ks  = blockIdx.x; // 0..1
     const int row = blockIdx.y; // 0..256
     const int tid = threadIdx.x; // 0..127
@@ -3565,6 +3583,42 @@ void moe_router_gemv_batch_splitk_kernel(
             s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
     }
 }
+
+#if defined(NEFON_HIP_WMMA_GFX1100)
+static void launch_router_wht(const half* x, const half* router, const half* shared,
+                              float* partials, int M, const half* gate_suh, const half* up_suh,
+                              half* rotated, cudaStream_t stream) {
+    if (M == 3)
+        moe_router_gemv_batch_splitk_kernel<3, true><<<dim3(2, 257 + 4 * 3), 128, 0, stream>>>(
+            x, router, shared, partials, M, gate_suh, up_suh, rotated);
+    else
+        moe_router_gemv_batch_splitk_kernel<4, true><<<dim3(2, 257 + 4 * 4), 128, 0, stream>>>(
+            x, router, shared, partials, M, gate_suh, up_suh, rotated);
+}
+
+void test_launch_router_wht(bool fused, const half* x, const half* router,
+                            const half* shared, const half* gate_suh, const half* up_suh,
+                            float* partials, half* rotated, int M, cudaStream_t stream) {
+    auto launch = [&]<int MF>() {
+        if (fused) {
+            launch_router_wht(x, router, shared, partials, M, gate_suh, up_suh, rotated, stream);
+        } else {
+            moe_router_gemv_batch_splitk_kernel<MF><<<dim3(2, 257), 128, 0, stream>>>(
+                x, router, shared, partials, M);
+            Exl3MultiKernelArgs args{};
+            args.count = 2; args.K = ModelConfig::HIDDEN_SIZE;
+            args.suh[0] = gate_suh; args.suh[1] = up_suh;
+            const int warps = M * (args.K >> 7);
+            if (warps * 2 <= 96)
+                wht128_in_multi_f16_kernel<<<dim3(warps, 2), 32, 0, stream>>>(x, args, rotated, M);
+            else
+                wht128_in_multi_f16_kernel<<<dim3((warps + 7) / 8, 2), 256, 0, stream>>>(x, args, rotated, M);
+        }
+    };
+    if (M == 3) launch.template operator()<3>();
+    else if (M == 4) launch.template operator()<4>();
+}
+#endif
 
 template <int M_CAP>
 __global__ __launch_bounds__(256)
@@ -4557,6 +4611,36 @@ void moe_rotate_routed_verify_kernel_macaq(
 
 // 100% PURE 4-BPW Slot-Indexed Routed Gate+Up for M=2..8 (393 KiB L2-resident partials @ M=6, K_GRID=2!)
 // Grid: x = 8 (n_blk), y = K_GRID, z = max_items * 2 (job)
+#if defined(NEFON_HIP_WMMA_GFX1100) && !defined(NEFON_MCG)
+template <int CF>
+__device__ __forceinline__ void dq5_routed_step(Dq5Words words, const Dq5LaneMeta& m5,
+                                                const uint32_t* (&xp)[CF], float (&d0)[CF], float (&d2)[CF]) {
+    uint32_t a0, a1, a2, a3;
+    dq5_decode_words(words, m5, a0, a1, a2, a3);
+    #pragma unroll
+    for (int c = 0; c < CF; ++c) {
+        const uint32_t b0 = __ldg(xp[c]);
+        const uint32_t b1 = __ldg(xp[c] + 4);
+        d0[c] = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0[c]));
+        d2[c] = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2[c]));
+        xp[c] += 8;
+    }
+}
+
+template <int CF, int KT_PER>
+__device__ __forceinline__ void dq5_routed_prefetch(const uint32_t* tile_ptr, size_t kt_stride,
+    const Dq5LaneMeta& m5, const uint32_t* (&xp)[CF], float (&d0)[CF], float (&d2)[CF]) {
+    Dq5Words current = dq5_load_words(tile_ptr, m5);
+    for (int i = 1; i < KT_PER; ++i) {
+        tile_ptr += kt_stride;
+        const Dq5Words next = dq5_load_words(tile_ptr, m5);
+        dq5_routed_step(current, m5, xp, d0, d2);
+        current = next;
+    }
+    dq5_routed_step(current, m5, xp, d0, d2);
+}
+#endif
+
 template <int K_GRID, int BITS = 4>
 __global__ __launch_bounds__(128)
 void moe_gate_up_verify_routed_4bit_kernel_macaq(
@@ -4666,6 +4750,10 @@ void moe_gate_up_verify_routed_4bit_kernel_macaq(
                 }
                 step4(w0);
                 step4(w1);
+#endif
+#if defined(NEFON_HIP_WMMA_GFX1100) && !defined(NEFON_MCG)
+            } else if constexpr (BITS == 5) {
+                dq5_routed_prefetch<CF, KT_PER>(tile_ptr, kt_stride, m5, xp, d0, d2);
 #endif
             } else {
                 for (int i = 0; i < KT_PER; ++i) {
@@ -4903,6 +4991,10 @@ void moe_down_verify_routed_4bit_splitk_kernel_macaq(
                 }
                 step4(w0);
                 step4(w1);
+#if defined(NEFON_HIP_WMMA_GFX1100) && !defined(NEFON_MCG)
+            } else if constexpr (BITS == 5) {
+                dq5_routed_prefetch<CF, KT_PER>(tile_ptr, kt_stride, m5, xp, d0, d2);
+#endif
             } else {
                 for (int i = 0; i < KT_PER; ++i) {
                     uint32_t a0, a1, a2, a3;
@@ -4997,7 +5089,7 @@ void moe_down_verify_routed_4bit_splitk_kernel_macaq(
 
 // Deterministic Fused Reduce + WHT-128 + svh*w + Shared+Routed Sum (BIT-EXACT with M=1!)
 // Grid: x = 16 (128-col blocks of 2048), y = M
-template <int K_GRID>
+template <int K_GRID, bool SUM128 = true>
 __global__ __launch_bounds__(256)
 void moe_down_verify_routed_plus_shared_sum_kernel_macaq(
     const float* __restrict__ down_partials, // [M * 8, K_GRID, 2048]
@@ -5016,6 +5108,16 @@ void moe_down_verify_routed_plus_shared_sum_kernel_macaq(
     const int col4    = lane << 2;
     const int out_col = n_block * 128 + col4;
     const int slot    = m * 8 + e;
+
+#if defined(NEFON_HIP_WMMA_GFX1100) && !defined(NEFON_MCG)
+    float shared_value = 0.0f, scale = 0.0f;
+    if constexpr (K_GRID == 1 && SUM128) {
+        if (threadIdx.x < 128) {
+            shared_value = shared_out_f32[static_cast<size_t>(m) * N + n_block * 128 + threadIdx.x];
+            scale = shared_scale[m];
+        }
+    }
+#endif
 
     float4 f0 = *reinterpret_cast<const float4*>(down_partials + (static_cast<size_t>(slot) * K_GRID + 0) * N + out_col);
     float v0 = f0.x, v1 = f0.y, v2 = f0.z, v3 = f0.w;
@@ -5038,6 +5140,17 @@ void moe_down_verify_routed_plus_shared_sum_kernel_macaq(
     *reinterpret_cast<float4*>(&s_exp[e][col4]) = make_float4(v0, v1, v2, v3);
     __syncthreads();
 
+#if defined(NEFON_HIP_WMMA_GFX1100) && !defined(NEFON_MCG)
+    if constexpr (K_GRID == 1 && SUM128) {
+        if (threadIdx.x < 128) {
+            // Match the baseline's fused multiply-add rounding for expert zero.
+            float value = fmaf(shared_value, scale, s_exp[0][threadIdx.x]);
+            #pragma unroll
+            for (int i = 1; i < 8; ++i) value += s_exp[i][threadIdx.x];
+            out_f32[static_cast<size_t>(m) * N + n_block * 128 + threadIdx.x] = value;
+        }
+    } else
+#endif
     if (e == 0) {
         const float sc = shared_scale[m];
         float4 sh = *reinterpret_cast<const float4*>(shared_out_f32 + static_cast<size_t>(m) * N + out_col);
@@ -5050,6 +5163,18 @@ void moe_down_verify_routed_plus_shared_sum_kernel_macaq(
         *reinterpret_cast<float4*>(out_f32 + static_cast<size_t>(m) * N + out_col) = make_float4(t0, t1, t2, t3);
     }
 }
+
+#if defined(NEFON_HIP_WMMA_GFX1100) && !defined(NEFON_MCG)
+void test_launch_sum128(const float* partials, const float* shared, const int32_t* ids,
+    const float* weights, const float* scales, const half* svh, float* old_out, float* new_out,
+    int M, cudaStream_t stream) {
+    moe_down_verify_routed_plus_shared_sum_kernel_macaq<1, false><<<dim3(16, M), 256, 0, stream>>>(
+        partials, shared, ids, weights, scales, svh, old_out);
+    moe_down_verify_routed_plus_shared_sum_kernel_macaq<1, true><<<dim3(16, M), 256, 0, stream>>>(
+        partials, shared, ids, weights, scales, svh, new_out);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+#endif
 
 static void launch_moe_shared_gate_up_swiglu_6bit(
     const half* x,
@@ -5340,7 +5465,8 @@ static void launch_moe_shared_gate_up_swiglu_macaq(
     half* sh_interm_rot,
     void* sh_lin_scratch,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool input_rotated
 ) {
     Exl3MultiKernelArgs args{};
     args.count = 2;
@@ -5369,10 +5495,11 @@ static void launch_moe_shared_gate_up_swiglu_macaq(
     auto* partials  = sb.alloc_typed<float>(static_cast<size_t>(k_grid) * M * args.total_N);
 
     const int in_warps = M * (args.K >> 7);
-    if (in_warps * 2 <= 96) {
-        wht128_in_multi_f16_kernel<<<dim3(in_warps, 2), 32, 0, stream>>>(x, args, x_rot_all, M);
-    } else {
-        wht128_in_multi_f16_kernel<<<dim3((in_warps + 7) / 8, 2), 256, 0, stream>>>(x, args, x_rot_all, M);
+    if (!input_rotated) {
+        if (in_warps * 2 <= 96)
+            wht128_in_multi_f16_kernel<<<dim3(in_warps, 2), 32, 0, stream>>>(x, args, x_rot_all, M);
+        else
+            wht128_in_multi_f16_kernel<<<dim3((in_warps + 7) / 8, 2), 256, 0, stream>>>(x, args, x_rot_all, M);
     }
     const int sh_bits = moe.shared_gate.bits;
     if (M == 1) {
@@ -5425,27 +5552,53 @@ static void launch_moe_decode_verify_macaq(
     auto* sh_up_f32   = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
     void* sh_lin_scratch  = sb.alloc(32ULL << 20);
 
+    bool fused_router_wht = false;
+#if defined(NEFON_HIP_WMMA_GFX1100)
+    const char* fused_env = std::getenv("NEFON_HIP_MOE_ROUTER_WHT");
+    fused_router_wht = (!fused_env || std::atoi(fused_env) != 0) && (M == 3 || M == 4) &&
+        (moe.shared_gate.bits == 5 || moe.shared_gate.bits == 8) &&
+        moe.shared_gate.bits == moe.shared_up.bits &&
+        moe.shared_gate.in_features == ModelConfig::HIDDEN_SIZE &&
+        moe.shared_up.in_features == ModelConfig::HIDDEN_SIZE;
+    if (fused_router_wht) {
+        // x_rot_all is the first allocation in launch_moe_shared_gate_up_swiglu_macaq.
+        auto* x_rot_all = static_cast<half*>(sh_lin_scratch);
+        launch_router_wht(x, moe.router_gate, moe.shared_expert_gate, router_partials, M,
+                          moe.shared_gate.suh, moe.shared_up.suh, x_rot_all, stream);
+    }
+#endif
     if (has_aux) {
         HF_CUDA_CHECK(cudaEventRecord(ev_fork, stream));
-        HF_CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
     }
-    if ((moe.shared_gate.bits == 5 || moe.shared_gate.bits == 8) && moe.shared_gate.bits == moe.shared_up.bits) {
-        launch_moe_shared_gate_up_swiglu_macaq(x, moe, sh_interm_rot, sh_lin_scratch, M, sh_stream);
-    } else {
-        launch_exl3_linear(x, sh_lin_scratch, moe.shared_gate, sh_gate_f32, nullptr, M, sh_stream);
-        launch_exl3_linear(x, sh_lin_scratch, moe.shared_up, sh_up_f32, nullptr, M, sh_stream);
-        moe_shared_swiglu_rot_batch_kernel<<<dim3(4, M), 32, 0, sh_stream>>>(
-            sh_gate_f32, sh_up_f32, moe.shared_down.suh, sh_interm_rot);
-    }
-    launch_exl3_linear_prerotated(
-        sh_interm_rot, sh_lin_scratch, moe.shared_down, shared_out_f32, nullptr, M, sh_stream);
-    if (has_aux) {
-        HF_CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
-    }
+    bool routed_first = false;
+#if defined(NEFON_HIP_WMMA_GFX1100)
+    const char* routed_first_env = std::getenv("NEFON_HIP_MOE_ROUTED_FIRST");
+    routed_first = has_aux && fused_router_wht && (!routed_first_env || std::atoi(routed_first_env) != 0);
+#endif
+    auto launch_shared = [&]() {
+        if (has_aux) {
+            HF_CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
+        }
+        if ((moe.shared_gate.bits == 5 || moe.shared_gate.bits == 8) && moe.shared_gate.bits == moe.shared_up.bits) {
+            launch_moe_shared_gate_up_swiglu_macaq(x, moe, sh_interm_rot, sh_lin_scratch, M, sh_stream, fused_router_wht);
+        } else {
+            launch_exl3_linear(x, sh_lin_scratch, moe.shared_gate, sh_gate_f32, nullptr, M, sh_stream);
+            launch_exl3_linear(x, sh_lin_scratch, moe.shared_up, sh_up_f32, nullptr, M, sh_stream);
+            moe_shared_swiglu_rot_batch_kernel<<<dim3(4, M), 32, 0, sh_stream>>>(
+                sh_gate_f32, sh_up_f32, moe.shared_down.suh, sh_interm_rot);
+        }
+        launch_exl3_linear_prerotated(
+            sh_interm_rot, sh_lin_scratch, moe.shared_down, shared_out_f32, nullptr, M, sh_stream);
+        if (has_aux) {
+            HF_CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
+        }
+    };
+    if (!routed_first) launch_shared();
 
     auto dispatch_router_worklist = [&]<int MF>() {
-        moe_router_gemv_batch_splitk_kernel<MF><<<dim3(2, 257), 128, 0, stream>>>(
-            x, moe.router_gate, moe.shared_expert_gate, router_partials);
+        if (!fused_router_wht)
+            moe_router_gemv_batch_splitk_kernel<MF><<<dim3(2, 257), 128, 0, stream>>>(
+                x, moe.router_gate, moe.shared_expert_gate, router_partials);
         moe_top8_build_worklist_fused_kernel<MF><<<1, 256, 0, stream>>>(
             router_partials, topk_ids, topk_weights, shared_scale, items, num_items);
     };
@@ -5495,6 +5648,7 @@ static void launch_moe_decode_verify_macaq(
 
     if (M >= 3) {
         dispatch_gu.template operator()<1>();
+        if (routed_first) launch_shared();
         moe_reduce_swiglu_verify_routed_kernel_macaq<1><<<dim3(4, max_slots), 32, 0, stream>>>(
             topk_ids, partials_routed, moe.gate_svh, moe.up_svh, moe.down_suh, interm_routed, max_slots);
         dispatch_dn.template operator()<1>();

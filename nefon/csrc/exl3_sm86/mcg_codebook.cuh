@@ -712,11 +712,39 @@ __device__ __forceinline__ uint32_t dq5_fshift(uint32_t b, uint32_t a, uint32_t 
     return static_cast<uint32_t>(((static_cast<uint64_t>(a) << 32) | b) >> shift);
 }
 
+#if defined(NEFON_HIP_WMMA_GFX1100) && !defined(NEFON_MCG)
+struct Dq5Words { uint32_t lo0, hi0, lo1, hi1; };
+
+__device__ __forceinline__ Dq5Words dq5_load_words(const uint32_t* tile, const Dq5LaneMeta& m) {
+    const uint32_t lo0 = __ldg(tile + m.idx0[0]);
+    const uint32_t hi0 = __ldg(tile + m.idx2[0]);
+    const uint32_t hi1 = __ldg(tile + m.idx2[1]);
+    // The second low word is always one of the first pair, including ring wrap.
+    return {lo0, hi0, m.idx0[1] == m.idx0[0] ? lo0 : hi0, hi1};
+}
+
+__device__ __forceinline__ void dq5_decode_words(
+    Dq5Words words, const Dq5LaneMeta& m, uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    const uint32_t x0 = dq5_fshift(words.hi0, words.lo0, m.sh[0]);
+    const uint32_t x1 = dq5_fshift(words.hi1, words.lo1, m.sh[1]);
+    const half2 f00 = decode_mul1_2((x0 >> 15) & 0xffffu, (x0 >> 10) & 0xffffu);
+    const half2 f01 = decode_mul1_2((x0 >> 5) & 0xffffu, x0 & 0xffffu);
+    const half2 f10 = decode_mul1_2((x1 >> 15) & 0xffffu, (x1 >> 10) & 0xffffu);
+    const half2 f11 = decode_mul1_2((x1 >> 5) & 0xffffu, x1 & 0xffffu);
+    a0 = *reinterpret_cast<const uint32_t*>(&f00); a1 = *reinterpret_cast<const uint32_t*>(&f10);
+    a2 = *reinterpret_cast<const uint32_t*>(&f01); a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+#endif
+
 __device__ __forceinline__ void dq8_mul1_5bit_mma_a(
     const uint32_t* __restrict__ tile_ptr,
     const Dq5LaneMeta& m,
     uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
 ) {
+#if defined(NEFON_HIP_WMMA_GFX1100) && !defined(NEFON_MCG)
+    dq5_decode_words(dq5_load_words(tile_ptr, m), m, a0, a1, a2, a3);
+#else
     uint32_t w[8];
     #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -734,6 +762,7 @@ __device__ __forceinline__ void dq8_mul1_5bit_mma_a(
     a1 = *reinterpret_cast<const uint32_t*>(&f10);
     a2 = *reinterpret_cast<const uint32_t*>(&f01);
     a3 = *reinterpret_cast<const uint32_t*>(&f11);
+#endif
 }
 
 // Vectorized K=8 decode: 1x coalesced 64-bit uint2 load + 1x warp shuffle

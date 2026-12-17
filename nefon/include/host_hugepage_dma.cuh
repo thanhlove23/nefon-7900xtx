@@ -42,7 +42,7 @@ public:
     void init(int device_id, int max_batch_tokens, bool strict_hugepages,
               bool alloc_prefix_ring, bool alloc_tier2_cold_kv, size_t prefix_ring_gib = 24,
               bool mmap_ngram = false, const std::string& prefix_ring_file = "",
-              size_t tier2_kv_gib = 4);
+              size_t tier2_kv_gib = 4, size_t tier2_kv_bytes = 0);
     void release();
     void set_ngram_format(int ple_format); // 0 = EXL3-4bpw (66B), 1 = BF16 (256B), 3 = EXL3-8bpw mul1 (130B)
     void ensure_ngram_table(int ple_format);

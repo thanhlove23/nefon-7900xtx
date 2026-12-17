@@ -740,7 +740,27 @@ struct AdaptiveSpecController {
     int   total_m1_steps = 0;
     int   total_accepted = 0;
 
+    static constexpr int NUM_CTX_BUCKETS = 4;
+
+    // Request-to-request M=1 calibration is specific to the prompt length range.
+    static constexpr int context_bucket(size_t prompt_len) {
+        if (prompt_len < 2048) return 0;
+        if (prompt_len < 32768) return 1;
+        if (prompt_len < 128000) return 2;
+        return 3;
+    }
+
     static float expected_spec_to_m1_ratio(int k) {
+#if defined(NEFON_HIP_WMMA_GFX1100)
+        // Fused HIP-graphed verify and native MTP shortlist on RDNA3/gfx1100.
+        if (k <= 1) return 1.18f;
+        if (k == 2) return 1.26f;
+        if (k == 3) return 1.34f;
+        if (k == 4) return 1.50f;
+        if (k == 5) return 1.65f;
+        if (k == 6) return 1.80f;
+        return 1.95f;
+#else
         if (k <= 1) return 1.45f;
         if (k == 2) return 1.60f;
         if (k == 3) return 1.75f;
@@ -748,6 +768,7 @@ struct AdaptiveSpecController {
         if (k == 5) return 1.95f;
         if (k == 6) return 2.00f;
         return 2.05f;
+#endif
     }
 
     void init(bool has_dfly2, int cfg_k, float temperature, int prompt_len = 0,
@@ -756,7 +777,7 @@ struct AdaptiveSpecController {
         max_k         = std::max(1, std::min(cfg_k, 7));
         use_spec      = has_dfly2;
         deterministic = deterministic_mode && (temperature > 1e-5f);
-        const bool sparse = (prompt_len >= 2048);
+        const bool sparse = context_bucket(static_cast<size_t>(std::max(0, prompt_len))) != 0;
         if (prior_m1_ms > 0.5f && prior_m1_ms < 250.0f) {
             m1_ms_per_tok = prior_m1_ms;
             m1_seeded = true;

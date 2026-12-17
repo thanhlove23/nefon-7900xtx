@@ -126,6 +126,12 @@ struct EngineRuntimeConfig {
     std::string prefix_spill_dir;        // Optional L3 NVMe cold spillover directory (empty = disabled)
     size_t prefix_spill_gib = 64;        // L3 NVMe disk budget in GiB when prefix_spill_dir is set
     bool alloc_tier2_cold_kv = false;    // HugePage Tier-2 Cold QSA KV spillover
+    int tier2_max_tokens = 0;
+    int t2_cache_blks = -1;
+    bool t2_idx_int8 = false;
+    bool t2_idx_explicit = false;
+    bool min_vram = false;
+    bool vram_arena_explicit = false;
     size_t tier2_kv_gib = 4;             // Configurable Tier-2 Cold KV size in GiB (default 4 GiB ≈ +372K tok)
     int vram_kv_cap_override = 0;        // Optional artificial VRAM KV cap (tokens) for Tier-2 spillover testing
     int mtp_kv_cap = 262144;             // MTP 1-layer QSA KV capacity in tokens (256K ≈ 288 MiB)

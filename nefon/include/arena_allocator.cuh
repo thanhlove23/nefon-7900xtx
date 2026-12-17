@@ -84,14 +84,39 @@ private:
 };
 
 // Simple linear bump allocator over a pre-allocated scratch partition (reset per step, zero cudaMalloc).
+// Bounds apply only while the owning engine is executing on this host thread.
+class ScopedScratchRange {
+public:
+    ScopedScratchRange(void* base, size_t bytes) : previous_(current_) {
+        current_ = {reinterpret_cast<uintptr_t>(base), base ? bytes : 0};
+    }
+    ~ScopedScratchRange() { current_ = previous_; }
+    static size_t limit(void* base, size_t capacity) {
+        const auto address = reinterpret_cast<uintptr_t>(base);
+        if (current_.bytes && address >= current_.base && address - current_.base <= current_.bytes) {
+            const size_t remaining = current_.bytes - (address - current_.base);
+            return capacity < remaining ? capacity : remaining;
+        }
+        return capacity;
+    }
+    static bool contains(void* base) {
+        const auto address = reinterpret_cast<uintptr_t>(base);
+        return current_.bytes && address >= current_.base && address - current_.base <= current_.bytes;
+    }
+private:
+    struct Range { uintptr_t base; size_t bytes; };
+    inline static thread_local Range current_ = {0, 0};
+    Range previous_;
+};
+
 class ScratchBumpAllocator {
 public:
     ScratchBumpAllocator() = default;
-    ScratchBumpAllocator(void* base, size_t capacity) : base_(static_cast<uint8_t*>(base)), capacity_(capacity) {}
+    ScratchBumpAllocator(void* base, size_t capacity) : base_(static_cast<uint8_t*>(base)), capacity_(ScopedScratchRange::limit(base, capacity)) {}
 
     void init(void* base, size_t capacity) {
         base_ = static_cast<uint8_t*>(base);
-        capacity_ = capacity;
+        capacity_ = ScopedScratchRange::limit(base, capacity);
         offset_ = 0;
         high_water_ = 0;
     }

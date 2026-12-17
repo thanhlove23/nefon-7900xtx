@@ -44,7 +44,7 @@ public:
     void release();
 
     // Reset KV cache + recurrent GDN/PLE states for a fresh conversation
-    void reset_state();
+    void reset_state(bool preserve_prefix_vram = false);
 
     // --- Multimodal (visual) support ----------------------------------------
     // Inject precomputed visual embeddings (FP32 rows, [N, HIDDEN_SIZE], e.g.
@@ -545,6 +545,11 @@ private:
     int32_t* d_mrope_table_ = nullptr;
     size_t mrope_cap_ = 0;
     std::vector<int64_t> recent_tokens_;
+    void clear_tail_cursor();
+    void capture_active_tail();
+    Hash128 tail_cursor_hash_{};
+    int tail_cursor_base_ = 0;
+    std::vector<int64_t> tail_cursor_tokens_;
     void append_recent_tokens(const int64_t* toks, int n);
 
     // In-place session resume: host copy of the recurrent state (GDN + conv + PLE conv + QSA idx tail) at `len`.

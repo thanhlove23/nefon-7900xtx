@@ -433,6 +433,77 @@ void test_init_partition() {
 // ---------------------------------------------------------------------------
 // 2. Full-chain round trip: bit-exact restore, nothing written past the prefix
 // ---------------------------------------------------------------------------
+void test_resident_and_batched_restore(int device) {
+    std::printf("-- resident main KV is generation-checked; state and incompatible bytes are restored\n");
+    GpuState g;
+    g.init(device, 224);
+    Expected e;
+    e.build(g);
+    constexpr int total = 2 * BLOCK;
+    const auto a = make_tokens(total + 1, 991);
+    auto b = a;
+    b[BLOCK] += 1; // common first chunk, different second chunk
+    constexpr size_t ring_bytes = 384ULL << 20;
+    PinnedRing mem(ring_bytes);
+    PrefixRingCache ring;
+    ring.init(mem.p, ring_bytes, 50, 0, false);
+    ring.set_restore_modes_for_test(0, 1); // batched stream; exact resident track
+    upload_kv_pattern(g, e);
+    upload_state(g, 11, 111, 112);
+    capture_full(ring, a, 1, g);
+    upload_state(g, 12, 121, 122);
+    capture_full(ring, a, 2, g);
+
+    // Overwrite only the committed recurrent state; preserving main KV never keeps stale GDN.
+    upload_state(g, 99, 999, 999);
+    ring.preserve_vram_for_restore(total);
+    g.kv.seq_len = 0;
+    HF_CUDA_CHECK(cudaMemset(g.st.gdn_state[g.st.working], POISON, GDN_N * sizeof(float)));
+    HF_CUDA_CHECK(cudaMemset(g.st.gdn_conv[g.st.working], POISON, GDN_C * sizeof(half)));
+    HF_CUDA_CHECK(cudaMemset(g.st.ple_conv[g.st.working], POISON, PLE_C * sizeof(half)));
+    check(restore(ring, a, total + 1, g) == total &&
+          ring.last_restore_skipped_chunks() == 2 && ring.last_restore_copied_chunks() == 0,
+          "identical preserved prefix skips exactly the two main KV chunks");
+    check(verify_state(g, 12, 121, 122) == 0,
+          "resident KV does not suppress recurrent restoration");
+
+    // Change the first K byte in the *second* chunk of B. Capture of the new
+    // generation must not cause A's bytes or recurrent hash to match by position.
+    ring.invalidate_vram_tracking(BLOCK);
+    const size_t b_idx = static_cast<size_t>(BLOCK) * HEADS * HDIM;
+    const int8_t a_byte = e.k[b_idx];
+    const int8_t b_byte = static_cast<int8_t>(a_byte ^ 0x5a);
+    HF_CUDA_CHECK(cudaMemcpy(g.kv.k_int8 + b_idx, &b_byte, 1, cudaMemcpyHostToDevice));
+    upload_state(g, 22, 221, 222);
+    capture_full(ring, b, 2, g);
+
+    wipe(g);
+    ring.invalidate_vram_tracking();
+    e.k[b_idx] = b_byte;
+    check(restore(ring, b, total + 1, g) == total && ring.last_restore_copied_chunks() == 2 &&
+          verify_kv(g, e, total) == 0 && verify_state(g, 22, 221, 222) == 0,
+          "batched restore copies both chunks after invalidation, exactly");
+    ring.set_restore_modes_for_test(1, 1);
+    e.k[b_idx] = a_byte;
+    check(restore(ring, a, total + 1, g) == total && ring.last_restore_skipped_chunks() == 1 &&
+          ring.last_restore_copied_chunks() == 1 && verify_kv(g, e, total) == 0 &&
+          verify_state(g, 12, 121, 122) == 0,
+          "dual-stream B to A restores a divergent suffix, shares only the marked prefix");
+    e.k[b_idx] = b_byte;
+    check(restore(ring, b, total + 1, g) == total && ring.last_restore_skipped_chunks() == 1 &&
+          verify_kv(g, e, total) == 0 && verify_state(g, 22, 221, 222) == 0,
+          "A to B back to the original snapshot does not inherit stale A bytes");
+
+    // A plain logical reset without the explicit preserve handoff is not proof.
+    g.kv.seq_len = 0;
+    check(restore(ring, b, total + 1, g) == total && ring.last_restore_skipped_chunks() == 0,
+          "plain reset has no resident skip permission");
+    ring.clear(false);
+    check(lookup(ring, b, total + 1) == 0 && ring.last_restore_skipped_chunks() == 0,
+          "clear invalidates all resident and host state");
+    g.destroy();
+}
+
 void test_round_trip(int device) {
     std::printf("-- full boundaries: capture -> lookup -> restore is bit-exact\n");
     GpuState g;
@@ -918,7 +989,7 @@ void test_multiuser_and_l3_spill(int device) {
 // Exercise the shifted MTP boundary together with compact K4V2 slots and disk reload.
 void test_k4v2_mtp_and_l3(int device) {
     GpuState g;
-    g.init(device, 640);
+    g.init(device, 256);
     constexpr int n = 2 * BLOCK;
     const auto layout = kvarn::KVarNTileLayout::make(256, 4, 2);
     g.kv.kvarn_mode = kvarn::KVarNMode::K4V2;
@@ -964,10 +1035,11 @@ void test_k4v2_mtp_and_l3(int device) {
     const auto toks = make_tokens(n + 1, 818);
     const std::string dir = (std::filesystem::temp_directory_path() / ("nefon_mtp_l3_" + std::to_string(getpid()))).string();
     std::filesystem::remove_all(dir);
-    PinnedRing mem(512ULL << 20);
+    constexpr size_t ring_bytes = 288ULL << 20;
+    PinnedRing mem(ring_bytes);
     {
         PrefixRingCache ring;
-        ring.init(mem.p, 512ULL << 20, 67, layout.tile_bytes, true);
+        ring.init(mem.p, ring_bytes, 50, layout.tile_bytes, true);
         ring.attach_mtp_kv(&mtp, prev);
         check(ring.init_disk_spill(dir, 1ULL << 30, 1), "K4V2 MTP L3 initialized");
         upload_state(g, 10, 101, 102);
@@ -992,9 +1064,10 @@ void test_k4v2_mtp_and_l3(int device) {
     HF_CUDA_CHECK(cudaMemset(prev, 0xcc, PrefixRingCache::STATE_PREV_STREAMS_BYTES));
     {
         PrefixRingCache ring;
-        ring.init(mem.p, 512ULL << 20, 67, layout.tile_bytes, true);
+        ring.init(mem.p, ring_bytes, 50, layout.tile_bytes, true);
         ring.attach_mtp_kv(&mtp, prev);
         check(ring.init_disk_spill(dir, 1ULL << 30, 1), "K4V2 MTP L3 reopened");
+        ring.set_restore_modes_for_test(0, 1);
         check(restore(ring, toks, n + 1, g) == n, "K4V2 MTP L3 restored two chunks");
         check(mtp.seq_len == n - 1, "MTP restored sequence length");
         HF_CUDA_CHECK(cudaMemcpy(got.data(), mtp.k_int8, kv_bytes, cudaMemcpyDeviceToHost));
@@ -1017,10 +1090,21 @@ void test_k4v2_mtp_and_l3(int device) {
         check_bytes(g.kv.k_kvarn_sink, sink_bytes, sink_bytes, 0x31, "K4V2 K sink restored");
         check_bytes(g.kv.v_kvarn_sink, sink_bytes, sink_bytes, 0x52, "K4V2 V sink restored");
         check(verify_state(g, 20, 201, 202) == 0, "recurrent leaf state preserved with MTP");
+
+        HF_CUDA_CHECK(cudaMemset(mtp.k_int8, 0xcc, kv_bytes));
+        HF_CUDA_CHECK(cudaMemset(prev, 0xcc, PrefixRingCache::STATE_PREV_STREAMS_BYTES));
+        check(restore(ring, toks, n + 1, g) == n && ring.last_restore_skipped_chunks() == 2 &&
+              ring.last_restore_copied_chunks() == 0 && mtp.seq_len == n - 1,
+              "resident K4V2 main slots still restore shifted MTP KV");
+        HF_CUDA_CHECK(cudaMemcpy(got.data(), mtp.k_int8, kv_bytes, cudaMemcpyDeviceToHost));
+        check(std::equal(got.begin(), got.begin() + (n - 1) * 512, pattern.begin()) && got[(n - 1) * 512] == 0xcc,
+              "batched MTP-only DMA restores shifted K without touching last token");
+        check_bytes(prev, PrefixRingCache::STATE_PREV_STREAMS_BYTES, PrefixRingCache::STATE_PREV_STREAMS_BYTES,
+                    0x2a, "MTP previous stream restored even when all main K4V2 chunks skipped");
     }
     {
         PrefixRingCache ring;
-        ring.init(mem.p, 512ULL << 20, 67, layout.tile_bytes, false);
+        ring.init(mem.p, ring_bytes, 50, layout.tile_bytes, false);
         ring.attach_mtp_kv(&mtp, prev);
         mtp.seq_len = BLOCK - 1;
         capture_full(ring, toks, 1, g);
@@ -1039,15 +1123,139 @@ void test_k4v2_mtp_and_l3(int device) {
     g.destroy();
 }
 
+void test_k4v4_subblock_tail(int device) {
+    std::printf("-- K4V4 tail captures actual partial FP16 slots and cannot bypass the aligned base\n");
+    const char* env = std::getenv("NEFON_PREFIX_TAIL_CACHE");
+    const bool had_env = env != nullptr;
+    const std::string saved = env ? env : "";
+    setenv("NEFON_PREFIX_TAIL_CACHE", "1", 1);
+    GpuState g;
+    g.init(device, 256);
+    auto& kv = g.kv;
+    const int tail_len = 256 + 17;
+    const int total = 2 * BLOCK;
+    const auto layout = kvarn::KVarNTileLayout::make(256, 4, 4);
+    kv.kvarn_mode = kvarn::KVarNMode::K4V4;
+    kv.kvarn_tile_bytes = layout.tile_bytes;
+    kv.kvarn_num_tiles = total / 128;
+    kv.num_pages = total / PAGE;
+    kv.max_tokens = total;
+    const size_t tile_layer = static_cast<size_t>(kv.kvarn_num_tiles) * 2 * layout.tile_bytes;
+    const size_t idx_layer = static_cast<size_t>(total / 4) * 128 * sizeof(half);
+    const size_t sink_bytes = 10ULL * 128 * 2 * 256 * sizeof(half);
+    const size_t tail_bytes = 10ULL * 256 * 2 * 256 * sizeof(half);
+    HF_CUDA_CHECK(cudaMalloc(&kv.kvarn_tiles, 10 * tile_layer));
+    HF_CUDA_CHECK(cudaMalloc(&kv.k_kvarn_sink, sink_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&kv.v_kvarn_sink, sink_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&kv.k_kvarn_tail, tail_bytes));
+    HF_CUDA_CHECK(cudaMalloc(&kv.v_kvarn_tail, tail_bytes));
+    HF_CUDA_CHECK(cudaMemset(kv.kvarn_tiles, 0x34, 10*tile_layer));
+    HF_CUDA_CHECK(cudaMemset(kv.idx_pool, 0x51, 10*idx_layer));
+    HF_CUDA_CHECK(cudaMemset(kv.k_kvarn_sink, 0x42, sink_bytes));
+    HF_CUDA_CHECK(cudaMemset(kv.v_kvarn_sink, 0x53, sink_bytes));
+    HF_CUDA_CHECK(cudaMemset(kv.k_kvarn_tail, 0x64, tail_bytes));
+    HF_CUDA_CHECK(cudaMemset(kv.v_kvarn_tail, 0x75, tail_bytes));
+
+    constexpr size_t ring_size = 640ULL << 20;
+    PinnedRing mem(ring_size);
+    PrefixRingCache ring;
+    ring.init(mem.p, ring_size, 67, layout.tile_bytes, true);
+    check(!ring.has_tail_slots(), "MTP ON does not reserve non-existent tail data");
+    ring.init(mem.p, ring_size, 67, layout.tile_bytes, false);
+    check(ring.tail_slots() == 1, "single bounded K4V4 tail slot carved from existing memory");
+    const auto tokens = make_tokens(total + 1, 611);
+    const auto base = hash_after(tokens, 1);
+    upload_state(g, 41, 411, 412);
+    capture_full(ring, tokens, 1, g);
+    upload_state(g, 42, 421, 422);
+    kv.seq_len = BLOCK + tail_len;
+    ring.capture_tail(base, BLOCK, kv.seq_len, tokens.data()+BLOCK, g.st, kv, g.scratch, g.compute);
+    const auto match = ring.lookup_tail(tokens.data(), total, BLOCK, base);
+    check(match.slot == 0 && match.full_len == BLOCK + tail_len && ring.tail_captures() == 1,
+          "reference suffix finds the captured 256+17-token tail");
+    auto wrong = tokens;
+    wrong[BLOCK + 5]++;
+    check(ring.lookup_tail(wrong.data(), total, BLOCK, base).slot == -1,
+          "one mismatching suffix token rejects the snapshot");
+    check(ring.lookup_tail(tokens.data(), BLOCK+tail_len, BLOCK, base).slot == -1,
+          "lookup keeps the final input token for logits");
+    check(!ring.restore_tail(match, base, g.st, kv, g.scratch, g.compute),
+          "tail restore without a verified aligned restore is rejected");
+
+    wipe(g);
+    HF_CUDA_CHECK(cudaMemset(kv.kvarn_tiles, POISON, 10*tile_layer));
+    HF_CUDA_CHECK(cudaMemset(kv.k_kvarn_sink, POISON, sink_bytes));
+    HF_CUDA_CHECK(cudaMemset(kv.v_kvarn_sink, POISON, sink_bytes));
+    HF_CUDA_CHECK(cudaMemset(kv.k_kvarn_tail, POISON, tail_bytes));
+    HF_CUDA_CHECK(cudaMemset(kv.v_kvarn_tail, POISON, tail_bytes));
+    check(restore(ring, tokens, total, g) == BLOCK, "full restore uses the verified 2K base");
+    check(ring.restore_tail(match, base, g.st, kv, g.scratch, g.compute) &&
+          kv.seq_len == BLOCK + tail_len && ring.tail_hits() == 1,
+          "exact partial snapshot restores with physical base proof");
+    check(verify_state(g, 42, 421, 422) == 0, "tail recurrent state, PLE and raw QSA index bit-exact");
+    auto same_bytes = [](const auto& data, uint8_t expected) {
+        return std::all_of(data.begin(),data.end(),[=](uint8_t b) { return b == expected; });
+    };
+    check(same_bytes(download(kv.k_kvarn_tail,tail_bytes),0x64) &&
+          same_bytes(download(kv.v_kvarn_tail,tail_bytes),0x75),
+          "partial-length KVarN FP16 tail bytes restored");
+    check(same_bytes(download(kv.k_kvarn_sink,sink_bytes),0x42) &&
+          same_bytes(download(kv.v_kvarn_sink,sink_bytes),0x53),
+          "tail restore leaves aligned sink untouched");
+    const auto kt = download(kv.kvarn_tiles,10*tile_layer);
+    const auto idx = download(kv.idx_pool,10*idx_layer);
+    const size_t n_tiles = static_cast<size_t>(kv.seq_len/128)*2*layout.tile_bytes;
+    const size_t n_idx = static_cast<size_t>(kv.seq_len/4)*128*sizeof(half);
+    auto layout_exact = [&](const auto& data,size_t stride,size_t n,uint8_t value) {
+        for (int l = 0; l < 10; ++l) {
+            for (size_t i = 0; i < stride; ++i) {
+                if (data[static_cast<size_t>(l)*stride+i] != (i < n ? value : POISON)) return false;
+            }
+        }
+        return true;
+    };
+    check(layout_exact(kt,tile_layer,n_tiles,0x34) && layout_exact(idx,idx_layer,n_idx,0x51),
+          "completed K4V4 tiles/index match, untouched suffix beyond snapshot remains poison");
+
+    // Same aligned state, different known suffix: replacement invalidates the old stamp.
+    ring.capture_tail(base,BLOCK,kv.seq_len,wrong.data()+BLOCK,g.st,kv,g.scratch,g.compute);
+    check(restore(ring,tokens,total,g) == BLOCK &&
+          !ring.restore_tail(match,base,g.st,kv,g.scratch,g.compute),
+          "evicted match cannot revive replaced tail bytes");
+    ring.clear(false);
+    check(!ring.tail_hits() && ring.lookup_tail(wrong.data(),total,BLOCK,base).slot == -1,
+          "clear invalidates the tail index and counters");
+    cudaFree(kv.kvarn_tiles); cudaFree(kv.k_kvarn_sink); cudaFree(kv.v_kvarn_sink);
+    cudaFree(kv.k_kvarn_tail); cudaFree(kv.v_kvarn_tail);
+    g.destroy();
+    if (had_env) setenv("NEFON_PREFIX_TAIL_CACHE", saved.c_str(), 1);
+    else unsetenv("NEFON_PREFIX_TAIL_CACHE");
+}
+
 int main(int argc, char** argv) {
     int device = 0;
+    bool phase2a_only = false;
+    bool phase2b_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--device" && i + 1 < argc) device = std::atoi(argv[++i]);
+        else if (std::string_view(argv[i]) == "--phase2a-only") phase2a_only = true;
+        else if (std::string_view(argv[i]) == "--phase2b-only") phase2b_only = true;
     }
     std::printf("== prefix ring cache (device %d) ==\n", device);
 
+    if (phase2b_only) {
+        test_k4v4_subblock_tail(device);
+        std::printf("== prefix ring Phase 2b: %d passed, %d failed, %d known issue(s) ==\n", g_pass, g_fail, g_known);
+        return g_fail == 0 ? 0 : 1;
+    }
     test_init_partition();
+    test_resident_and_batched_restore(device);
     test_k4v2_mtp_and_l3(device);
+    if (phase2a_only) {
+        std::printf("== prefix ring Phase 2a: %d passed, %d failed, %d known issue(s) ==\n", g_pass, g_fail, g_known);
+        return g_fail == 0 ? 0 : 1;
+    }
+    test_k4v4_subblock_tail(device);
     test_round_trip(device);
     test_kv_only_chain(device);
     test_eviction(device);

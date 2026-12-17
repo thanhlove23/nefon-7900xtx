@@ -129,16 +129,52 @@ struct Tier2ColdKvPool {
     //   v_int8  [10, cold_max_tokens, 2, 256]
     //   k_scale [10, cold_max_tokens, 2, 8]
     //   v_scale [10, cold_max_tokens, 2, 8]
-    //   idx_pool[10, cold_max_tokens / 4, 128]
+    //   idx_pool[10, cold_max_tokens / 4, 128] (in VRAM when has_vram_idx == true!)
     int8_t* d_k_int8   = nullptr;
     int8_t* d_v_int8   = nullptr;
     half*   d_k_scale  = nullptr;
     half*   d_v_scale  = nullptr;
     half*   d_idx_pool = nullptr;
 
+    // Optional Tier-1 VRAM Hot Structures (MFlashKV-style DRAM-tier acceleration):
+    //   1) VRAM-resident idx_pool (0.625 KiB/tok across 10 QSA layers -> eliminates PCIe indexer GEMM!)
+    //   2) GPU-native CLOCK-1 VRAM Hot Block Cache (32K-64K tok/layer -> 95-98% VRAM hit, CUDA-Graph safe!)
+    //   3) 4,096-token VRAM Local-Tail Ring Buffer (42.5 MiB -> 100% VRAM hit for DFly2 + local tail!)
+    static constexpr int MAX_MISS_PER_CALL = 16384;
+    static constexpr int LOCAL_RING_TOKENS = 4096;
+    static constexpr int LOCAL_RING_MASK   = LOCAL_RING_TOKENS - 1;
+    bool      has_vram_idx            = false;
+    bool      has_vram_idx_i8         = false;
+    int8_t*   d_idx_i8                = nullptr; // [10, cold_blks, 128] INT8 quantized VRAM idx_pool (0.3125 KiB/tok!)
+    half*     d_idx_sc                = nullptr; // [10, cold_blks] FP16 per-block max-abs/127 scale (0.0049 KiB/tok!)
+    int       cache_blocks_per_layer  = 0;     // e.g., 8192 blocks = 32,768 tok/layer (~325 MiB total)
+    int8_t*   d_ring_k                = nullptr; // [10, 4096, 2, 256] (20 MiB VRAM)
+    int8_t*   d_ring_v                = nullptr; // [10, 4096, 2, 256] (20 MiB VRAM)
+    half*     d_ring_ks               = nullptr; // [10, 4096, 2, 8]   (1.25 MiB VRAM)
+    half*     d_ring_vs               = nullptr; // [10, 4096, 2, 8]   (1.25 MiB VRAM)
+    int8_t*   d_cache_k               = nullptr; // [10, cache_blks * 4, 2, 256]
+    int8_t*   d_cache_v               = nullptr; // [10, cache_blks * 4, 2, 256]
+    half*     d_cache_ks              = nullptr; // [10, cache_blks * 4, 2, 8]
+    half*     d_cache_vs              = nullptr; // [10, cache_blks * 4, 2, 8]
+    int32_t*  d_blk_to_slot           = nullptr; // [10, cold_max_tokens / 4] (-1 = cold in DRAM)
+    int32_t*  d_slot_to_blk           = nullptr; // [10, cache_blks] (-1 = empty)
+    uint8_t*  d_slot_ref              = nullptr; // [10, cache_blks] (CLOCK 1-bit ref)
+    uint32_t* d_slot_gen              = nullptr; // [10, cache_blks] (intra-call pin generation)
+    int32_t*  d_clock_hand            = nullptr; // [10]
+    uint32_t* d_gen_counter           = nullptr; // [10]
+    int32_t*  d_miss_cb               = nullptr; // [MAX_MISS_PER_CALL]
+    int32_t*  d_miss_slot             = nullptr; // [MAX_MISS_PER_CALL]
+    int32_t*  d_miss_cnt              = nullptr; // [1]
+
     bool owns_mapping = false;
     void init_from_mapped_region(void* mapped_host_ptr, size_t bytes, int vram_cap_tokens);
     void init(int vram_cap_tokens, size_t max_host_bytes, bool strict_hugepages = false);
+    void init_vram_hot_tier(StaticGpuArena& arena, int cache_blks_per_layer, bool vram_idx,
+                            bool idx_i8 = true, size_t min_kv_reserve_bytes = (768ULL << 20));
+    static size_t estimate_host_bytes_for_tokens(int cold_tokens);
+    static size_t estimate_vram_hot_tier_bytes(int cold_tokens, int cache_blks_per_layer, bool vram_idx, bool idx_i8);
+    void reset_cache(cudaStream_t stream);
+    void sync_local_ring_from_cold(int seq_len, cudaStream_t stream);
     void destroy();
     ~Tier2ColdKvPool() { destroy(); }
 };
@@ -191,6 +227,31 @@ void launch_photon_skip_kv_write_mode_a(
 void launch_photon_mode_b_compact(
     QsaPagedKvCache& kv,
     int num_exact_tokens,           // multiple of 8 (prefix region to compact 8->1)
+    cudaStream_t stream
+);
+
+// Direct GPU launchers for Tier-2 hot-tier unit tests (CLOCK-LFU resolver & INT8 indexer scorer).
+void launch_tier2_clock_resolve(
+    const Tier2ColdKvPool& tier2,
+    int qsa_ord,
+    const int32_t* sel_blks,
+    const int32_t* sel_cnts,
+    int M,
+    int past_len,
+    bool has_local_ring,
+    cudaStream_t stream
+);
+
+void launch_qsa_indexer_score_m1(
+    const float* idx_q_f32,
+    const half* idx_pool_l,
+    float* scores_out,
+    int past_len,
+    int score_stride,
+    int vram_blocks,
+    const half* t2_idx_l,
+    const int8_t* t2_idx_i8_l,
+    const half* t2_idx_sc_l,
     cudaStream_t stream
 );
 

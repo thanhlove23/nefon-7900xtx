@@ -1,4 +1,5 @@
 #include "safetensors_loader.hpp"
+#include "safetensors_pread.hpp"
 #include "arena_allocator.cuh"
 #include "hyperfold_config.hpp"
 #include "exl3_width_contract.hpp"
@@ -167,10 +168,14 @@ void SafetensorsLoader::load_ngram_shards_to_host(int16_t* dst_base, size_t dst_
     for (int s = 0; s < ModelConfig::PLE_NGRAM_SHARDS; ++s) {
         std::string key = pfx + std::to_string(s) + sfx;
         const auto& info = get_info(key);
-        if (total_copied + info.nbytes > dst_bytes) {
+        if (info.nbytes > dst_bytes - total_copied) {
             throw std::runtime_error("SafetensorsLoader: ngram_table HugePage buffer too small");
         }
-        std::memcpy(reinterpret_cast<uint8_t*>(dst_base) + total_copied, raw_ptr(key), info.nbytes);
+        // Populate the final pinned table without faulting the same large PLE
+        // shard into this process's file mappings. No format or byte conversion.
+        const auto& file = files_[static_cast<size_t>(info.file_idx)];
+        safetensors_detail::pread_tensor_exact(file.fd, reinterpret_cast<uint8_t*>(dst_base) + total_copied,
+                                              info.data_offset, info.nbytes, file.size, STAGE_BYTES, key);
         total_copied += info.nbytes;
     }
     std::fprintf(stderr, "[Loader] Loaded 128 ngram shards (%.2f GiB) into 2MB HugePages\n",

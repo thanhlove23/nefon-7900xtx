@@ -894,7 +894,7 @@ struct OpenAiHttpServer::BatchScheduler {
                             as.step_ctr = 1;
                             as.emitted = 1;
                             as.was_batched = (s != 0 || !active.empty());
-                            as.spec_bucket = (as.job->prompt_ids.size() >= 2048) ? 1 : 0;
+                            as.spec_bucket = AdaptiveSpecController::context_bucket(as.job->prompt_ids.size());
                             as.spec.init(owner.engine_.has_spec_drafter(), owner.engine_.spec_max_draft_k(),
                                          as.job->sp.temperature, static_cast<int>(as.job->prompt_ids.size()),
                                          as.job->has_explicit_seed, owner.calibrated_m1_ms_[as.spec_bucket]);
@@ -1107,6 +1107,13 @@ void OpenAiHttpServer::run() {
                 {"kv_slots", engine_.prefix_ring().num_kv_slots()},
                 {"state_live", snapshot_state_live_.load(std::memory_order_relaxed)},
                 {"state_slots", engine_.prefix_ring().num_state_slots()},
+                {"restore_ms", engine_.prefix_ring().last_restore_ms()},
+                {"restore_copied_main_chunks", engine_.prefix_ring().last_restore_copied_chunks()},
+                {"restore_resident_main_chunks", engine_.prefix_ring().last_restore_skipped_chunks()},
+                {"tail_slots", engine_.prefix_ring().tail_slots()},
+                {"tail_hits", engine_.prefix_ring().tail_hits()},
+                {"tail_captures", engine_.prefix_ring().tail_captures()},
+                {"tail_restore_ms", engine_.prefix_ring().last_tail_restore_ms()},
                 {"spill_enabled", engine_.prefix_ring().disk_spill().enabled()},
                 {"l3_hits", engine_.prefix_ring().disk_spill().l3_kv_hits()},
                 {"l3_spills", engine_.prefix_ring().disk_spill().l3_spills()},
@@ -1639,7 +1646,7 @@ void OpenAiHttpServer::run() {
                 // Self-tuning DFly2 adaptive controller: active across ALL temperatures (Prose, Vietnamese,
                 // <think> reasoning, Coding, JSON) with dynamic K ladder (5 <-> 3 <-> 2 <-> M=1 CUDA Graph)!
                 AdaptiveSpecController spec;
-                const int spec_bucket = (prompt_ids.size() >= 2048) ? 1 : 0;
+                const int spec_bucket = AdaptiveSpecController::context_bucket(prompt_ids.size());
                 spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature,
                           static_cast<int>(prompt_ids.size()), has_explicit_seed, calibrated_m1_ms_[spec_bucket]);
                 while (cont) {
@@ -2145,7 +2152,7 @@ void OpenAiHttpServer::run() {
                     }
 
                     AdaptiveSpecController spec;
-                    const int spec_bucket = (pids.size() >= 2048) ? 1 : 0;
+                    const int spec_bucket = AdaptiveSpecController::context_bucket(pids.size());
                     spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature,
                               static_cast<int>(pids.size()), has_explicit_seed, calibrated_m1_ms_[spec_bucket]);
                     while (cont && sink.is_writable()) {
@@ -2506,7 +2513,7 @@ void OpenAiHttpServer::run() {
                 }
 
                 AdaptiveSpecController spec;
-                const int spec_bucket = (prompt_ids.size() >= 2048) ? 1 : 0;
+                const int spec_bucket = AdaptiveSpecController::context_bucket(prompt_ids.size());
                 spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature,
                           static_cast<int>(prompt_ids.size()), has_explicit_seed, calibrated_m1_ms_[spec_bucket]);
                 while (cont) {
@@ -2860,7 +2867,7 @@ void OpenAiHttpServer::run() {
                     }
 
                     AdaptiveSpecController spec;
-                    const int spec_bucket = (pids.size() >= 2048) ? 1 : 0;
+                    const int spec_bucket = AdaptiveSpecController::context_bucket(pids.size());
                     spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature,
                               static_cast<int>(pids.size()), has_explicit_seed, calibrated_m1_ms_[spec_bucket]);
                     while (cont && sink.is_writable()) {

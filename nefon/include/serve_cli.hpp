@@ -114,6 +114,14 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             if (i + 1 >= argc) throw std::runtime_error("Missing value for " + a);
             return argv[++i];
         };
+        auto integer = [&](bool allow_zero) {
+            const std::string value = next();
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+                throw std::invalid_argument(a + " requires a nonnegative integer");
+            int n = std::stoi(value);
+            if (!allow_zero && n == 0) throw std::invalid_argument(a + " must be positive");
+            return n;
+        };
         if (a == "--version") {
             opt.show_version = true;
             return opt;
@@ -139,6 +147,17 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             if (gib < 1) throw std::invalid_argument("--prefix-spill-gib must be >= 1");
             opt.ecfg.prefix_spill_gib = gib;
         }
+        else if (a == "--ssd-kv-dir") opt.ecfg.prefix_spill_dir = next();
+        else if (a == "--ssd-kv-gib") {
+            size_t gib = static_cast<size_t>(std::stoull(next()));
+            if (gib < 1) throw std::invalid_argument("--ssd-kv-gib must be >= 1");
+            opt.ecfg.prefix_spill_gib = gib;
+        }
+        else if (a == "--tier2-max-tokens") opt.ecfg.tier2_max_tokens = integer(false);
+        else if (a == "--t2-cache-blks") opt.ecfg.t2_cache_blks = integer(true);
+        else if (a == "--t2-idx-fp16") { opt.ecfg.t2_idx_int8 = false; opt.ecfg.t2_idx_explicit = true; }
+        else if (a == "--t2-idx-int8") { opt.ecfg.t2_idx_int8 = true; opt.ecfg.t2_idx_explicit = true; }
+        else if (a == "--min-vram") opt.ecfg.min_vram = true;
         else if (a == "--tier2-kv") opt.ecfg.alloc_tier2_cold_kv = true;
         else if (a == "--tier2-kv-gib") {
             size_t gib = static_cast<size_t>(std::stoull(next()));
@@ -229,8 +248,9 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--photon-v4-mask") opt.photon_v4_mask = 1;
         else if (a == "--no-photon-v4-mask") opt.photon_v4_mask = 0;
         else if (a == "--photon-dsa-debug") opt.photon_dsa_debug = 1;
-        else if (a == "--vram-kv-cap") opt.ecfg.vram_kv_cap_override = std::stoi(next());
+        else if (a == "--vram-kv-cap") opt.ecfg.vram_kv_cap_override = integer(false);
         else if (a == "--vram-arena-mib") {
+            opt.ecfg.vram_arena_explicit = true;
             const std::string value = next();
             if (value == "auto") opt.ecfg.vram_arena_mib = 0;
             else {
@@ -309,6 +329,14 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.unknown_flags.push_back(a);
         }
     }
+    if (opt.ecfg.min_vram) {
+        if (opt.ecfg.kv_cache_mode != "int8") throw std::invalid_argument("--min-vram requires --kv-cache int8");
+        opt.ecfg.alloc_tier2_cold_kv = true;
+        if (!opt.ecfg.t2_idx_explicit) opt.ecfg.t2_idx_int8 = true;
+        if (opt.ecfg.tier2_max_tokens <= 0) opt.ecfg.tier2_max_tokens = 512000;
+        if (opt.ecfg.vram_kv_cap_override <= 0) opt.ecfg.vram_kv_cap_override = 2048;
+        if (opt.ecfg.t2_cache_blks < 0) opt.ecfg.t2_cache_blks = 12288;
+    }
     opt.ecfg.arena_context_tokens = opt.scfg.max_context_override;
     opt.scfg.photon_threshold = opt.ecfg.photon_threshold;
     if (opt.scfg.vision_min_pixels > opt.scfg.vision_max_pixels)
@@ -322,7 +350,7 @@ inline void print_serve_usage() {
     std::printf("Usage: nefon-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
                 "[--model-id <name>] [--device 0] [--vram-arena-mib <auto|MiB>] "
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
-                "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] [--ple-dir <dir>] [--tier2-kv] [--tier2-kv-gib 4] [--mtp] [--no-ngram-draft] "
+                "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] [--ple-dir <dir>] [--tier2-kv] [--tier2-kv-gib 4] [--min-vram] [--tier2-max-tokens N] [--t2-cache-blks N] [--t2-idx-int8|--t2-idx-fp16] [--ssd-kv-dir path] [--ssd-kv-gib N] [--mtp] [--no-ngram-draft] "
                 "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--photon <path.hfp>] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon-dsa|photon-dsa-fast>] "

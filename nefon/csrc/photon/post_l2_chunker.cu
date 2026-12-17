@@ -654,7 +654,11 @@ void photon_skip_kv_fuse_quant_store_kernel(
     int t2_cap,
     int base_token_pos,
     int tile_token_offset,
-    int T_tile
+    int T_tile,
+    int8_t* __restrict__ t2_ring_k = nullptr,
+    int8_t* __restrict__ t2_ring_v = nullptr,
+    half* __restrict__ t2_ring_ks = nullptr,
+    half* __restrict__ t2_ring_vs = nullptr
 ) {
     constexpr int D = 256;
     constexpr int R = 64;
@@ -743,6 +747,17 @@ void photon_skip_kv_fuse_quant_store_kernel(
             t2_ks[sc] = __float2half(ks);
             t2_vs[sc] = __float2half(vs);
         }
+        if (t2_ring_k != nullptr) {
+            const int rpos = pos & Tier2ColdKvPool::LOCAL_RING_MASK;
+            const size_t rdst = (static_cast<size_t>(rpos) * 2 + h) * D + d;
+            t2_ring_k[rdst] = kq;
+            t2_ring_v[rdst] = vq;
+            if (lane == 0) {
+                const size_t rsc = (static_cast<size_t>(rpos) * 2 + h) * 8 + grp;
+                t2_ring_ks[rsc] = __float2half(ks);
+                t2_ring_vs[rsc] = __float2half(vs);
+            }
+        }
     }
 }
 
@@ -762,7 +777,9 @@ void photon_skip_idx_pool_store_kernel(
     int t2_blocks,
     int base_token_pos,
     int tile_token_offset,
-    int num_tile_blocks
+    int num_tile_blocks,
+    int8_t* __restrict__ t2_idx_i8 = nullptr,
+    half* __restrict__ t2_idx_sc = nullptr
 ) {
     constexpr int D = 128;
     constexpr int R = 64;
@@ -821,8 +838,26 @@ void photon_skip_idx_pool_store_kernel(
 
     if (blk < vram_blocks) {
         vram_idx_pool[static_cast<size_t>(blk) * D + d] = __float2half(kn);
-    } else if (t2_idx_pool != nullptr && (blk - vram_blocks) < t2_blocks) {
-        t2_idx_pool[static_cast<size_t>(blk - vram_blocks) * D + d] = __float2half(kn);
+    } else if ((blk - vram_blocks) < t2_blocks) {
+        const int cb = blk - vram_blocks;
+        if (t2_idx_i8 != nullptr && t2_idx_sc != nullptr) {
+            float amax = fabsf(kn);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xFFFFFFFFu, amax, off));
+            if ((d & 31) == 0) s_red[d >> 5] = amax;
+            __syncthreads();
+            if (d == 0) {
+                float mx = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
+                s_red[0] = (mx > 1e-8f) ? (mx / 127.0f) : 1.0f;
+            }
+            __syncthreads();
+            const float sc = s_red[0];
+            t2_idx_i8[static_cast<size_t>(cb) * D + d] =
+                static_cast<int8_t>(__float2int_rn(fminf(fmaxf(kn / sc, -127.0f), 127.0f)));
+            if (d == 0) t2_idx_sc[cb] = __float2half(sc);
+        } else if (t2_idx_pool != nullptr) {
+            t2_idx_pool[static_cast<size_t>(cb) * D + d] = __float2half(kn);
+        }
     }
 }
 
@@ -1070,6 +1105,12 @@ void launch_photon_skip_kv_write_mode_a(
     half*   t2_ks  = nullptr;
     half*   t2_vs  = nullptr;
     half*   t2_idx = nullptr;
+    int8_t* t2_idx_i8 = nullptr;
+    half*   t2_idx_sc = nullptr;
+    int8_t* t2_rk  = nullptr;
+    int8_t* t2_rv  = nullptr;
+    half*   t2_rks = nullptr;
+    half*   t2_rvs = nullptr;
     int t2_cap = 0, t2_blocks = 0;
     if (tier2 && tier2->enabled) {
         t2_cap    = tier2->cold_max_tokens;
@@ -1079,6 +1120,16 @@ void launch_photon_skip_kv_write_mode_a(
         t2_ks  = tier2->d_k_scale  + static_cast<size_t>(qsa_ord) * t2_cap * 2 * 8;
         t2_vs  = tier2->d_v_scale  + static_cast<size_t>(qsa_ord) * t2_cap * 2 * 8;
         t2_idx = tier2->d_idx_pool + static_cast<size_t>(qsa_ord) * t2_blocks * 128;
+        if (tier2->has_vram_idx_i8 && tier2->d_idx_i8 != nullptr && tier2->d_idx_sc != nullptr) {
+            t2_idx_i8 = tier2->d_idx_i8 + static_cast<size_t>(qsa_ord) * t2_blocks * 128;
+            t2_idx_sc = tier2->d_idx_sc + static_cast<size_t>(qsa_ord) * t2_blocks;
+        }
+        if (tier2->d_ring_k != nullptr) {
+            t2_rk  = tier2->d_ring_k  + static_cast<size_t>(qsa_ord) * Tier2ColdKvPool::LOCAL_RING_TOKENS * 2 * 256;
+            t2_rv  = tier2->d_ring_v  + static_cast<size_t>(qsa_ord) * Tier2ColdKvPool::LOCAL_RING_TOKENS * 2 * 256;
+            t2_rks = tier2->d_ring_ks + static_cast<size_t>(qsa_ord) * Tier2ColdKvPool::LOCAL_RING_TOKENS * 2 * 8;
+            t2_rvs = tier2->d_ring_vs + static_cast<size_t>(qsa_ord) * Tier2ColdKvPool::LOCAL_RING_TOKENS * 2 * 8;
+        }
     }
 
     cublasSetStream(cublas, stream);
@@ -1134,13 +1185,14 @@ void launch_photon_skip_kv_write_mode_a(
                 k_coarse_raw, v_coarse, d_skip_out, qsa.k_norm_p1, c_alpha,
                 vram_k, vram_v, vram_ks, vram_vs, kv.max_tokens,
                 t2_k, t2_v, t2_ks, t2_vs, t2_cap,
-                base_token_pos, off, cur);
+                base_token_pos, off, cur,
+                t2_rk, t2_rv, t2_rks, t2_rvs);
         }
 
         photon_skip_idx_pool_store_kernel<half><<<cur / 4, 128, 0, stream>>>(
             idx_qk_coarse, d_skip_out, qsa.idx_k_norm_p1, c_alpha,
             vram_idx, vram_blocks, t2_idx, t2_blocks,
-            base_token_pos, off, cur / 4);
+            base_token_pos, off, cur / 4, t2_idx_i8, t2_idx_sc);
 #else
         cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                      1152, cur, SH,
@@ -1171,13 +1223,14 @@ void launch_photon_skip_kv_write_mode_a(
                 k_coarse_raw, v_coarse, d_skip_out, qsa.k_norm_p1, c_alpha,
                 vram_k, vram_v, vram_ks, vram_vs, kv.max_tokens,
                 t2_k, t2_v, t2_ks, t2_vs, t2_cap,
-                base_token_pos, off, cur);
+                base_token_pos, off, cur,
+                t2_rk, t2_rv, t2_rks, t2_rvs);
         }
 
         photon_skip_idx_pool_store_kernel<float><<<cur / 4, 128, 0, stream>>>(
             idx_qk_coarse, d_skip_out, qsa.idx_k_norm_p1, c_alpha,
             vram_idx, vram_blocks, t2_idx, t2_blocks,
-            base_token_pos, off, cur / 4);
+            base_token_pos, off, cur / 4, t2_idx_i8, t2_idx_sc);
 #endif
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());

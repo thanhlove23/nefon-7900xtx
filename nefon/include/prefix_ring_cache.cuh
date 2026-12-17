@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -72,6 +73,19 @@ public:
     void flush_disk_spill();
     void clear(bool clear_disk = false);
 
+    // Engine must invalidate before overwriting a known physical prefix. Preserving
+    // across a logical reset is permitted only immediately before an exact restore.
+    void invalidate_vram_tracking(int keep_tokens = 0);
+    void preserve_vram_for_restore(int valid_tokens);
+    // Fixture-only: -1 delegates each switch to the environment; defaults are legacy.
+    void set_restore_modes_for_test(int async_dma, int vram_skip) {
+        async_dma_override_ = async_dma;
+        vram_skip_override_ = vram_skip;
+    }
+    int last_restore_skipped_chunks() const { return restore_skipped_.load(std::memory_order_relaxed); }
+    int last_restore_copied_chunks() const { return restore_copied_.load(std::memory_order_relaxed); }
+    double last_restore_ms() const { return restore_us_.load(std::memory_order_relaxed) / 1000.0; }
+
     bool enabled() const { return enabled_; }
     int num_kv_slots() const { return num_kv_slots_; }
     int num_state_slots() const { return num_state_slots_; }
@@ -112,11 +126,30 @@ public:
         bool kv_has_exact_mask = false;
     };
 
-    void attach_tier2_kv(const Tier2ColdKvPool* t2) { tier2_kv_ = t2; }
+    void attach_tier2_kv(Tier2ColdKvPool* t2) { tier2_kv_ = t2; }
     void attach_mtp_kv(QsaPagedKvCache* mtp_kv, float* d_prev_streams) {
         mtp_kv_ = mtp_kv;
         d_prev_streams_ = d_prev_streams;
     }
+
+    // Exact KVarN sub-block snapshots; never reserve or restore non-existent MTP tail data.
+    struct TailMatch {
+        int slot = -1;
+        int full_len = 0;
+        uint64_t stamp = 0;
+        Hash128 suffix{};
+    };
+    bool has_tail_slots() const { return !tail_slots_.empty(); }
+    uint64_t tail_hits() const { return tail_hits_.load(std::memory_order_relaxed); }
+    uint64_t tail_captures() const { return tail_captures_.load(std::memory_order_relaxed); }
+    int tail_slots() const { return static_cast<int>(tail_slots_.size()); }
+    double last_tail_restore_ms() const { return tail_restore_us_.load(std::memory_order_relaxed) / 1000.0; }
+    TailMatch lookup_tail(const int64_t* tokens, int total_len, int aligned_len, const Hash128& base) const;
+    void capture_tail(const Hash128& base, int aligned_len, int full_len, const int64_t* tail_tokens,
+                      const DualSlotRecurrentState& state, const QsaPagedKvCache& kv,
+                      void* scratch, cudaStream_t stream);
+    bool restore_tail(const TailMatch& match, const Hash128& base, DualSlotRecurrentState& state,
+                      QsaPagedKvCache& kv, void* scratch, cudaStream_t stream) const;
 
     // Remember the exact tiles in front of a leaf (ascending, clamped to MAX_LEAF_TILES).
     // No-op for an unknown leaf.
@@ -226,6 +259,42 @@ private:
     static void pack_exact_mask_512(const uint8_t* bytes_512, uint64_t out_mask[8]);
     static void unpack_exact_mask_512(const uint64_t in_mask[8], uint8_t* out_bytes_512);
 
+    struct TailSlot {
+        Hash128 base, suffix, chain_version;
+        uint64_t base_kv_gen = 0, base_state_gen = 0, stamp = 0, last_used = 0;
+        int aligned_len = 0, full_len = 0;
+        int64_t ple_ids[2] = {};
+    };
+    static constexpr size_t TAIL_STATE_BYTES =
+        STATE_GDN_BYTES + STATE_GDN_CONV_BYTES + STATE_PLE_CONV_BYTES + STATE_IDX_RAW_BYTES;
+    bool tail_base_matches(const TailSlot& slot) const;
+    bool tail_chain_version(const Hash128& base, int aligned_len, Hash128& version, bool require_resident) const;
+    uint8_t* tail_pool_ = nullptr;
+    size_t tail_slot_bytes_ = 0;
+    mutable uint64_t tail_epoch_ = 0;
+    mutable std::vector<TailSlot> tail_slots_;
+    mutable Hash128 restored_tail_base_{};
+    mutable const QsaPagedKvCache* restored_tail_kv_ = nullptr;
+    mutable std::atomic<uint64_t> tail_hits_{0}, tail_captures_{0}, tail_restore_us_{0};
+
+    struct ResidentChunk {
+        Hash128 hash;
+        uint64_t generation; // matches the very snapshot that sourced the physical bytes
+    };
+    bool resident_skip_enabled() const;
+    bool track_resident(const QsaPagedKvCache& kv) const;
+    bool resident_owner_matches(const QsaPagedKvCache& kv) const;
+    void bind_resident_owner(const QsaPagedKvCache& kv) const;
+    void note_resident_capture(const ImprintEntry& e, const QsaPagedKvCache& kv) const;
+    mutable const void* resident_k_ptr_ = nullptr;
+    mutable const void* resident_idx_ptr_ = nullptr;
+    mutable std::vector<ResidentChunk> resident_chunks_;
+    mutable int resident_preserved_ = 0;
+    mutable std::atomic<int> restore_skipped_{0}, restore_copied_{0};
+    mutable std::atomic<uint64_t> restore_us_{0};
+    int async_dma_override_ = -1;
+    int vram_skip_override_ = -1;
+
     size_t main_chunk_bytes_ = MAIN_KV_CHUNK_BYTES;
     size_t kv_slot_bytes_ = KV_CHUNK_BYTES;
     int kvarn_tile_bytes_ = 0;
@@ -257,7 +326,7 @@ private:
 
     mutable std::unordered_map<Hash128, ImprintEntry, Hash128Hasher> entries_;
     mutable PrefixDiskSpill spill_;
-    const Tier2ColdKvPool* tier2_kv_ = nullptr;
+    Tier2ColdKvPool* tier2_kv_ = nullptr;
     QsaPagedKvCache* mtp_kv_ = nullptr;
     float* d_prev_streams_ = nullptr;
 };

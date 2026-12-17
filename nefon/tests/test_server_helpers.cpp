@@ -662,6 +662,40 @@ void test_adaptive_spec_controller() {
         check(sc.use_spec && sc.m1_cooldown == 0 && sc.cur_k == 3 && sc.m1_backoff == 10,
               "notify_phase_transition re-enables spec immediately");
     }
+
+    // A prior from a completed request can only seed another in the same bucket.
+    {
+        using C = AdaptiveSpecController;
+        constexpr std::pair<size_t, int> edges[] = {
+            {0, 0}, {2047, 0}, {2048, 1}, {32767, 1},
+            {32768, 2}, {127999, 2}, {128000, 3}, {262144, 3},
+        };
+        for (auto [len, bucket] : edges)
+            check(C::context_bucket(len) == bucket, "adaptive speculation context boundary");
+        float priors[C::NUM_CTX_BUCKETS] = {};
+        priors[C::context_bucket(8000)] = 9.0f;
+        priors[C::context_bucket(64000)] = 17.5f;
+        C short_req, medium_req, long_req;
+        short_req.init(true, 3, 0.f, 32000, false, priors[C::context_bucket(32000)]);
+        medium_req.init(true, 3, 0.f, 127999, false, priors[C::context_bucket(127999)]);
+        long_req.init(true, 3, 0.f, 128000, false, priors[C::context_bucket(128000)]);
+        check(short_req.m1_seeded && short_req.m1_ms_per_tok == 9.0f &&
+              medium_req.m1_seeded && medium_req.m1_ms_per_tok == 17.5f &&
+              !long_req.m1_seeded, "short/medium M1 latency does not seed a long request");
+    }
+
+    // The calibrated path is host C++; select the gfx1100 ratio via build definitions.
+    {
+#if defined(NEFON_HIP_WMMA_GFX1100)
+        constexpr float expected[] = {1.18f, 1.26f, 1.34f, 1.50f, 1.65f, 1.80f, 1.95f};
+#else
+        constexpr float expected[] = {1.45f, 1.60f, 1.75f, 1.85f, 1.95f, 2.00f, 2.05f};
+#endif
+        AdaptiveSpecController sc;
+        sc.init(true, 7, 0.f, 8192, false, 10.0f);
+        for (int k = 1; k <= 7; ++k)
+            check(sc.k_ms[k] == 10.0f * expected[k - 1], "architecture-specific calibrated spec/M1 ratio");
+    }
 }
 
 void test_photon_dsa_and_prefill_cli() {
@@ -782,6 +816,84 @@ void test_mmap_memory_cli() {
         threw = true;
     }
     check(threw, "CLI rejects combining --prefix-ring-file and --prefix-spill-dir");
+}
+
+void test_min_vram_opt_in_cli() {
+    // 1. Default invocation MUST keep min_vram / tier2 / t2_idx_int8 OFF (strictly opt-in!)
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m"};
+        auto opt = parse_serve_cli(3, argv);
+        check(!opt.ecfg.min_vram && !opt.ecfg.alloc_tier2_cold_kv && !opt.ecfg.t2_idx_int8 &&
+                  opt.ecfg.vram_arena_mib == 0 && opt.ecfg.tier2_max_tokens == 0 &&
+                  opt.ecfg.vram_kv_cap_override == 0 && opt.ecfg.t2_cache_blks == -1,
+              "default CLI leaves minimal-VRAM 500K mode strictly disabled");
+    }
+
+    // 2. Single --min-vram flag activates the optimized 500K preset
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--min-vram"};
+        auto opt = parse_serve_cli(4, argv);
+        check(opt.ecfg.min_vram && opt.ecfg.alloc_tier2_cold_kv && opt.ecfg.t2_idx_int8 &&
+                  opt.ecfg.tier2_max_tokens == 512000 && opt.ecfg.vram_kv_cap_override == 2048 &&
+                  opt.ecfg.t2_cache_blks == 12288,
+              "--min-vram activates opt-in 500K minimal-VRAM preset");
+    }
+
+    // 3. Explicit per-knob overrides beat --min-vram preset defaults
+    {
+        const char* argv[] = {
+            "nefon-serve", "--model", "/tmp/m", "--min-vram",
+            "--t2-idx-fp16", "--t2-cache-blks", "4096", "--tier2-max-tokens", "600000", "--vram-kv-cap", "4096"
+        };
+        auto opt = parse_serve_cli(11, argv);
+        check(opt.ecfg.min_vram && opt.ecfg.alloc_tier2_cold_kv && !opt.ecfg.t2_idx_int8 &&
+                  opt.ecfg.t2_cache_blks == 4096 && opt.ecfg.tier2_max_tokens == 600000 &&
+                  opt.ecfg.vram_kv_cap_override == 4096,
+              "--min-vram respects explicit user overrides (--t2-idx-fp16, --t2-cache-blks, etc.)");
+    }
+
+    for (const char* flag : {"--tier2-max-tokens", "--t2-cache-blks", "--vram-kv-cap"}) {
+        for (const char* value : {"-1", "2x", "999999999999999999999", ""}) {
+            bool threw = false;
+            try { const char* argv[] = {"nefon-serve", flag, value}; (void)parse_serve_cli(3, argv); }
+            catch (const std::exception&) { threw = true; }
+            check(threw, "invalid numeric preset override rejected");
+        }
+        bool threw = false;
+        try { const char* argv[] = {"nefon-serve", flag, "0"}; (void)parse_serve_cli(3, argv); }
+        catch (const std::exception&) { threw = true; }
+        check(threw == (std::string(flag) != "--t2-cache-blks"), "zero override validation");
+    }
+    {
+        const char* argv[] = {"nefon-serve", "--min-vram", "--t2-cache-blks", "0"};
+        check(parse_serve_cli(4, argv).ecfg.t2_cache_blks == 0, "zero cache blocks overrides preset");
+    }
+    // 4. --ssd-kv-dir / --ssd-kv-gib (3-tier research names) alias upstream's L3 spillover flags
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--ssd-kv-dir", "/tmp/ssd", "--ssd-kv-gib", "32"};
+        auto opt = parse_serve_cli(static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv);
+        check(opt.ecfg.prefix_spill_dir == "/tmp/ssd" && opt.ecfg.prefix_spill_gib == 32 && opt.unknown_flags.empty(),
+              "CLI --ssd-kv-dir/--ssd-kv-gib alias --prefix-spill-dir/--prefix-spill-gib");
+    }
+
+    // 5. Explicit arena size is tracked.
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--vram-arena-mib", "20480"};
+        auto opt = parse_serve_cli(static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv);
+        check(opt.ecfg.vram_arena_mib == 20480 && opt.ecfg.vram_arena_explicit,
+              "--vram-arena-mib tracks explicit setting");
+    }
+    for (const char* mode : {"kvarn-k4v2", "kvarn_k4v2_g128", "k4v2", "kvarn-k4v4", "kvarn_k4v4_g128", "k4v4"}) {
+        for (bool preset_first : {false, true}) {
+            bool threw = false;
+            try {
+                const char* before[] = {"nefon-serve", "--min-vram", "--kv-cache", mode};
+                const char* after[] = {"nefon-serve", "--kv-cache", mode, "--min-vram"};
+                (void)parse_serve_cli(4, preset_first ? before : after);
+            } catch (const std::invalid_argument&) { threw = true; }
+            check(threw, "min-vram rejects KVarN in either argument order");
+        }
+    }
 }
 
 void test_web_ui_telemetry() {
@@ -953,6 +1065,7 @@ int main() {
     test_adaptive_spec_controller();
     test_photon_dsa_and_prefill_cli();
     test_multimodal_cli_and_anthropic_blocks();
+    test_min_vram_opt_in_cli();
     test_web_ui_telemetry();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;

@@ -6,8 +6,39 @@
 #include <cmath>
 #include <type_traits>
 #include <utility>
+#include <cstdlib>
 
 namespace hf {
+
+struct GdnFusionFlags {
+    bool bypass_scatter = false;
+    bool fused_conv_norm = false;
+    bool prefill_fused_wht = false;
+};
+
+static inline bool gdn_env_enabled(const char* name, bool default_on) {
+    const char* v = std::getenv(name);
+    if (v && *v) return std::atoi(v) != 0;
+    return default_on;
+}
+
+// Environment toggles are resolved once per process; the implicit test entry point
+// below constructs explicit flags instead of re-reading the environment.
+static inline const GdnFusionFlags& gdn_default_fusion_flags() {
+    static const GdnFusionFlags flags = []() {
+#if defined(NEFON_HIP_WMMA_GFX1100)
+        return GdnFusionFlags{
+            gdn_env_enabled("NEFON_HIP_GDN_BYPASS_SCATTER", false),
+            gdn_env_enabled("NEFON_HIP_GDN_FUSED_CONV_NORM", false),
+            false, // out-proj prefill WHT failed the gfx1100 parity gate; diagnostic entry point only
+        };
+#else
+        return GdnFusionFlags{};
+#endif
+    }();
+    return flags;
+}
+
 
 void DualSlotRecurrentState::alloc(StaticGpuArena& arena) {
     for (int s = 0; s < 2; ++s) {
@@ -862,6 +893,161 @@ void gdn_wy_norm_prep_kernel(
     }
 }
 
+// Fused Prefill causal conv1d + SiLU + WY norm-prep.
+// Reads raw in_proj_qkv output directly with 3-tap shift registers and computes
+// the exact same FP32 conv/SiLU and L2-norm/beta scaling as the two-step path.
+template<typename GemmInT>
+__global__ __launch_bounds__(128)
+void gdn_wy_conv_norm_prep_fused_kernel(
+    const half* __restrict__ qkv_raw,       // [M, 8192] raw in_proj_qkv output
+    const half* __restrict__ conv_w,        // [8192, 4]
+    const half* __restrict__ conv_state_in, // [8192, 3] history before this M-chunk
+    const float* __restrict__ g_buf,        // [M, 32]
+    const float* __restrict__ beta_buf,     // [M, 32]
+    GemmInT* __restrict__ q_norm_out,
+    GemmInT* __restrict__ k_norm_out,
+    GemmInT* __restrict__ v_scaled_out,
+    GemmInT* __restrict__ k_scaled_out,
+    GemmInT* __restrict__ q_scaled_out,
+    GemmInT* __restrict__ k_end_out,
+    float* __restrict__ g_cum_out,
+    float* __restrict__ beta_chunk_out,
+    float* __restrict__ decay_chunk_out,
+    int M
+) {
+    constexpr int C = GDN_WY_CHUNK;
+    constexpr int D = ModelConfig::GDN_K_HEAD_DIM; // 128
+    constexpr int C_QKV = ModelConfig::GDN_QKV_DIM; // 8192
+    const int c  = blockIdx.x;
+    const int vh = blockIdx.y; // 0..31
+    const int kh = vh >> 1;    // 0..15
+    const int d  = threadIdx.x; // 0..127
+    const int t0 = c * C;
+    const int c_actual = min(C, M - t0);
+
+    const size_t ch_idx = static_cast<size_t>(c) * 32 + vh;
+    const size_t mat_base = ch_idx * C * D;
+    const size_t vec_base = ch_idx * C;
+
+    __shared__ float s_g[C];
+    __shared__ float s_beta[C];
+    __shared__ float s_red[4][2];
+    __shared__ float s_norm[2];
+
+    if (d == 0) {
+        float g_acc = 0.0f;
+        for (int t = 0; t < C; ++t) {
+            if (t < c_actual) {
+                g_acc += g_buf[(t0 + t) * 32 + vh];
+                s_beta[t] = beta_buf[(t0 + t) * 32 + vh];
+            } else {
+                s_beta[t] = 0.0f;
+            }
+            s_g[t] = g_acc;
+        }
+        decay_chunk_out[ch_idx] = expf(g_acc);
+    }
+    __syncthreads();
+
+    if (d < C) {
+        g_cum_out[vec_base + d]      = s_g[d];
+        beta_chunk_out[vec_base + d] = s_beta[d];
+    }
+    const float g_last = s_g[C - 1];
+    const float q_scale = 1.0f / sqrtf(float(D));
+    const int warp = d >> 5;
+    const int lane = d & 31;
+
+    auto to_gemm = [](float x) -> GemmInT {
+        if constexpr (std::is_same_v<GemmInT, half>) return __float2half(x);
+        else return x;
+    };
+
+    const int cq = kh * D + d;
+    const int ck = ModelConfig::GDN_K_DIM + cq;
+    const int cv = 2 * ModelConfig::GDN_K_DIM + vh * D + d;
+    const float qw0 = __half2float(__ldg(conv_w + cq * 4 + 0));
+    const float qw1 = __half2float(__ldg(conv_w + cq * 4 + 1));
+    const float qw2 = __half2float(__ldg(conv_w + cq * 4 + 2));
+    const float qw3 = __half2float(__ldg(conv_w + cq * 4 + 3));
+    const float kw0 = __half2float(__ldg(conv_w + ck * 4 + 0));
+    const float kw1 = __half2float(__ldg(conv_w + ck * 4 + 1));
+    const float kw2 = __half2float(__ldg(conv_w + ck * 4 + 2));
+    const float kw3 = __half2float(__ldg(conv_w + ck * 4 + 3));
+    const float vw0 = __half2float(__ldg(conv_w + cv * 4 + 0));
+    const float vw1 = __half2float(__ldg(conv_w + cv * 4 + 1));
+    const float vw2 = __half2float(__ldg(conv_w + cv * 4 + 2));
+    const float vw3 = __half2float(__ldg(conv_w + cv * 4 + 3));
+
+    auto raw_rd = [&](int pos, int ch) -> float {
+        if (pos < 0) {
+            return __half2float(__ldg(conv_state_in + static_cast<size_t>(ch) * 3 + (3 + pos)));
+        }
+        return __half2float(__ldg(qkv_raw + static_cast<size_t>(pos) * C_QKV + ch));
+    };
+
+    float qh0 = raw_rd(t0 - 3, cq), qh1 = raw_rd(t0 - 2, cq), qh2 = raw_rd(t0 - 1, cq);
+    float kh0 = raw_rd(t0 - 3, ck), kh1 = raw_rd(t0 - 2, ck), kh2 = raw_rd(t0 - 1, ck);
+    float vh0 = raw_rd(t0 - 3, cv), vh1 = raw_rd(t0 - 2, cv), vh2 = raw_rd(t0 - 1, cv);
+
+    for (int t = 0; t < C; ++t) {
+        const size_t off = mat_base + static_cast<size_t>(t) * D + d;
+        if (t >= c_actual) {
+            q_norm_out[off]   = to_gemm(0.0f);
+            k_norm_out[off]   = to_gemm(0.0f);
+            v_scaled_out[off] = to_gemm(0.0f);
+            k_scaled_out[off] = to_gemm(0.0f);
+            q_scaled_out[off] = to_gemm(0.0f);
+            k_end_out[off]    = to_gemm(0.0f);
+            continue;
+        }
+        const int tg = t0 + t;
+        const float qh3 = __half2float(__ldg(qkv_raw + static_cast<size_t>(tg) * C_QKV + cq));
+        const float kh3 = __half2float(__ldg(qkv_raw + static_cast<size_t>(tg) * C_QKV + ck));
+        const float vh3 = __half2float(__ldg(qkv_raw + static_cast<size_t>(tg) * C_QKV + cv));
+        const float qy = qw0 * qh0 + qw1 * qh1 + qw2 * qh2 + qw3 * qh3;
+        const float ky = kw0 * kh0 + kw1 * kh1 + kw2 * kh2 + kw3 * kh3;
+        const float vy = vw0 * vh0 + vw1 * vh1 + vw2 * vh2 + vw3 * vh3;
+        qh0 = qh1; qh1 = qh2; qh2 = qh3;
+        kh0 = kh1; kh1 = kh2; kh2 = kh3;
+        vh0 = vh1; vh1 = vh2; vh2 = vh3;
+        float qv = qy / (1.0f + __expf(-qy));
+        float kv = ky / (1.0f + __expf(-ky));
+        float vv = vy / (1.0f + __expf(-vy));
+
+        float qsq = qv * qv;
+        float ksq = kv * kv;
+        #pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+            qsq += __shfl_down_sync(0xFFFFFFFFu, qsq, s);
+            ksq += __shfl_down_sync(0xFFFFFFFFu, ksq, s);
+        }
+        if (lane == 0) { s_red[warp][0] = qsq; s_red[warp][1] = ksq; }
+        __syncthreads();
+        if (d == 0) {
+            float qt = s_red[0][0] + s_red[1][0] + s_red[2][0] + s_red[3][0];
+            float kt = s_red[0][1] + s_red[1][1] + s_red[2][1] + s_red[3][1];
+            s_norm[0] = rsqrtf(qt + 1e-6f) * q_scale;
+            s_norm[1] = rsqrtf(kt + 1e-6f);
+        }
+        __syncthreads();
+
+        qv *= s_norm[0];
+        kv *= s_norm[1];
+        const float gt = s_g[t];
+        const float bt = s_beta[t];
+        const float exp_gt = expf(gt);
+        const float exp_end = expf(g_last - gt);
+
+        q_norm_out[off]   = to_gemm(qv);
+        k_norm_out[off]   = to_gemm(kv);
+        v_scaled_out[off] = to_gemm(bt * vv);
+        k_scaled_out[off] = to_gemm(bt * exp_gt * kv);
+        q_scaled_out[off] = to_gemm(exp_gt * qv);
+        k_end_out[off]    = to_gemm(exp_end * kv);
+    }
+}
+
 // Step 2: FLA-style 4-Level Block Inverse M = (I + A)^(-1) [64x64] in 21 KiB Smem (ZERO stack, 23x faster!)
 //   - Masks qk_to_lintra in-place: L_intra[i, j] = (i >= j) ? QK[i, j] * exp(g[i] - g[j]) : 0
 //   - Computes exact unit lower-triangular inverse M = (I + A)^(-1) via 16x16 -> 32x32 -> 64x64 block doubling
@@ -1564,6 +1750,15 @@ void gdn_f16_to_f32_state_kernel(const half* __restrict__ src, float* __restrict
     if (i < n) dst[i] = __half2float(__ldg(src + i));
 }
 
+// At M=2048 WMMA WY needs under 182 MiB; EXL3 needs at most 128 MiB.
+static size_t gdn_linear_scratch_bytes(void* scratch, int M) {
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+    if (ScopedScratchRange::contains(scratch) && M > 1024 && M <= 2048)
+        return 192ULL << 20;
+#endif
+    return M > 1024 ? (448ULL << 20) : (224ULL << 20);
+}
+
 static void launch_gdn_wy_prefill(
     const float* qkv_conv_f32,
     const float* g_f32,
@@ -1577,8 +1772,17 @@ static void launch_gdn_wy_prefill(
     cudaStream_t stream,
     bool reset_per_64,
     uint32_t span_reset_mask = 0u,
-    const half* s_anchor_layer_f16 = nullptr
+    const half* s_anchor_layer_f16 = nullptr,
+    const float** out_o_chunks_ptr = nullptr,
+    const half** out_o_intra_f16_ptr = nullptr,
+    const half* qkv_raw_f16 = nullptr,
+    const half* conv_w = nullptr,
+    const half* conv_state_in = nullptr,
+    bool use_fused_conv_norm = false,
+    bool bypass_scatter = false
 ) {
+    if (out_o_chunks_ptr != nullptr) *out_o_chunks_ptr = nullptr;
+    if (out_o_intra_f16_ptr != nullptr) *out_o_intra_f16_ptr = nullptr;
     constexpr int C = GDN_WY_CHUNK;
     constexpr int D = ModelConfig::GDN_K_HEAD_DIM; // 128
     const int num_chunks = (M + C - 1) / C;
@@ -1586,7 +1790,7 @@ static void launch_gdn_wy_prefill(
     const size_t mat_elems = static_cast<size_t>(total_ch) * C * D;
     const size_t sq_elems  = static_cast<size_t>(total_ch) * C * C;
 
-    ScratchBumpAllocator sb(wy_scratch, (M > 1024) ? (448ULL << 20) : (224ULL << 20));
+    ScratchBumpAllocator sb(wy_scratch, gdn_linear_scratch_bytes(wy_scratch, M));
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
     auto* q_norm_f16   = sb.alloc_typed<half>(mat_elems);
     auto* k_norm_f16   = sb.alloc_typed<half>(mat_elems);
@@ -1616,15 +1820,29 @@ static void launch_gdn_wy_prefill(
 
     // 1. Normalize & prepare chunked tensors
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-    gdn_wy_norm_prep_kernel<half><<<dim3(num_chunks, 32), 128, 0, stream>>>(
-        qkv_conv_f32, g_f32, beta_f32,
-        q_norm_f16, k_norm_f16, v_scaled_f16, k_scaled_f16, q_scaled_f16, k_end_f16,
-        g_cum, beta_chunk, decay_ch, M);
+    if (use_fused_conv_norm) {
+        gdn_wy_conv_norm_prep_fused_kernel<half><<<dim3(num_chunks, 32), 128, 0, stream>>>(
+            qkv_raw_f16, conv_w, conv_state_in, g_f32, beta_f32,
+            q_norm_f16, k_norm_f16, v_scaled_f16, k_scaled_f16, q_scaled_f16, k_end_f16,
+            g_cum, beta_chunk, decay_ch, M);
+    } else {
+        gdn_wy_norm_prep_kernel<half><<<dim3(num_chunks, 32), 128, 0, stream>>>(
+            qkv_conv_f32, g_f32, beta_f32,
+            q_norm_f16, k_norm_f16, v_scaled_f16, k_scaled_f16, q_scaled_f16, k_end_f16,
+            g_cum, beta_chunk, decay_ch, M);
+    }
 #else
-    gdn_wy_norm_prep_kernel<float><<<dim3(num_chunks, 32), 128, 0, stream>>>(
-        qkv_conv_f32, g_f32, beta_f32,
-        q_norm, k_norm, v_scaled, k_scaled, q_scaled, k_end,
-        g_cum, beta_chunk, decay_ch, M);
+    if (use_fused_conv_norm) {
+        gdn_wy_conv_norm_prep_fused_kernel<float><<<dim3(num_chunks, 32), 128, 0, stream>>>(
+            qkv_raw_f16, conv_w, conv_state_in, g_f32, beta_f32,
+            q_norm, k_norm, v_scaled, k_scaled, q_scaled, k_end,
+            g_cum, beta_chunk, decay_ch, M);
+    } else {
+        gdn_wy_norm_prep_kernel<float><<<dim3(num_chunks, 32), 128, 0, stream>>>(
+            qkv_conv_f32, g_f32, beta_f32,
+            q_norm, k_norm, v_scaled, k_scaled, q_scaled, k_end,
+            g_cum, beta_chunk, decay_ch, M);
+    }
 #endif
 
     // 2. Batched Tensor-Core KK = K_n @ K_n^T and QK = Q_n @ K_n^T across ALL chunks & heads
@@ -1716,7 +1934,10 @@ static void launch_gdn_wy_prefill(
             o_intra_f16, CUDA_R_16F, D, stride_mat,
             total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
-    {
+    if (out_o_chunks_ptr != nullptr && bypass_scatter) {
+        *out_o_chunks_ptr = o_inter_ptr;
+        if (out_o_intra_f16_ptr != nullptr) *out_o_intra_f16_ptr = o_intra_f16;
+    } else {
         const int total_out = M * 32 * D;
         gdn_wy_scatter_out_kernel<<<(total_out + 255) / 256, 256, 0, stream>>>(
             o_inter_ptr, core_f32, M, o_intra_f16);
@@ -1815,8 +2036,12 @@ static void launch_gdn_wy_prefill(
 #endif
 
     // 5. Scatter [num_chunks, 32, 64, 128] -> core_f32 [M, 32, 128]
-    const int total_out = M * 32 * D;
-    gdn_wy_scatter_out_kernel<<<(total_out + 255) / 256, 256, 0, stream>>>(o_chunks, core_f32, M);
+    if (out_o_chunks_ptr != nullptr && bypass_scatter) {
+        *out_o_chunks_ptr = o_chunks;
+    } else {
+        const int total_out = M * 32 * D;
+        gdn_wy_scatter_out_kernel<<<(total_out + 255) / 256, 256, 0, stream>>>(o_chunks, core_f32, M);
+    }
 }
 
 // ============================================================================
@@ -1832,7 +2057,9 @@ void gdn_sigmoid_gated_rmsnorm_wht_kernel(
     const float* __restrict__ norm_w,  // [128] FP32 (NO +1 bias!)
     const half* __restrict__ out_suh,  // [4096] FP16 (or nullptr to skip WHT)
     half* __restrict__ out_f16,        // [M, 4096] FP16 (pre-rotated for out_proj if out_suh != nullptr!)
-    int M
+    int M,
+    bool core_is_chunked = false,
+    const half* core_intra_f16 = nullptr
 ) {
     const int m = blockIdx.x;
     const int vh = blockIdx.y;
@@ -1840,7 +2067,16 @@ void gdn_sigmoid_gated_rmsnorm_wht_kernel(
     const int d = threadIdx.x; // 0..127
     const size_t idx = (static_cast<size_t>(m) * 32 + vh) * 128 + d;
 
-    const float x = core[idx];
+    float x;
+    if (core_is_chunked) {
+        const int c_chunk = m >> 6;
+        const int t_chunk = m & 63;
+        const size_t src = ((static_cast<size_t>(c_chunk) * 32 + vh) * GDN_WY_CHUNK + static_cast<size_t>(t_chunk)) * 128 + d;
+        x = core ? core[src] : 0.0f;
+        if (core_intra_f16 != nullptr) x += __half2float(core_intra_f16[src]);
+    } else {
+        x = core[idx];
+    }
     float sq = x * x;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
@@ -1881,7 +2117,7 @@ void gdn_sigmoid_gated_rmsnorm_wht_kernel(
     }
 }
 
-void launch_gdn_forward(
+static void launch_gdn_forward_impl(
     const half* x_f16,
     const GDNWeights& gdn,
     int gdn_ord,
@@ -1901,7 +2137,8 @@ void launch_gdn_forward(
     const half* s_anchor_layer_f16,
     const int32_t* d_branch_b_idx,
     float* const* batch_gdn_state_ptrs,
-    half* const*  batch_gdn_conv_ptrs
+    half* const*  batch_gdn_conv_ptrs,
+    const GdnFusionFlags& flags
 ) {
     ScratchBumpAllocator sb(scratch, (M > 1024) ? (640ULL << 20) : (340ULL << 20));
     auto* qkv_raw_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::GDN_QKV_DIM);
@@ -1913,7 +2150,7 @@ void launch_gdn_forward(
     auto* beta_f32    = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::GDN_NUM_V_HEADS);
     auto* core_f32    = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::GDN_V_DIM);
     auto* normed_f16  = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::GDN_V_DIM);
-    void* lin_scratch = sb.alloc((M > 1024) ? (448ULL << 20) : (224ULL << 20));
+    void* lin_scratch = sb.alloc(gdn_linear_scratch_bytes(scratch, M));
 
 #if defined(__HIP_PLATFORM_AMD__)
     // Single-stream on HIP avoids 60 cross-stream MES event syncs per decode step for a 3.7 us kernel!
@@ -1940,6 +2177,10 @@ void launch_gdn_forward(
     spec.w[1] = &gdn.in_proj_z;   spec.y_f32[1] = z_f32;
     const bool fuse_m1_conv = (M == 1 && !speculative_verify && !is_batch_mode &&
                                exl3_multi_proj_fusible(spec, M));
+    const bool use_fused_conv_norm =
+        flags.fused_conv_norm &&
+        !is_batch_mode && M >= 32 && !speculative_verify &&
+        !reset_per_64 && photon_gate == nullptr;
 
     // 1. Fused EXL3 6-bpw projections: in_proj_qkv (2048->8192) + in_proj_z (2048->4096) in 3 launches
     //    When M==1 and !speculative_verify, fuses causal conv1d + SiLU into reduce epilogue (-30 launches!)
@@ -2029,11 +2270,13 @@ void launch_gdn_forward(
             gdn_causal_conv1d_silu_batch_kernel<<<dim3(ModelConfig::GDN_QKV_DIM / 128, M), 128, 0, stream>>>(
                 qkv_raw_f16, gdn.conv1d, batch_gdn_conv_ptrs, gdn_ord, qkv_conv_f32, M);
         } else if (M > GDN_MAX_DEC_M) {
-            gdn_causal_conv1d_silu_prefill_kernel<<<dim3(ModelConfig::GDN_QKV_DIM / 256, M), 256, 0, stream>>>(
-                qkv_raw_f16, gdn.conv1d, conv_in, conv_out, qkv_conv_f32, M, reset_per_64, (photon_gate != nullptr), span_reset_mask);
-            if (!reset_per_64) {
-                gdn_conv1d_update_tail_kernel<<<ModelConfig::GDN_QKV_DIM / 256, 256, 0, stream>>>(
-                    qkv_raw_f16, conv_in, conv_out, M);
+            if (!use_fused_conv_norm) {
+                gdn_causal_conv1d_silu_prefill_kernel<<<dim3(ModelConfig::GDN_QKV_DIM / 256, M), 256, 0, stream>>>(
+                    qkv_raw_f16, gdn.conv1d, conv_in, conv_out, qkv_conv_f32, M, reset_per_64, (photon_gate != nullptr), span_reset_mask);
+                if (!reset_per_64) {
+                    gdn_conv1d_update_tail_kernel<<<ModelConfig::GDN_QKV_DIM / 256, 256, 0, stream>>>(
+                        qkv_raw_f16, conv_in, conv_out, M);
+                }
             }
         } else {
             gdn_causal_conv1d_silu_kernel<<<ModelConfig::GDN_QKV_DIM / 128, 128, 0, stream>>>(
@@ -2067,6 +2310,8 @@ void launch_gdn_forward(
             qkv_conv_f32, photon_gate->v_scale, M);
     }
 
+    const float* wy_o_chunks = nullptr;
+    const half* wy_o_intra_f16 = nullptr;
     if (is_batch_mode) {
         dim3 grid_sweep_b(ModelConfig::GDN_NUM_V_HEADS, ModelConfig::GDN_V_HEAD_DIM / 32, M);
         gdn_register_sweep_batch_kernel<<<grid_sweep_b, 256, 0, stream>>>(
@@ -2079,7 +2324,13 @@ void launch_gdn_forward(
     } else if (M >= 32 && !speculative_verify) {
         launch_gdn_wy_prefill(
             qkv_conv_f32, g_f32, beta_f32, s_in, s_out, core_f32,
-            lin_scratch, cublas, M, stream, reset_per_64, span_reset_mask, s_anchor_layer_f16);
+            lin_scratch, cublas, M, stream, reset_per_64, span_reset_mask, s_anchor_layer_f16,
+            &wy_o_chunks, &wy_o_intra_f16, qkv_raw_f16, gdn.conv1d, conv_in, use_fused_conv_norm, flags.bypass_scatter && !reset_per_64 && photon_gate == nullptr);
+        if (use_fused_conv_norm) {
+            // Deferred until after fused norm-prep read conv_in (conv_out aliases conv_in in prefill).
+            gdn_conv1d_update_tail_kernel<<<ModelConfig::GDN_QKV_DIM / 256, 256, 0, stream>>>(
+                qkv_raw_f16, conv_in, conv_out, M);
+        }
     } else {
         dim3 grid_sweep(ModelConfig::GDN_NUM_V_HEADS, ModelConfig::GDN_V_HEAD_DIM / 32);
         gdn_register_sweep_kernel<<<grid_sweep, 256, 0, stream>>>(
@@ -2093,17 +2344,78 @@ void launch_gdn_forward(
 
     // 5. Fused Sigmoid GatedRMSNorm + WHT128(out_proj.suh) -> out_proj (6-bpw, 4096 -> 2048, FP32 output)
     dim3 grid_norm(M, ModelConfig::GDN_NUM_V_HEADS);
+    const bool core_is_chunked = (wy_o_chunks != nullptr || wy_o_intra_f16 != nullptr);
+    const float* core_for_norm = core_is_chunked ? wy_o_chunks : core_f32;
     if (M <= GDN_MAX_DEC_M) {
         gdn_sigmoid_gated_rmsnorm_wht_kernel<<<grid_norm, 128, 0, stream>>>(
-            core_f32, z_f32, gdn.norm, gdn.out_proj.suh, normed_f16, M);
+            core_for_norm, z_f32, gdn.norm, gdn.out_proj.suh, normed_f16, M,
+            core_is_chunked, wy_o_intra_f16);
         launch_exl3_linear_prerotated(normed_f16, lin_scratch, gdn.out_proj, out_f32, nullptr, M, stream);
     } else {
+        const bool fused_wht = flags.prefill_fused_wht && !reset_per_64 && photon_gate == nullptr;
         gdn_sigmoid_gated_rmsnorm_wht_kernel<<<grid_norm, 128, 0, stream>>>(
-            core_f32, z_f32, gdn.norm, nullptr, normed_f16, M);
-        launch_exl3_linear(normed_f16, lin_scratch, gdn.out_proj, out_f32, nullptr, M, stream);
+            core_for_norm, z_f32, gdn.norm, fused_wht ? gdn.out_proj.suh : nullptr, normed_f16, M,
+            core_is_chunked, wy_o_intra_f16);
+        if (fused_wht) {
+            launch_exl3_linear_prerotated(normed_f16, lin_scratch, gdn.out_proj, out_f32, nullptr, M, stream);
+        } else {
+            launch_exl3_linear(normed_f16, lin_scratch, gdn.out_proj, out_f32, nullptr, M, stream);
+        }
     }
 
     HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_gdn_forward(
+    const half* x_f16,
+    const GDNWeights& gdn,
+    int gdn_ord,
+    DualSlotRecurrentState& state,
+    bool speculative_verify,
+    float* out_f32,
+    void* scratch,
+    cublasHandle_t cublas,
+    int M,
+    cudaStream_t stream,
+    cudaStream_t stream_aux,
+    cudaEvent_t ev_fork,
+    cudaEvent_t ev_join,
+    const PhotonGdnLayerGate* photon_gate,
+    bool reset_per_64,
+    uint32_t span_reset_mask,
+    const half* s_anchor_layer_f16,
+    const int32_t* d_branch_b_idx,
+    float* const* batch_gdn_state_ptrs,
+    half* const*  batch_gdn_conv_ptrs
+) {
+    launch_gdn_forward_impl(
+        x_f16, gdn, gdn_ord, state, speculative_verify, out_f32, scratch, cublas,
+        M, stream, stream_aux, ev_fork, ev_join, photon_gate, reset_per_64,
+        span_reset_mask, s_anchor_layer_f16, d_branch_b_idx,
+        batch_gdn_state_ptrs, batch_gdn_conv_ptrs, gdn_default_fusion_flags());
+}
+
+// Test-only entry point: runs one GDN layer with explicit fusion flags so parity
+// tests can compare baseline (all off) and fused (all on) paths in one process.
+void launch_gdn_forward_for_test(
+    const half* x_f16,
+    const GDNWeights& gdn,
+    int gdn_ord,
+    DualSlotRecurrentState& state,
+    float* out_f32,
+    void* scratch,
+    cublasHandle_t cublas,
+    int M,
+    cudaStream_t stream,
+    bool bypass_scatter,
+    bool fused_conv_norm,
+    bool prefill_fused_wht
+) {
+    GdnFusionFlags flags{bypass_scatter, fused_conv_norm, prefill_fused_wht};
+    launch_gdn_forward_impl(
+        x_f16, gdn, gdn_ord, state, false, out_f32, scratch, cublas,
+        M, stream, nullptr, nullptr, nullptr, nullptr, false, 0xFFFFFFFFu,
+        nullptr, nullptr, nullptr, nullptr, flags);
 }
 
 // ============================================================================
