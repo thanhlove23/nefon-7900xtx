@@ -77,12 +77,29 @@ On current `main`, the gfx1100 build defaults to `kvarn-k4v2` with native `--mtp
 
 **The 262K command below enables all four performance options.** The engine leaves them off when unset. Set each variable to `1` to enable or `0` to disable, then restart the server. For example, change only `NEFON_MAC_PREFILL_SHARED_AUX=0` in the block to disable parallel shared-expert prefill. The block overrides previous shell exports. With all four enabled, one long prompt produced different outputs with and without prefix reuse. A later comparison did not reproduce the difference.
 
-| Environment variable | Effect when enabled |
-|---|---|
-| `NEFON_MTP_QSA_SEED_ONLY` | Skip unused attention output when filling the MTP prompt cache. |
-| `NEFON_MAC_MTP_ACCEPTED_SEED_ONLY` | Skip redundant attention work when refreshing accepted draft positions. |
-| `NEFON_MAC_DRAFT_TOP1_EXACT` | Select the best draft token with the original tie order when no margin is needed. |
-| `NEFON_MAC_PREFILL_SHARED_AUX` | Run shared and routed experts on separate GPU streams during eligible prefill work. |
+| Environment variable | Effect when enabled | Measured effect |
+|---|---|---|
+| ① `NEFON_MTP_QSA_SEED_ONLY` | Skip unused attention output when filling the MTP prompt cache. | Long prefill +4.1–4.3% on two prompts (131K) |
+| ② `NEFON_MAC_MTP_ACCEPTED_SEED_ONLY` | Skip redundant attention work when refreshing accepted draft positions. | No consistent standalone decode gain (131K) |
+| ③ `NEFON_MAC_DRAFT_TOP1_EXACT` | Select the best draft token with the original tie order when no margin is needed. | Decode +5.0% Korean, +2.0% English, +1.5% code (131K, approximate) |
+| ④ `NEFON_MAC_PREFILL_SHARED_AUX` | Run shared and routed experts on separate GPU streams during eligible prefill work. | Long prefill +2.47% alone, +2.1% on top of ①②③ (262K) |
+
+#### RX 7900 XTX measurements
+
+For long prompts, start with ① and ④. For Korean generation, try ③ first. Use `1` for the options you choose and `0` for the others. The individual results above come from separate tests and cannot be added together. The table below shows measured combinations. Rates are in tokens/s. Lower time to first token is better.
+
+| Metric | All off | ④ only | ①②③ | All on | All on vs off |
+|---|---:|---:|---:|---:|---:|
+| Long prefill | 4064.71 | 4165.20 | 4245.18 | 4332.42 | +6.59% |
+| Long first token (ms) | 4052.47 | 3957.54 | 3884.24 | 3814.32 | −238.15 ms |
+| Korean decode | 206.59 | 207.53 | 214.45 | 212.89 | +3.05% |
+| English decode | 208.23 | 208.57 | 209.38 | 208.88 | +0.31% |
+| Code decode | 266.62 | 268.53 | 269.60 | 269.47 | +1.07% |
+| Long decode | 161.03 | 160.14 | 160.66 | 161.78 | +0.47% |
+
+The pre-release 262K comparison used MACaQ-R EXL3, K4V2 for both caches, adaptive K3, 2,048-token chunks and lookup off. Each configuration ran twice on eight prompts with no prefix hits (64 requests). Capacity was 262,144 tokens. Actual inputs ranged from 141 to 20,801 tokens. Rates use total tokens divided by total time. First-token times are server medians. Output matched across configurations on seven of eight prompts. One long response changed. Small differences may reflect run-to-run variation. The separate 131K test used five prompts twice per setting.
+
+#### Launch with all four options
 
 ```bash
 (
