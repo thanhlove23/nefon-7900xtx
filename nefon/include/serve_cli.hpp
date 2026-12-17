@@ -107,6 +107,7 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
 
 inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
     ServeCliOptions opt;
+    [[maybe_unused]] bool mtp_format_explicit = false;
     opt.ecfg.vram_arena_mib = 0;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -176,6 +177,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             if (v != "auto" && v != "int8" && v != "kvarn-k4v4" && v != "kvarn-k4v2")
                 throw std::invalid_argument("--mtp-kv-cache must be auto, int8, kvarn-k4v4, or kvarn-k4v2");
             opt.ecfg.mtp_kv_cache_mode = std::move(v);
+            mtp_format_explicit = true;
         }
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
         else if (a == "--dflash2") { opt.ecfg.load_dflash2 = true; opt.ecfg.dflash2_path = next(); }
@@ -344,6 +346,23 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         if (opt.ecfg.t2_cache_blks < 0) opt.ecfg.t2_cache_blks = 12288;
     }
     opt.ecfg.arena_context_tokens = opt.scfg.max_context_override;
+#if defined(NEFON_HIP_WMMA_GFX1100)
+    // Keep the INT8 path for configurations that cannot use packed MTP KV.
+    auto& c = opt.ecfg;
+    if (!mtp_format_explicit && c.load_mtp && !c.vram_arena_mib &&
+        !c.min_vram && !c.load_photon && !c.photon_mode_b && !c.alloc_tier2_cold_kv &&
+        !c.load_dfly2 && !c.load_dflash2 && c.prefix_ring_file.empty() &&
+        c.prefix_spill_dir.empty() && !c.session_resume) {
+        c.mtp_kv_cache_mode = "kvarn-k4v2";
+    }
+    if (c.load_mtp && c.mtp_kv_cache_mode != "int8" && !c.max_batch_slots &&
+        !std::getenv("NEFON_MAX_BATCH"))
+        c.max_batch_slots = 1;
+    // The joint allocator needs a finite target even for a bare --mtp.
+    if (c.load_mtp && c.mtp_kv_cache_mode != "int8" && !c.vram_arena_mib &&
+        !c.arena_context_tokens && !c.vram_kv_cap_override)
+        c.arena_context_tokens = 262144;
+#endif
     if (opt.ecfg.mtp_kv_cache_mode!="int8" && !opt.ecfg.load_mtp)
         throw std::invalid_argument("--mtp-kv-cache auto or packed format requires --mtp");
     if (opt.ecfg.mtp_kv_cap_explicit && !opt.ecfg.load_mtp)
@@ -357,6 +376,9 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
 }
 
 inline void print_serve_usage() {
+#if defined(NEFON_HIP_WMMA_GFX1100)
+    std::puts("MTP KV default: kvarn-k4v2 for native MTP with automatic VRAM sizing and RAM-only cache; int8 for incompatible modes.");
+#endif
     std::printf("Usage: nefon-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
                 "[--model-id <name>] [--device 0] [--vram-arena-mib <auto|MiB>] "
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "

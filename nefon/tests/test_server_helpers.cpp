@@ -818,6 +818,27 @@ void test_mmap_memory_cli() {
     check(threw, "CLI rejects combining --prefix-ring-file and --prefix-spill-dir");
 }
 
+void test_mtp_format_default() {
+    const char* native[] = {"nefon-serve", "--mtp", "--max-context", "131072"};
+    const auto cfg = parse_serve_cli(2, native).ecfg;
+#if defined(NEFON_HIP_WMMA_GFX1100)
+    check(cfg.mtp_kv_cache_mode == "kvarn-k4v2" && cfg.arena_context_tokens == 262144,
+          "native MTP defaults to K4V2 with joint sizing");
+    check(parse_serve_cli(4, native).ecfg.arena_context_tokens == 131072, "respect explicit context");
+#else
+    check(cfg.mtp_kv_cache_mode == "int8", "unsupported backends keep INT8");
+#endif
+    check(parse_serve_cli(1, native).ecfg.mtp_kv_cache_mode == "int8", "no packed KV without MTP");
+    for (auto format : {"int8", "kvarn-k4v2", "kvarn-k4v4", "auto"}) {
+        const char* args[] = {"nefon-serve", "--mtp-kv-cache", format, "--mtp"};
+        check(parse_serve_cli(4, args).ecfg.mtp_kv_cache_mode == format, "respect explicit MTP format");
+    }
+    for (auto mode : {"--min-vram", "--tier2-kv", "--session-resume"}) {
+        const char* args[] = {"nefon-serve", "--mtp", mode};
+        check(parse_serve_cli(3, args).ecfg.mtp_kv_cache_mode == "int8", "legacy MTP compatibility");
+    }
+}
+
 void test_min_vram_opt_in_cli() {
     // 1. Default invocation MUST keep min_vram / tier2 / t2_idx_int8 OFF (strictly opt-in!)
     {
@@ -1065,6 +1086,7 @@ int main() {
     test_adaptive_spec_controller();
     test_photon_dsa_and_prefill_cli();
     test_multimodal_cli_and_anthropic_blocks();
+    test_mtp_format_default();
     test_min_vram_opt_in_cli();
     test_web_ui_telemetry();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);

@@ -73,7 +73,7 @@ Check `http://127.0.0.1:8080/health` and `/api/stats` after launch. The APIs are
 
 For the optional v0.4.17 text-only profile, build MACaQ as above, set `MODEL_DIR` and use this launch command with port 8080 free. It requires the original BF16 PLE, a RAM prefix ring and enough VRAM for 262,144 tokens in both caches. Startup fails if capacity falls short. Image inputs, MRoPE and disk prefix spill are unsupported in this profile.
 
-The engine defaults to INT8 for MTP. This profile explicitly selects K4V2 for both caches. Experimental `--mtp-kv-cache auto` prefers K4V4 when it fits, then K4V2. Check `mtp_kv_cache`, `mtp_kv_resident_tokens` and `effective_max_context` at `/health` after startup.
+On current `main`, the gfx1100 build defaults to `kvarn-k4v2` with native `--mtp`, automatic VRAM sizing and RAM-only prefix caching. Incompatible modes such as `--min-vram`, Tier 2 and persistent prefix storage retain INT8. Use `--mtp-kv-cache int8` to select the previous behavior. The published `v0.4.17` tag defaults to INT8, so the command below explicitly sets both caches to K4V2. Experimental `--mtp-kv-cache auto` prefers K4V4 when it fits, then K4V2. Check `mtp_kv_cache`, `mtp_kv_resident_tokens` and `effective_max_context` at `/health` after startup.
 
 **The 262K command below enables all four performance options.** The engine leaves them off when unset. Set each variable to `1` to enable or `0` to disable, then restart the server. For example, change only `NEFON_MAC_PREFILL_SHARED_AUX=0` in the block to disable parallel shared-expert prefill. The block overrides previous shell exports. With all four enabled, one long prompt produced different outputs with and without prefix reuse. A later comparison did not reproduce the difference.
 
