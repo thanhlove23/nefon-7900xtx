@@ -75,6 +75,15 @@ For the optional v0.4.17 text-only profile, build MACaQ as above, set `MODEL_DIR
 
 The engine defaults to INT8 for MTP. This profile explicitly selects K4V2 for both caches. Experimental `--mtp-kv-cache auto` prefers K4V4 when it fits, then K4V2. Check `mtp_kv_cache`, `mtp_kv_resident_tokens` and `effective_max_context` at `/health` after startup.
 
+**The 262K command below enables all four performance options.** The engine leaves them off when unset. Set each variable to `1` to enable or `0` to disable, then restart the server. For example, change only `NEFON_MAC_PREFILL_SHARED_AUX=0` in the block to disable parallel shared-expert prefill. The block overrides previous shell exports. With all four enabled, one long prompt produced different outputs with and without prefix reuse. A later comparison did not reproduce the difference.
+
+| Environment variable | Effect when enabled |
+|---|---|
+| `NEFON_MTP_QSA_SEED_ONLY` | Skip unused attention output when filling the MTP prompt cache. |
+| `NEFON_MAC_MTP_ACCEPTED_SEED_ONLY` | Skip redundant attention work when refreshing accepted draft positions. |
+| `NEFON_MAC_DRAFT_TOP1_EXACT` | Select the best draft token with the original tie order when no margin is needed. |
+| `NEFON_MAC_PREFILL_SHARED_AUX` | Run shared and routed experts on separate GPU streams during eligible prefill work. |
+
 ```bash
 (
   unset NEFON_KV_CACHE
@@ -83,7 +92,10 @@ The engine defaults to INT8 for MTP. This profile explicitly selects K4V2 for bo
   export NEFON_HIP_HC_RMS4_SINGLEPASS=1 NEFON_HIP_GDN_BYPASS_SCATTER=1 NEFON_HIP_GDN_FUSED_CONV_NORM=1 NEFON_HIP_MTP_FUSED_NORM_WHT=1
   export NEFON_QSA_FUSED_IDX_PF=1 NEFON_QSA_FUSED_INDEXER=1 NEFON_QSA_IDX_REG_F16=1 NEFON_QSA_KVARN_UINT4=1 NEFON_QSA_Q_F16_DIRECT=1
   export NEFON_W5_TRIM_LAZY=1 NEFON_W5_SHARE_MTP_ROTOR=1 NEFON_W5_RELOCATE_REPLAY=1 NEFON_W5_VRAM_CANARIES=0
-  export NEFON_MTP_QSA_SEED_ONLY=0 NEFON_MAC_MTP_ACCEPTED_SEED_ONLY=0 NEFON_MAC_DRAFT_TOP1_EXACT=0 NEFON_MAC_PREFILL_SHARED_AUX=0
+  export NEFON_MTP_QSA_SEED_ONLY=1
+  export NEFON_MAC_MTP_ACCEPTED_SEED_ONLY=1
+  export NEFON_MAC_DRAFT_TOP1_EXACT=1
+  export NEFON_MAC_PREFILL_SHARED_AUX=1
   ./nefon/build/nefon-serve \
     --model "$MODEL_DIR" --model-id qwen4-35b-a3b-macaq-r-exl3 \
     --host 127.0.0.1 --port 8080 --max-batch 1 \

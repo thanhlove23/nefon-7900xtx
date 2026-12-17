@@ -75,6 +75,15 @@ v0.4.17의 텍스트 전용 설정입니다. 위와 같이 MACaQ를 빌드하고
 
 엔진의 MTP 기본값은 INT8입니다. 아래 명령은 두 캐시를 K4V2로 지정합니다. 실험 옵션 `--mtp-kv-cache auto`는 전체 용량을 확보할 수 있으면 K4V4를 우선하고, 부족하면 K4V2를 선택합니다. 기동 후 `/health`에서 `mtp_kv_cache`, `mtp_kv_resident_tokens`, `effective_max_context`를 확인하세요.
 
+**아래 262K 명령은 네 가지 성능 옵션을 모두 켭니다.** 엔진에서 직접 실행하면 기본값은 모두 꺼짐입니다. 각 환경변수에서 `1`은 켜기, `0`은 끄기입니다. 예를 들어 공유 전문가 병렬화만 끄려면 아래에서 `NEFON_MAC_PREFILL_SHARED_AUX=0`으로 바꿔 서버를 다시 시작하세요. 기존 셸에서 먼저 export해도 아래 명령의 값이 우선합니다. 네 옵션을 모두 켠 장문 시험 한 건에서 프리픽스 재사용 여부에 따라 답이 달라졌고, 후속 비교에서는 재현되지 않았습니다.
+
+| 환경변수 | 켰을 때 동작 |
+|---|---|
+| `NEFON_MTP_QSA_SEED_ONLY` | 프롬프트에서 MTP 캐시를 채울 때 사용하지 않는 어텐션 출력을 생략합니다. |
+| `NEFON_MAC_MTP_ACCEPTED_SEED_ONLY` | 수락한 초안의 MTP 캐시를 갱신할 때 불필요한 어텐션 연산을 생략합니다. |
+| `NEFON_MAC_DRAFT_TOP1_EXACT` | 점수 차가 필요 없는 초안 탐색에서 동점 처리 순서를 유지하며 1위만 찾습니다. |
+| `NEFON_MAC_PREFILL_SHARED_AUX` | 프리필 중 공유 전문가와 라우팅된 전문가를 별도 GPU 스트림에서 병렬로 실행합니다. |
+
 ```bash
 (
   unset NEFON_KV_CACHE
@@ -83,7 +92,10 @@ v0.4.17의 텍스트 전용 설정입니다. 위와 같이 MACaQ를 빌드하고
   export NEFON_HIP_HC_RMS4_SINGLEPASS=1 NEFON_HIP_GDN_BYPASS_SCATTER=1 NEFON_HIP_GDN_FUSED_CONV_NORM=1 NEFON_HIP_MTP_FUSED_NORM_WHT=1
   export NEFON_QSA_FUSED_IDX_PF=1 NEFON_QSA_FUSED_INDEXER=1 NEFON_QSA_IDX_REG_F16=1 NEFON_QSA_KVARN_UINT4=1 NEFON_QSA_Q_F16_DIRECT=1
   export NEFON_W5_TRIM_LAZY=1 NEFON_W5_SHARE_MTP_ROTOR=1 NEFON_W5_RELOCATE_REPLAY=1 NEFON_W5_VRAM_CANARIES=0
-  export NEFON_MTP_QSA_SEED_ONLY=0 NEFON_MAC_MTP_ACCEPTED_SEED_ONLY=0 NEFON_MAC_DRAFT_TOP1_EXACT=0 NEFON_MAC_PREFILL_SHARED_AUX=0
+  export NEFON_MTP_QSA_SEED_ONLY=1
+  export NEFON_MAC_MTP_ACCEPTED_SEED_ONLY=1
+  export NEFON_MAC_DRAFT_TOP1_EXACT=1
+  export NEFON_MAC_PREFILL_SHARED_AUX=1
   ./nefon/build/nefon-serve \
     --model "$MODEL_DIR" --model-id qwen4-35b-a3b-macaq-r-exl3 \
     --host 127.0.0.1 --port 8080 --max-batch 1 \
