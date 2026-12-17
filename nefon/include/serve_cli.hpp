@@ -167,9 +167,15 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
         else if (a == "--mtp") opt.ecfg.load_mtp = true;
         else if (a == "--mtp-kv-cap") {
-            int cap = std::stoi(next());
-            if (cap < 256) throw std::invalid_argument("--mtp-kv-cap must be >= 256");
-            opt.ecfg.mtp_kv_cap = cap;
+            opt.ecfg.mtp_kv_cap=integer(false);
+            if (opt.ecfg.mtp_kv_cap < 256) throw std::invalid_argument("--mtp-kv-cap must be >= 256");
+            opt.ecfg.mtp_kv_cap_explicit=true;
+        }
+        else if (a == "--mtp-kv-cache") {
+            std::string v = next();
+            if (v != "auto" && v != "int8" && v != "kvarn-k4v4" && v != "kvarn-k4v2")
+                throw std::invalid_argument("--mtp-kv-cache must be auto, int8, kvarn-k4v4, or kvarn-k4v2");
+            opt.ecfg.mtp_kv_cache_mode = std::move(v);
         }
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
         else if (a == "--dflash2") { opt.ecfg.load_dflash2 = true; opt.ecfg.dflash2_path = next(); }
@@ -338,6 +344,10 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         if (opt.ecfg.t2_cache_blks < 0) opt.ecfg.t2_cache_blks = 12288;
     }
     opt.ecfg.arena_context_tokens = opt.scfg.max_context_override;
+    if (opt.ecfg.mtp_kv_cache_mode!="int8" && !opt.ecfg.load_mtp)
+        throw std::invalid_argument("--mtp-kv-cache auto or packed format requires --mtp");
+    if (opt.ecfg.mtp_kv_cap_explicit && !opt.ecfg.load_mtp)
+        throw std::invalid_argument("--mtp-kv-cap requires --mtp");
     opt.scfg.photon_threshold = opt.ecfg.photon_threshold;
     if (opt.scfg.vision_min_pixels > opt.scfg.vision_max_pixels)
         throw std::invalid_argument("--vision-min-pixels must not exceed --vision-max-pixels");
@@ -359,7 +369,7 @@ inline void print_serve_usage() {
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
-                "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] "
+                "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--mtp-kv-cache <auto|int8|kvarn-k4v4|kvarn-k4v2>] [--max-batch <1..8>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"

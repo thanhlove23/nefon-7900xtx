@@ -1,4 +1,4 @@
-# Nefon — RX 7900 XTX (`v0.4.16`)
+# Nefon — RX 7900 XTX (`v0.4.17`)
 
 **Language**: **English** | [한국어](README.ko.md)
 
@@ -68,6 +68,30 @@ unset NEFON_KV_CACHE
 Each example uses an automatically sized VRAM arena, an 8 GiB host prefix ring and MTP draft 3. The 262,144-token values are upper bounds, not guaranteed capacity: available VRAM and other allocations determine the actual capacity. Reduce the prefix ring if host memory is limited. K4V4 and K4V2 are lossy; evaluate quality for your workload. `NEFON_KV_CACHE` is unset so an inherited value cannot override the selected mode.
 
 Check `http://127.0.0.1:8080/health` and `/api/stats` after launch. The APIs are available at `/v1/chat/completions` and `/v1/messages`. See [nefon/README.md](nefon/README.md) for engine details.
+
+### MACaQ 262K
+
+For the optional v0.4.17 text-only profile, build MACaQ as above, set `MODEL_DIR` and use this launch command with port 8080 free. It requires the original BF16 PLE, a RAM prefix ring and enough VRAM for 262,144 tokens in both caches. Startup fails if capacity falls short. Image inputs, MRoPE and disk prefix spill are unsupported in this profile.
+
+The engine defaults to INT8 for MTP. This profile explicitly selects K4V2 for both caches. Experimental `--mtp-kv-cache auto` prefers K4V4 when it fits, then K4V2. Check `mtp_kv_cache`, `mtp_kv_resident_tokens` and `effective_max_context` at `/health` after startup.
+
+```bash
+(
+  unset NEFON_KV_CACHE
+  export HF_HC_FP16=1 HF_HIP_DUAL_STREAM_MOE=1 NEFON_MTP_KO_MAX_BLKS=448 NEFON_MTP_SHORTLIST=auto
+  export NEFON_HIP_HC_FUSED_EPILOGUE=1 NEFON_HIP_MOE_ROUTER_WHT=1 NEFON_HIP_MOE_ROUTED_FIRST=1
+  export NEFON_HIP_HC_RMS4_SINGLEPASS=1 NEFON_HIP_GDN_BYPASS_SCATTER=1 NEFON_HIP_GDN_FUSED_CONV_NORM=1 NEFON_HIP_MTP_FUSED_NORM_WHT=1
+  export NEFON_QSA_FUSED_IDX_PF=1 NEFON_QSA_FUSED_INDEXER=1 NEFON_QSA_IDX_REG_F16=1 NEFON_QSA_KVARN_UINT4=1 NEFON_QSA_Q_F16_DIRECT=1
+  export NEFON_W5_TRIM_LAZY=1 NEFON_W5_SHARE_MTP_ROTOR=1 NEFON_W5_RELOCATE_REPLAY=1 NEFON_W5_VRAM_CANARIES=0
+  export NEFON_MTP_QSA_SEED_ONLY=0 NEFON_MAC_MTP_ACCEPTED_SEED_ONLY=0 NEFON_MAC_DRAFT_TOP1_EXACT=0 NEFON_MAC_PREFILL_SHARED_AUX=0
+  ./nefon/build/nefon-serve \
+    --model "$MODEL_DIR" --model-id qwen4-35b-a3b-macaq-r-exl3 \
+    --host 127.0.0.1 --port 8080 --max-batch 1 \
+    --kv-cache kvarn-k4v2 --max-context 262144 --vram-kv-cap 262144 \
+    --mtp --mtp-kv-cache kvarn-k4v2 --mtp-kv-cap 262144 \
+    --draft-k 3 --prefill-chunk 2048 --prefix-ring-gib 8 --no-ngram-draft
+)
+```
 
 ## v0.4.5 measurements
 

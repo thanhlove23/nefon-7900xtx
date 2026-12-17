@@ -6,12 +6,12 @@ if(NEFON_USE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES "gfx1150" CACHE STRING "AMD HIP target architectures")
     endif()
-    project(nefon VERSION 0.4.16 LANGUAGES C CXX HIP)
+    project(nefon VERSION 0.4.17 LANGUAGES C CXX HIP)
 else()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 86)
     endif()
-    project(nefon VERSION 0.4.16 LANGUAGES C CXX CUDA)
+    project(nefon VERSION 0.4.17 LANGUAGES C CXX CUDA)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -79,6 +79,7 @@ set(NEFON_GPU_SOURCES
     csrc/photon/post_l2_chunker.cu
     csrc/spec_decode/sampler_248k.cu
     csrc/spec_decode/mtp_drafter.cu
+    csrc/spec_decode/shortlist_top1_mac.cu
     csrc/spec_decode/dfly2_graph_runner.cu
 )
 
@@ -172,6 +173,14 @@ if(BUILD_TESTING)
     add_executable(test_scratch_range tests/test_scratch_range.cpp)
     target_link_libraries(test_scratch_range PRIVATE nefon_core)
     add_test(NAME scratch_range COMMAND test_scratch_range)
+    add_executable(test_w5_vram_trim tests/test_w5_vram_trim.cpp)
+    target_include_directories(test_w5_vram_trim PRIVATE include)
+    target_compile_options(test_w5_vram_trim PRIVATE -UNDEBUG)
+    add_test(NAME w5_vram_trim COMMAND test_w5_vram_trim)
+    add_executable(test_w5_scratch_ownership tests/test_w5_scratch_ownership.cpp)
+    target_link_libraries(test_w5_scratch_ownership PRIVATE nefon_core)
+    target_compile_options(test_w5_scratch_ownership PRIVATE -UNDEBUG)
+    add_test(NAME w5_scratch_ownership COMMAND test_w5_scratch_ownership)
     add_executable(test_arena_sizing tests/test_arena_sizing.cpp)
     target_include_directories(test_arena_sizing PRIVATE include)
     add_test(NAME arena_sizing COMMAND test_arena_sizing)

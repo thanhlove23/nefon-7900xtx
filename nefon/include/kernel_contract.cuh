@@ -11,8 +11,19 @@
 #include "hyperfold_config.hpp"
 #include "kvarn_kv.cuh"
 #include "model_weights.cuh"
+#include "w4_mtp_opt.hpp"
+#include "mtp_kv_link.hpp"
 
 namespace hf {
+
+constexpr mtp_link::Format kv_link_format(kvarn::KVarNMode m) {
+    return m==kvarn::KVarNMode::K4V2 ? mtp_link::Format::K4V2 :
+           m==kvarn::KVarNMode::K4V4 ? mtp_link::Format::K4V4 : mtp_link::Format::Int8;
+}
+constexpr kvarn::KVarNMode kv_link_mode(mtp_link::Format f) {
+    return f==mtp_link::Format::K4V2 ? kvarn::KVarNMode::K4V2 :
+           f==mtp_link::Format::K4V4 ? kvarn::KVarNMode::K4V4 : kvarn::KVarNMode::OFF;
+}
 
 struct PhotonGdnLayerGate;
 struct QsaPhotonCoarseHooks;
@@ -46,7 +57,13 @@ struct DualSlotRecurrentState {
     // Host-side PLE token ID history (last 2 committed tokens, eos-padded at sequence start)
     int64_t ple_last_ids[2] = {ModelConfig::PLE_EOS_TOKEN_ID, ModelConfig::PLE_EOS_TOKEN_ID};
 
-    void alloc(StaticGpuArena& arena);
+    static constexpr size_t replay_bytes() {
+        return MAX_VERIFY_TOK*(ModelConfig::NUM_GDN_LAYERS*
+            ((ModelConfig::GDN_K_DIM+ModelConfig::GDN_V_DIM+2*ModelConfig::GDN_NUM_V_HEADS)*sizeof(float)+
+             ModelConfig::GDN_QKV_DIM*sizeof(half)) + ModelConfig::HC_FLAT_DIM*sizeof(half));
+    }
+    void alloc(StaticGpuArena& arena, bool separate_replay=true);
+    void bind_replay(void* base,size_t bytes);
     void reset(cudaStream_t stream);
 
     static constexpr size_t GDN_LAYER_STATE_FLOATS =
@@ -100,6 +117,13 @@ struct QsaPagedKvCache {
     float* kvarn_rot_scratch = nullptr; // [16 * 2][128][256] FP32 shared quantizer scratch
 
     void init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode = kvarn::KVarNMode::OFF, size_t max_pages = 0);
+    void bind_main_pool(void* base, size_t bytes, kvarn::KVarNMode mode, mtp_link::Layout layout={});
+    cudaStream_t shared_rotor_stream = nullptr;
+    uint8_t* rotor_guard_low = nullptr;
+    uint8_t* rotor_guard_high = nullptr;
+    int logical_tokens = 0; // nonzero hides padded storage rows from generation and health
+    bool is_mtp_layer = false;
+    int token_limit() const { return logical_tokens ? logical_tokens : max_tokens; }
     void reset() { seq_len = 0; }
 };
 
@@ -173,6 +197,14 @@ void launch_moe_prefill(
     void* scratch,
     int M,
     cudaStream_t stream
+);
+
+// Performs one stock prefill MoE. True iff the shared work was enqueued on AUX;
+// false means it already ran serially, so callers must not run it again.
+bool launch_mac_prefill_shared_aux(
+    const half* x, const MoEWeights& moe, float* out_f32, void* scratch,
+    size_t scratch_bytes, int M, cudaStream_t stream, cudaStream_t aux,
+    cudaEvent_t fork, cudaEvent_t join
 );
 
 // Same as launch_exl3_linear for M <= 8, when caller ALREADY applied suh * x -> WHT-128!
@@ -438,6 +470,8 @@ void launch_commit_qsa_indexer_state(
 
 // Temporary Milestone 2 Built-In MTP Drafter Helpers (unloaded in Milestone 3 for DFly2)
 void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_tokens);
+void bind_mtp_kv_pool(QsaPagedKvCache& kv, void* base, size_t bytes, size_t pages,
+                      int logical_tokens, kvarn::KVarNMode mode, mtp_link::Layout layout={}, float* shared_rotor=nullptr);
 void launch_mtp_single_step(
     const float* d_in_streams,
     int64_t token_id,
@@ -481,6 +515,10 @@ void launch_mtp_argmax_blocks128_margin(
     cudaStream_t stream,
     const int32_t* d_num_blocks = nullptr
 );
+bool try_launch_mac_draft_top1(
+    const float* logits, const int32_t* active_blocks, const int32_t* count,
+    int capacity, int64_t* output, float* margin_out, void* scratch,
+    bool enabled, cudaStream_t stream);
 void launch_mtp_prefill_chunk(
     const float* d_in_streams,   // [M, 8192] FP32 backbone streams for positions mtp_pos..mtp_pos+M-1
     const int64_t* tokens_next,  // [M] host token IDs for positions mtp_pos+1..mtp_pos+M
@@ -491,7 +529,8 @@ void launch_mtp_prefill_chunk(
     QsaPagedKvCache& mtp_kv,
     void* scratch,
     cublasHandle_t cublas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    MtpCacheWork cache_work = MtpCacheWork::Full
 );
 
 } // namespace hf

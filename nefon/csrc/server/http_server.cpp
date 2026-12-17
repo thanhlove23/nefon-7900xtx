@@ -1,6 +1,7 @@
 #include "http_server.hpp"
 #include "server_helpers.hpp"
 #include "think_budget.hpp"
+#include "w4_feature_receipt.hpp"
 #ifndef NEFON_VERSION
 #define NEFON_VERSION "dev"
 #endif
@@ -10,11 +11,13 @@
 #include "web_tools.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <deque>
 #include <memory>
@@ -1189,6 +1192,22 @@ void OpenAiHttpServer::run() {
             {"vram_used_gib", std::round((tot_b - free_b) / 10737418.24) / 100.0},
             {"vram_total_gib", std::round(tot_b / 10737418.24) / 100.0},
             {"max_context_tokens", engine_.max_context_tokens()},
+            {"kv_storage_tokens", engine_.kv_storage_tokens()},
+            {"kv_resident_pages", engine_.kv_resident_pages()},
+            {"mtp_kv_cache", engine_.mtp_kv_format()},
+            {"mtp_kv_requested_format", engine_.mtp_kv_requested_format()},
+            {"mtp_kv_selection_reason", engine_.mtp_kv_selection_reason()},
+            {"mtp_kv_requested_resident_tokens", engine_.mtp_kv_requested_resident_tokens()},
+            {"mtp_kv_layout_bytes", engine_.mtp_kv_layout_bytes()},
+            {"joint_kv_physical_delta_bytes", engine_.joint_kv_physical_delta_bytes()},
+            {"w4_feature_counters", {
+                {"prompt_seed_rows", w4_feature_receipt::read(w4_feature_receipt::PromptSeedRows)},
+                {"accepted_refresh_rows", w4_feature_receipt::read(w4_feature_receipt::AcceptedRefreshRows)},
+                {"draft_top1_steps", w4_feature_receipt::read(w4_feature_receipt::DraftTop1Steps)},
+                {"shared_aux_layer_chunks", w4_feature_receipt::read(w4_feature_receipt::SharedAuxLayers)}}},
+            {"mtp_kv_resident_tokens", engine_.mtp_kv_resident_tokens()},
+            {"mtp_kv_storage_tokens", engine_.mtp_kv_storage_tokens()},
+            {"mtp_kv_resident_pages", engine_.mtp_kv_resident_pages()},
             {"effective_max_context", effective_max_ctx()},
             {"seq_len", snapshot_seq_len_.load(std::memory_order_relaxed)},
             {"dfly2_enabled", engine_.has_dfly2()},
@@ -2064,6 +2083,19 @@ void OpenAiHttpServer::run() {
                     telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
                     t_prefill = std::chrono::steady_clock::now();
                     int out_tokens = 0;
+                    // Exact token/round receipts are opt-in and confined to the isolated test endpoint.
+                    static const bool w4_trace_opt = [] {
+                        const char* v = std::getenv("NEFON_W4_HTTP_RECEIPT");
+                        return v && v[0] == '1' && v[1] == '\0';
+                    }();
+                    const bool w4_trace = w4_trace_opt && cfg_.host == "127.0.0.1" && cfg_.port == 18764 &&
+                                          max_tokens > 0 && max_tokens <= 4096;
+                    std::vector<int64_t> w4_ids;
+                    std::vector<std::array<int, 4>> w4_steps;
+                    if (w4_trace) {
+                        w4_ids.reserve(static_cast<size_t>(max_tokens));
+                        w4_steps.reserve(static_cast<size_t>(max_tokens));
+                    }
 
                     // Initial role delta
                     queue_sse({
@@ -2104,6 +2136,7 @@ void OpenAiHttpServer::run() {
                             return false;
                         }
                         ++out_tokens;
+                        if (w4_trace) w4_ids.push_back(tok_id);
                         telemetry_.add_output_tokens(1);
                         snapshot_seq_len_.store(engine_.seq_len(), std::memory_order_relaxed);
                         think.observe(tok_id);
@@ -2142,6 +2175,9 @@ void OpenAiHttpServer::run() {
                     };
 
                     int64_t first_id = engine_.sample_token_gpu(sp, 0);
+                    const double w4_first_model_token_ms = w4_trace ?
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count() : 0.0;
+                    double w4_native_ms=0.0,w4_lookup_ms=0.0,w4_m1_ms=0.0;
                     bool cont = emit_sse_tok(first_id);
                     flush_sse();
                     uint64_t step_ctr = 1;
@@ -2174,6 +2210,11 @@ void OpenAiHttpServer::run() {
                                 cont = emit_sse_tok(r.emitted_tokens[j]);
                             }
                             flush_sse();
+                            if (w4_trace) {
+                                w4_steps.push_back({r.actual_native_mtp_k,r.actual_lookup_k,r.num_accepted_drafts,r.num_emitted});
+                                if (r.actual_native_mtp_k>0) w4_native_ms+=step_ms;
+                                if (r.actual_lookup_k>0) w4_lookup_ms+=step_ms;
+                            }
                             pending = r.emitted_tokens[r.num_emitted - 1];
                             spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                         } else {
@@ -2181,6 +2222,7 @@ void OpenAiHttpServer::run() {
                             pending = engine_.sample_token_gpu(sp, step_ctr++);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             const bool had_oh = engine_.consume_step_overhead();
+                            if (w4_trace) w4_m1_ms+=step_ms;
                             cont = emit_sse_tok(pending);
                             flush_sse();
                             spec.observe_m1(step_ms, had_oh);
@@ -2196,6 +2238,8 @@ void OpenAiHttpServer::run() {
                             flush_sse();
                         }
                     }
+                    // The network can close during decode without Engine::check_cancel().
+                    if (!sink.is_writable()) engine_.check_trim_stream_disconnect();
                     if (spec.m1_seeded) calibrated_m1_ms_[spec_bucket] = spec.m1_ms_per_tok;
 
                     std::string rem = utf8.flush();
@@ -2236,7 +2280,7 @@ void OpenAiHttpServer::run() {
                     double decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
                     double dec_tps    = (out_tokens > 1 && decode_ms > 0.0) ? ((out_tokens - 1) * 1000.0 / decode_ms) : 0.0;
 
-                    write_sse({
+                    nlohmann::json last_chunk = {
                         {"id", req_id}, {"object", "chat.completion.chunk"},
                         {"created", created}, {"model", cfg_.model_id},
                         {"choices", {{{"index", 0}, {"delta", nlohmann::json::object()}, {"finish_reason", finish_reason}}}},
@@ -2251,7 +2295,17 @@ void OpenAiHttpServer::run() {
                             {"m1_steps", spec.total_m1_steps},
                             {"avg_accepted", spec.total_spec_steps > 0 ? double(spec.total_accepted) / spec.total_spec_steps : 0.0}
                         }}
-                    });
+                    };
+                    if (w4_trace) {
+                        last_chunk["w4_receipt"] = {{"sampled_ids_including_terminal", std::move(w4_ids)},
+                                                     {"native_k_lookup_k_accepted_emitted", std::move(w4_steps)},
+                                                     {"mtp_prefix_restored_rows", engine_.last_mtp_prefix_restored()},
+                                                     {"native_only_step_ms", w4_native_ms},
+                                                     {"lookup_only_step_ms", w4_lookup_ms},
+                                                     {"fallback_only_step_ms", w4_m1_ms},
+                                                     {"engine_first_model_token_ms", w4_first_model_token_ms}};
+                    }
+                    write_sse(last_chunk);
                     if (sink.is_writable()) {
                         const std::string done = "data: [DONE]\n\n";
                         sink.write(done.data(), done.size());
@@ -2906,6 +2960,8 @@ void OpenAiHttpServer::run() {
                             flush_ev();
                         }
                     }
+                    // The network can close during decode without Engine::check_cancel().
+                    if (!sink.is_writable()) engine_.check_trim_stream_disconnect();
                     if (spec.m1_seeded) calibrated_m1_ms_[spec_bucket] = spec.m1_ms_per_tok;
 
                     std::string rem = utf8.flush();

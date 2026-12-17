@@ -134,7 +134,9 @@ struct EngineRuntimeConfig {
     bool vram_arena_explicit = false;
     size_t tier2_kv_gib = 4;             // Configurable Tier-2 Cold KV size in GiB (default 4 GiB ≈ +372K tok)
     int vram_kv_cap_override = 0;        // Optional artificial VRAM KV cap (tokens) for Tier-2 spillover testing
-    int mtp_kv_cap = 262144;             // MTP 1-layer QSA KV capacity in tokens (256K ≈ 288 MiB)
+    int mtp_kv_cap = 262144;             // legacy assertion if explicitly supplied; never a sizing input
+    bool mtp_kv_cap_explicit = false;
+    std::string mtp_kv_cache_mode = "int8"; // serve MTP uses final resident main-KV capacity
     bool strict_hugepages = false;       // Prefer MAP_HUGETLB (2MB HugePages); auto-fallback to THP if unreserved
     int max_prefill_chunk = 1024;
     int photon_threshold = 8192;         // Exact 1x if N <= 4096, PHOTON if N >= 8192

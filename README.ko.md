@@ -1,4 +1,4 @@
-# Nefon — RX 7900 XTX (`v0.4.16`)
+# Nefon — RX 7900 XTX (`v0.4.17`)
 
 **언어**: [English](README.md) | **한국어**
 
@@ -68,6 +68,30 @@ unset NEFON_KV_CACHE
 각 예시는 VRAM arena 자동 크기 조절, 8 GiB 호스트 프리픽스 링과 MTP draft 3을 사용합니다. 262,144토큰은 상한이며 실제 용량은 가용 VRAM과 다른 할당량에 따라 줄어들 수 있습니다. 호스트 메모리가 부족하면 프리픽스 링 크기를 줄이세요. K4V4와 K4V2는 손실 양자화이므로 작업별 품질을 확인하세요. 상속된 값이 선택을 덮어쓰지 않도록 `NEFON_KV_CACHE`를 해제합니다.
 
 실행 후 `http://127.0.0.1:8080/health`와 `/api/stats`에서 상태를 확인하세요. API는 `/v1/chat/completions`와 `/v1/messages`에서 사용할 수 있습니다. 엔진 상세 내용은 [nefon/README.md](nefon/README.md)를 참고하세요.
+
+### MACaQ 262K
+
+v0.4.17의 텍스트 전용 설정입니다. 위와 같이 MACaQ를 빌드하고 `MODEL_DIR`을 지정한 뒤 8080 포트가 비어 있을 때 아래 명령으로 실행하세요. 원본 BF16 PLE와 RAM 프리픽스 링이 필요합니다. 본체와 MTP 모두 262,144토큰을 확보하지 못하면 기동을 중단합니다. 이 설정에서는 이미지 입력, MRoPE, 디스크 프리픽스 저장을 지원하지 않습니다.
+
+엔진의 MTP 기본값은 INT8입니다. 아래 명령은 두 캐시를 K4V2로 지정합니다. 실험 옵션 `--mtp-kv-cache auto`는 전체 용량을 확보할 수 있으면 K4V4를 우선하고, 부족하면 K4V2를 선택합니다. 기동 후 `/health`에서 `mtp_kv_cache`, `mtp_kv_resident_tokens`, `effective_max_context`를 확인하세요.
+
+```bash
+(
+  unset NEFON_KV_CACHE
+  export HF_HC_FP16=1 HF_HIP_DUAL_STREAM_MOE=1 NEFON_MTP_KO_MAX_BLKS=448 NEFON_MTP_SHORTLIST=auto
+  export NEFON_HIP_HC_FUSED_EPILOGUE=1 NEFON_HIP_MOE_ROUTER_WHT=1 NEFON_HIP_MOE_ROUTED_FIRST=1
+  export NEFON_HIP_HC_RMS4_SINGLEPASS=1 NEFON_HIP_GDN_BYPASS_SCATTER=1 NEFON_HIP_GDN_FUSED_CONV_NORM=1 NEFON_HIP_MTP_FUSED_NORM_WHT=1
+  export NEFON_QSA_FUSED_IDX_PF=1 NEFON_QSA_FUSED_INDEXER=1 NEFON_QSA_IDX_REG_F16=1 NEFON_QSA_KVARN_UINT4=1 NEFON_QSA_Q_F16_DIRECT=1
+  export NEFON_W5_TRIM_LAZY=1 NEFON_W5_SHARE_MTP_ROTOR=1 NEFON_W5_RELOCATE_REPLAY=1 NEFON_W5_VRAM_CANARIES=0
+  export NEFON_MTP_QSA_SEED_ONLY=0 NEFON_MAC_MTP_ACCEPTED_SEED_ONLY=0 NEFON_MAC_DRAFT_TOP1_EXACT=0 NEFON_MAC_PREFILL_SHARED_AUX=0
+  ./nefon/build/nefon-serve \
+    --model "$MODEL_DIR" --model-id qwen4-35b-a3b-macaq-r-exl3 \
+    --host 127.0.0.1 --port 8080 --max-batch 1 \
+    --kv-cache kvarn-k4v2 --max-context 262144 --vram-kv-cap 262144 \
+    --mtp --mtp-kv-cache kvarn-k4v2 --mtp-kv-cap 262144 \
+    --draft-k 3 --prefill-chunk 2048 --prefix-ring-gib 8 --no-ngram-draft
+)
+```
 
 ## v0.4.5 실측
 

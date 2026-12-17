@@ -4,11 +4,13 @@
 #include <cublas_v2.h>
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "hyperfold_config.hpp"
+#include "w5_vram_trim.hpp"
 #include "arena_allocator.cuh"
 #include "host_hugepage_dma.cuh"
 #include "model_weights.cuh"
@@ -112,6 +114,10 @@ public:
 
     // Polled between prefill chunks; returning true aborts the prefill with RequestCancelled. Set per request.
     void set_cancel_check(std::function<bool()> f) { cancel_ = std::move(f); }
+    // Optional isolated SSE disconnect witness; valid while the engine owner holds the request.
+    void check_trim_stream_disconnect() const {
+        if (trim_.probe && trim_.tape) check_trim_canaries("sse_disconnect");
+    }
 
     // True if the most recent decode step ran one-time overhead (CUDA graph capture or LazyPHOTON
     // span refresh) whose latency must not poison AdaptiveSpecController's steady-state timing EMA.
@@ -236,9 +242,9 @@ public:
     }
     int  mtp_remaining_slots() const {
         if (!weights_.mtp.loaded) return 0;
-        const int remaining = std::max(0, mtp_kv_.max_tokens - mtp_kv_.seq_len);
+        const int remaining = std::max(0, mtp_kv_.token_limit() - mtp_kv_.seq_len);
         // Drafting can restart with the last backbone stream when the cache is full.
-        return remaining <= 1 && mtp_prev_valid_ ? mtp_kv_.max_tokens : remaining;
+        return remaining <= 1 && mtp_prev_valid_ ? mtp_kv_.token_limit() : remaining;
     }
     SpeculativeAcceptResult decode_step_speculative(
         int64_t pending_token,
@@ -268,7 +274,11 @@ public:
     size_t vram_photon_mib() const { return photon_.total_vram_bytes >> 20; }
     const PrefixRingCache& prefix_ring() const { return prefix_ring_; }
     bool has_tier2_kv() const { return tier2_kv_.enabled; }
-    int  total_context_capacity() const { return kv_.max_tokens + (tier2_kv_.enabled ? tier2_kv_.cold_max_tokens : 0); }
+    int  total_context_capacity() const {
+        const int64_t total=int64_t(kv_.token_limit())+(tier2_kv_.enabled ? tier2_kv_.cold_max_tokens : 0);
+        return static_cast<int>(tier2_kv_.enabled && kv_.logical_tokens>0 && cfg_.arena_context_tokens>0
+            ? std::min<int64_t>(total,cfg_.arena_context_tokens) : total);
+    }
 
     // True when the last forward used the single-token graph path.
     bool last_forward_used_m1_graph() const { return last_fwd_computed_argmax_; }
@@ -300,7 +310,19 @@ public:
     );
 
     int seq_len() const { return kv_.seq_len; }
-    int max_context_tokens() const { return kv_.max_tokens; }
+    int max_context_tokens() const { return kv_.token_limit(); }
+    int kv_storage_tokens() const { return kv_.max_tokens; }
+    int kv_resident_pages() const { return kv_.num_pages; }
+    int mtp_kv_resident_tokens() const { return mtp_kv_.token_limit(); }
+    int mtp_kv_storage_tokens() const { return mtp_kv_.max_tokens; }
+    int mtp_kv_resident_pages() const { return mtp_kv_.num_pages; }
+    const char* mtp_kv_format() const {return has_mtp() ? kvarn::kvarn_mode_name(mtp_kv_.kvarn_mode) : "none";}
+    const char* mtp_kv_requested_format() const {return has_mtp() ? cfg_.mtp_kv_cache_mode.c_str() : "none";}
+    const char* mtp_kv_selection_reason() const {return has_mtp() ? mtp_kv_selection_reason_ : "disabled";}
+    int mtp_kv_requested_resident_tokens() const {return has_mtp() ? mtp_kv_requested_resident_ : 0;}
+    size_t mtp_kv_layout_bytes() const {return has_mtp() ? mtp_kv_layout_bytes_ : 0;}
+    size_t joint_kv_physical_delta_bytes() const {return has_mtp() ? joint_kv_physical_delta_bytes_ : 0;}
+    int last_mtp_prefix_restored() const { return last_mtp_prefix_restored_; } // owner request thread
     size_t vram_total_mib() const { return arena_.physical_capacity() >> 20; }
     size_t vram_weights_mib() const { return weights_.total_gpu_weight_bytes >> 20; }
     cudaStream_t compute_stream() const { return stream_compute_; }
@@ -329,6 +351,11 @@ private:
     QsaPagedKvCache mtp_kv_;
     // Absolute backbone position corresponding to compact MTP slot zero.
     int mtp_origin_ = 0;
+    const char* mtp_kv_selection_reason_ = "not_initialized";
+    int mtp_kv_requested_resident_ = 0;
+    size_t mtp_kv_layout_bytes_ = 0;
+    size_t joint_kv_physical_delta_bytes_ = 0;
+    int last_mtp_prefix_restored_ = 0;
     bool mtp_prev_valid_ = false;
     PrefixRingCache prefix_ring_;
     DFly2Weights dfly2_;
@@ -380,6 +407,24 @@ private:
     cudaGraphExec_t graph_df2_head_exec_[8] = {}; // cached static CUDA Graph for DFlash-2 lm_head + topk16 per draft_k in [1..7]
     void*          d_work_scratch_  = nullptr; // remaining ~385 MiB scratch
     size_t         work_scratch_bytes_ = 0;
+    w5_trim::Options trim_{};
+    bool init_attempted_ = false;
+    uint8_t* replay_guard_low_ = nullptr;
+    uint8_t* replay_guard_high_ = nullptr;
+    w5_trim::WorkOwnership trim_work_ownership_{};
+    // A disjoint replay work range is required even with device canaries off.
+    const w5_trim::WorkOwnership* trim_owner() const {return trim_.tape ? &trim_work_ownership_ : nullptr;}
+    enum TrimPhase { TrimPP, TrimPrefix, TrimM1, TrimMtp, TrimVerify, TrimCount };
+    mutable size_t trim_peaks_[TrimCount]{};
+    mutable bool trim_failed_ = false;
+    unsigned trim_m1_seen_ = 0, trim_pp_seen_ = 0, trim_verify_seen_ = 0;
+    unsigned trim_mtp_graph_seen_ = 0;
+    std::optional<ScopedScratchRange> trim_scope(TrimPhase phase) const {
+        if (!trim_.any()) return std::nullopt; // preserve any stock outer range
+        return std::optional<ScopedScratchRange>(std::in_place,d_work_scratch_,work_scratch_bytes_,
+                                                trim_.probe?&trim_peaks_[phase]:nullptr,trim_owner());
+    }
+    void check_trim_canaries(const char* phase, int n=0, int total=0) const;
 
     // Single-packet M=1 Static CUDA Graph subsystem (1 H2D 5KB DMA + 1 cudaGraphLaunch per token!)
     struct alignas(256) M1InputPacket {
@@ -449,6 +494,7 @@ private:
     MtpDraftPacket* h_mtp_pkt_ = nullptr;
     MtpDraftPacket* d_mtp_pkt_ = nullptr;
     cudaGraphExec_t graph_mtp_exec_[6][2][3] = {}; // [draft_k in 1..5][is_sparse][sl_mode: 0=248K, 1=sl768, 2=sl1536]
+    uint8_t graph_mtp_top1_steps_[6][2][3] = {}; // count only completed launches, not capture
     void capture_mtp_graph(int draft_k, int is_sparse, int sl_mode);
 
     int32_t* d_mtp_shortlist_blocks_ = nullptr; // up to 1940 128-row blocks
@@ -581,7 +627,12 @@ private:
     int consecutive_guests_ = 0;
     bool last_step_had_overhead_ = false;
     std::function<bool()> cancel_;
-    void check_cancel() const { if (cancel_ && cancel_()) throw RequestCancelled(); }
+    void check_cancel() const {
+        if (cancel_ && cancel_()) {
+            check_trim_canaries("cancel");
+            throw RequestCancelled();
+        }
+    }
     int  lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const;
 
     bool initialized_ = false;

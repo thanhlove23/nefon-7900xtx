@@ -125,9 +125,17 @@ void* StaticGpuArena::alloc(size_t bytes, const char* tag, size_t alignment) {
         size_t size = std::max(align_up(bytes, 256), size_t(16ULL << 20));
         if (size > safe) size = align_up(bytes, 256);
         if (size > safe)
-            throw std::runtime_error(std::string("StaticGpuArena OOM on '") + tag + "'");
+            throw AllocationExhausted(std::string("StaticGpuArena protected-budget OOM on '") + tag + "'");
         void* ptr = nullptr;
-        HF_CUDA_CHECK(cudaMalloc(&ptr, size));
+        const auto status=cudaMalloc(&ptr,size);
+        if(status!=cudaSuccess) {
+            if(ptr) HF_CUDA_CHECK(cudaFree(ptr)); // not published to blocks_/physical_/offset_
+            if(status==cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+                throw AllocationExhausted(std::string("StaticGpuArena driver allocation OOM on '")+tag+"'");
+            }
+            HF_CUDA_CHECK(status);
+        }
         try { blocks_.push_back({ptr, size, bytes}); }
         catch (...) { cudaFree(ptr); throw; }
         physical_ += size;
@@ -145,7 +153,7 @@ void* StaticGpuArena::alloc(size_t bytes, const char* tag, size_t alignment) {
     return static_cast<uint8_t*>(base_) + aligned_off;
 }
 
-size_t StaticGpuArena::safe_free() const {
+size_t StaticGpuArena::safe_free(size_t* effective_reserve) const {
     size_t free_mem = 0, total_mem = 0;
     HF_CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
 #if defined(NEFON_USE_HIP) && defined(__linux__)
@@ -160,8 +168,10 @@ size_t StaticGpuArena::safe_free() const {
         std::fprintf(stderr, "[Arena] Warning: global AMD VRAM statistics unavailable; using a larger fallback reserve.\n");
         vram_warning_printed_ = true;
     }
+    if (effective_reserve) *effective_reserve = use_global_vram_ && !valid ? (1536ULL << 20) : headroom_;
     return arena_safe_free(free_mem, static_cast<size_t>(total), static_cast<size_t>(used), use_global_vram_, valid, headroom_);
 #else
+    if (effective_reserve) *effective_reserve = headroom_;
     return free_mem > headroom_ ? free_mem - headroom_ : 0;
 #endif
 }
@@ -170,12 +180,15 @@ size_t StaticGpuArena::capacity() const {
     return segmented_ ? arena_segmented_capacity(capacity_, physical_, safe_free()) : capacity_;
 }
 
-size_t StaticGpuArena::largest_available() const {
+size_t StaticGpuArena::largest_available(Availability* receipt) const {
     if (!segmented_) return remaining();
-    size_t available = std::min(capacity_ - physical_, safe_free());
-    available &= ~size_t(255);
-    for (const auto& block : blocks_) available = std::max(available, block.size - align_up(block.used, 256));
-    return available;
+    size_t reserve = 0;
+    const size_t safe = safe_free(receipt ? &reserve : nullptr);
+    const size_t fresh = std::min(capacity_ - physical_, safe) & ~size_t(255);
+    size_t tail = 0;
+    for (const auto& block : blocks_) tail = std::max(tail, block.size - align_up(block.used, 256));
+    if (receipt) *receipt = {safe, fresh, tail, reserve};
+    return std::max(fresh, tail);
 }
 
 void* StaticGpuArena::alloc_remaining(size_t* out_bytes, const char* tag, size_t alignment) {

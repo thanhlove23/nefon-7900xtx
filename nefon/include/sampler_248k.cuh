@@ -17,6 +17,8 @@ struct SpeculativeAcceptResult {
     int num_accepted_drafts = 0; // a in [0..K]
     int num_emitted = 1;         // a + 1 in [1..K+1]
     int64_t emitted_tokens[16] = {};
+    int actual_native_mtp_k = 0; // receipt only; zero for non-native paths
+    int actual_lookup_k = 0;     // receipt only; zero unless the lookup verifier ran
 };
 
 // Pure GPU 248,320-vocab Mathematically Lossless Sampler & Speculative Verifier (Philox-4x32-10).

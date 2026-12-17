@@ -1,6 +1,7 @@
 #include "kernel_contract.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
+#include "mac_prefill_shared_aux.hpp"
 
 #include <cublas_v2.h>
 #include <algorithm>
@@ -2749,13 +2750,17 @@ void moe_pool_x_coarse_kernel(
     for (int i = 0; i < 8; ++i) dst[i] = __float2half(acc[i] * inv);
 }
 
-void launch_moe_prefill(
+static bool launch_moe_prefill_impl(
     const half* x,
     const MoEWeights& moe,
     float* out_f32,
     void* scratch,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    size_t work_bytes,
+    cudaStream_t aux,
+    cudaEvent_t fork,
+    cudaEvent_t join
 ) {
     const int mode = g_hf_diag_moe_override;
     if (mode != 0 && M >= 16) {
@@ -2860,7 +2865,7 @@ void launch_moe_prefill(
         moe_prefill_reducek_plus_shared_kernel<<<(total_vec + 255) / 256, 256, 0, stream>>>(
             pair_out_f16, topk_ids_keep, sh_out_f32, shared_scale, out_f32, M, K_eff, coarse_c);
         HF_CUDA_CHECK(cudaPeekAtLastError());
-        return;
+        return false;
     }
 
     static const int moe_tile_m = []() {
@@ -2897,7 +2902,37 @@ void launch_moe_prefill(
     const int task_tile_m = (moe.gate_bits == 4 && moe.up_bits == 4 && moe.down_bits == 4) ? moe_tile_m : 32;
     const int max_tasks   = ModelConfig::NUM_EXPERTS + (total_pairs + task_tile_m - 1) / task_tile_m;
 
-    ScratchBumpAllocator sb(scratch, (M > 1024) ? (640ULL << 20) : (340ULL << 20));
+    bool overlap = false;
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX1100) && !defined(NEFON_MCG)
+    const bool handles = scratch && work_bytes && stream && aux && fork && join;
+    const bool distinct = stream != aux && fork != join;
+    const auto no_cublas = [] {
+        const char* value = std::getenv("HF_EXL3_CUBLAS");
+        return !value || std::atoi(value) == 0;
+    };
+    const auto native_shared = [](const Exl3Linear& w, int in, int out) {
+        return w.trellis && w.suh && w.svh &&
+            mac_prefill_aux::shared_width(w.in_features, w.out_features, w.bits, w.is_mcg, in, out);
+    };
+    if (handles && distinct && mac_prefill_aux::rows_supported(M) &&
+        no_cublas() &&
+        mac_prefill_aux::routed_widths(moe.gate_bits, moe.up_bits, moe.down_bits, moe.is_mcg) &&
+        native_shared(moe.shared_gate, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERMEDIATE) &&
+        native_shared(moe.shared_up, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERMEDIATE) &&
+        native_shared(moe.shared_down, ModelConfig::SHARED_INTERMEDIATE, ModelConfig::HIDDEN_SIZE)) {
+        hipStreamCaptureStatus main_capture, aux_capture;
+        HF_CUDA_CHECK(hipStreamIsCapturing(stream, &main_capture));
+        HF_CUDA_CHECK(hipStreamIsCapturing(aux, &aux_capture));
+        overlap = mac_prefill_aux::streams_supported(
+            handles, distinct, main_capture == hipStreamCaptureStatusNone,
+            aux_capture == hipStreamCaptureStatusNone);
+    }
+#endif
+    const size_t cap = overlap ? mac_prefill_aux::bounded_linear_limit(M, work_bytes)
+                               : mac_prefill_aux::stock_linear_limit(M);
+    // All allocations happen before the first enqueue. If the real span is
+    // too small for this schedule, throw without launching the AUX branch.
+    ScratchBumpAllocator sb(scratch, cap);
     auto* router_logits  = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::NUM_EXPERTS);
     auto* shared_scale   = sb.alloc_typed<float>(M);
     auto* topk_ids       = sb.alloc_typed<int32_t>(total_pairs);
@@ -2922,6 +2957,79 @@ void launch_moe_prefill(
     auto* sh_interm_f16  = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
     auto* sh_out_f32     = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HIDDEN_SIZE);
     void* lin_scratch    = sb.alloc(32ULL << 20);
+
+    // Aux reads only x/weights and writes the five shared-only slices above.
+    // The routed branch owns router/shared_scale, bins and pair_out instead.
+    auto launch_shared = [&](cudaStream_t shared_stream) {
+        // 4. Shared Expert (6-bpw) via 142-TFLOPS Regime B GEMM (for M >= 32) or fast decode (for 9..31)
+        launch_exl3_linear(x, lin_scratch, moe.shared_gate, sh_gate_f32, nullptr, M, shared_stream);
+        launch_exl3_linear(x, lin_scratch, moe.shared_up,   sh_up_f32,   nullptr, M, shared_stream);
+        static const bool exl3_cublas_off = []() {
+            const char* s = std::getenv("HF_EXL3_CUBLAS");
+            return s == nullptr || std::atoi(s) == 0;
+        }();
+        const bool fused_sh_down = (M >= 32) && exl3_cublas_off
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+            && (moe.shared_down.bits == 4 || moe.shared_down.bits == 6)
+#endif
+            ;
+        if (fused_sh_down) {
+            moe_prefill_shared_swiglu_wht128_kernel<<<(M + 1) / 2, 256, 0, shared_stream>>>(
+                sh_gate_f32, sh_up_f32, moe.shared_down.suh, sh_interm_f16, M);
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+            if (M >= 128) {
+                dim3 grid_sh(moe.shared_down.out_features >> 7, (M + 127) / 128);
+                if (moe.shared_down.bits == 4) {
+                    exl3_prefill_gemm_hip_db_kernel<4, 128, true><<<grid_sh, 256, 0, shared_stream>>>(
+                        sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
+                        sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
+                } else {
+                    exl3_prefill_gemm_hip_db_kernel<6, 128, true><<<grid_sh, 256, 0, shared_stream>>>(
+                        sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
+                        sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
+                }
+            } else {
+                dim3 grid_sh(moe.shared_down.out_features >> 7, (M + 63) / 64);
+                if (moe.shared_down.bits == 4) {
+                    exl3_prefill_gemm_hip_db_kernel<4, 64, true><<<grid_sh, 256, 0, shared_stream>>>(
+                        sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
+                        sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
+                } else {
+                    exl3_prefill_gemm_hip_db_kernel<6, 64, true><<<grid_sh, 256, 0, shared_stream>>>(
+                        sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
+                        sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
+                }
+            }
+#else
+            dim3 grid_sh(moe.shared_down.out_features >> 7, (M + 63) / 64);
+            auto launch_sh = [&]<int B>() {
+                exl3_prefill_gemm_142t_kernel<B, 64, true><<<grid_sh, 256, 0, shared_stream>>>(
+                    sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
+                    sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
+            };
+            if (moe.shared_down.bits == 4)      launch_sh.template operator()<4>();
+            else if (moe.shared_down.bits == 5) launch_sh.template operator()<5>();
+            else if (moe.shared_down.bits == 8) launch_sh.template operator()<8>();
+            else                                launch_sh.template operator()<6>();
+#endif
+        } else {
+            const int sh_interm_n = M * ModelConfig::SHARED_INTERMEDIATE;
+            moe_prefill_shared_swiglu_kernel<<<(sh_interm_n + 255) / 256, 256, 0, shared_stream>>>(
+                sh_gate_f32, sh_up_f32, sh_interm_f16, sh_interm_n);
+            launch_exl3_linear(sh_interm_f16, lin_scratch, moe.shared_down, sh_out_f32, nullptr, M, shared_stream);
+        }
+    };
+    struct AuxQueue {
+        cudaStream_t main, aux;
+        cudaEvent_t fork_event, join_event;
+        void record_fork() { HF_CUDA_CHECK(cudaEventRecord(fork_event, main)); }
+        void wait_fork() { HF_CUDA_CHECK(cudaStreamWaitEvent(aux, fork_event, 0)); }
+        void record_join() { HF_CUDA_CHECK(cudaEventRecord(join_event, aux)); }
+        void wait_join() { HF_CUDA_CHECK(cudaStreamWaitEvent(main, join_event, 0)); }
+        void drain() noexcept { (void)cudaStreamSynchronize(aux); }
+    } queue{stream, aux, fork, join};
+    mac_prefill_aux::Rejoin rejoin(queue);
+    if (overlap) rejoin.launch_aux([&] { launch_shared(aux); });
 
     HF_CUDA_CHECK(cudaMemsetAsync(expert_counts, 0, ModelConfig::NUM_EXPERTS * sizeof(int32_t), stream));
 
@@ -2983,63 +3091,8 @@ void launch_moe_prefill(
         else                         run_dn.template operator()<4>();
     }
 
-    // 4. Shared Expert (6-bpw) via 142-TFLOPS Regime B GEMM (for M >= 32) or fast decode (for 9..31)
-    launch_exl3_linear(x, lin_scratch, moe.shared_gate, sh_gate_f32, nullptr, M, stream);
-    launch_exl3_linear(x, lin_scratch, moe.shared_up,   sh_up_f32,   nullptr, M, stream);
-    static const bool exl3_cublas_off = []() {
-        const char* s = std::getenv("HF_EXL3_CUBLAS");
-        return s == nullptr || std::atoi(s) == 0;
-    }();
-    const bool fused_sh_down = (M >= 32) && exl3_cublas_off
-#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-        && (moe.shared_down.bits == 4 || moe.shared_down.bits == 6)
-#endif
-        ;
-    if (fused_sh_down) {
-        moe_prefill_shared_swiglu_wht128_kernel<<<(M + 1) / 2, 256, 0, stream>>>(
-            sh_gate_f32, sh_up_f32, moe.shared_down.suh, sh_interm_f16, M);
-#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-        if (M >= 128) {
-            dim3 grid_sh(moe.shared_down.out_features >> 7, (M + 127) / 128);
-            if (moe.shared_down.bits == 4) {
-                exl3_prefill_gemm_hip_db_kernel<4, 128, true><<<grid_sh, 256, 0, stream>>>(
-                    sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
-                    sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
-            } else {
-                exl3_prefill_gemm_hip_db_kernel<6, 128, true><<<grid_sh, 256, 0, stream>>>(
-                    sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
-                    sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
-            }
-        } else {
-            dim3 grid_sh(moe.shared_down.out_features >> 7, (M + 63) / 64);
-            if (moe.shared_down.bits == 4) {
-                exl3_prefill_gemm_hip_db_kernel<4, 64, true><<<grid_sh, 256, 0, stream>>>(
-                    sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
-                    sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
-            } else {
-                exl3_prefill_gemm_hip_db_kernel<6, 64, true><<<grid_sh, 256, 0, stream>>>(
-                    sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
-                    sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
-            }
-        }
-#else
-        dim3 grid_sh(moe.shared_down.out_features >> 7, (M + 63) / 64);
-        auto launch_sh = [&]<int B>() {
-            exl3_prefill_gemm_142t_kernel<B, 64, true><<<grid_sh, 256, 0, stream>>>(
-                sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
-                sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
-        };
-        if (moe.shared_down.bits == 4)      launch_sh.template operator()<4>();
-        else if (moe.shared_down.bits == 5) launch_sh.template operator()<5>();
-        else if (moe.shared_down.bits == 8) launch_sh.template operator()<8>();
-        else                                launch_sh.template operator()<6>();
-#endif
-    } else {
-        const int sh_interm_n = M * ModelConfig::SHARED_INTERMEDIATE;
-        moe_prefill_shared_swiglu_kernel<<<(sh_interm_n + 255) / 256, 256, 0, stream>>>(
-            sh_gate_f32, sh_up_f32, sh_interm_f16, sh_interm_n);
-        launch_exl3_linear(sh_interm_f16, lin_scratch, moe.shared_down, sh_out_f32, nullptr, M, stream);
-    }
+    if (overlap) rejoin.join();
+    else launch_shared(stream);
 
     // 5. 100% Deterministic reduction of 8 routed slots + shared expert (ZERO atomicAdd!)
     const int total_vec = M * (ModelConfig::HIDDEN_SIZE / 4);
@@ -3047,6 +3100,20 @@ void launch_moe_prefill(
         pair_out_f16, sh_out_f32, shared_scale, out_f32, M);
 
     HF_CUDA_CHECK(cudaPeekAtLastError());
+    rejoin.finish();
+    return overlap;
+}
+
+void launch_moe_prefill(const half* x, const MoEWeights& moe, float* out_f32,
+                        void* scratch, int M, cudaStream_t stream) {
+    (void)launch_moe_prefill_impl(x, moe, out_f32, scratch, M, stream, 0, nullptr, nullptr, nullptr);
+}
+
+bool launch_mac_prefill_shared_aux(const half* x, const MoEWeights& moe, float* out_f32,
+                                   void* scratch, size_t scratch_bytes, int M,
+                                   cudaStream_t stream, cudaStream_t aux,
+                                   cudaEvent_t fork, cudaEvent_t join) {
+    return launch_moe_prefill_impl(x, moe, out_f32, scratch, M, stream, scratch_bytes, aux, fork, join);
 }
 
 } // namespace hf

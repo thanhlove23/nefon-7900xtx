@@ -3,6 +3,8 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include "w5_vram_trim.hpp"
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -27,6 +29,7 @@ inline constexpr size_t align_up(size_t val, size_t alignment = 256) {
 // Supports sub-arena partitioning and sm_86 4.5 MiB L2 persistence window pinning.
 class StaticGpuArena {
 public:
+    struct AllocationExhausted : std::runtime_error { using std::runtime_error::runtime_error; };
     StaticGpuArena() = default;
     ~StaticGpuArena();
 
@@ -59,14 +62,20 @@ public:
     void* base() const { return base_; }
     size_t capacity() const;
     size_t physical_capacity() const { return segmented_ ? physical_ : capacity_; }
-    size_t largest_available() const;
+    struct Availability {
+        size_t safe_free_bytes = 0;
+        size_t fresh_segment_budget_bytes = 0;
+        size_t largest_owned_tail_bytes = 0;
+        size_t reserve_bytes = 0;
+    };
+    size_t largest_available(Availability* receipt = nullptr) const;
     size_t used() const { return offset_; }
     size_t remaining() const { return capacity() - offset_; }
     int device_id() const { return device_id_; }
     size_t max_l2_persist_bytes() const { return max_l2_persist_bytes_; }
 
 private:
-    size_t safe_free() const;
+    size_t safe_free(size_t* effective_reserve = nullptr) const;
     struct Block { void* ptr; size_t size; size_t used; };
     std::string vram_sysfs_;
     mutable bool vram_warning_printed_ = false;
@@ -87,12 +96,37 @@ private:
 // Bounds apply only while the owning engine is executing on this host thread.
 class ScopedScratchRange {
 public:
-    ScopedScratchRange(void* base, size_t bytes) : previous_(current_) {
-        current_ = {reinterpret_cast<uintptr_t>(base), base ? bytes : 0};
+    ScopedScratchRange(void* base,size_t bytes,size_t* peak=nullptr,const w5_trim::WorkOwnership* owner=nullptr)
+        : previous_(current_) {
+        const auto addr=reinterpret_cast<uintptr_t>(base);
+        if (!base && current_.owner)
+            throw std::runtime_error("W5 diagnostic scope cannot hide registered work");
+        if (base && !owner) owner=current_.owner;
+        if (owner) {
+            owner->require(addr,bytes);
+            if (current_.owner && owner!=current_.owner)
+                throw std::runtime_error("W5 diagnostic child changed ownership registry");
+            if (current_.owner && (!contains(base) || bytes>current_.bytes-(addr-current_.base)))
+                throw std::runtime_error("W5 diagnostic span escaped its active child");
+            if (!peak) peak=current_.peak;
+        }
+        current_={addr,base?bytes:0,peak,owner};
     }
     ~ScopedScratchRange() { current_ = previous_; }
+    ScopedScratchRange(const ScopedScratchRange&)=delete;
+    ScopedScratchRange& operator=(const ScopedScratchRange&)=delete;
+    static bool checked() {return current_.owner!=nullptr;}
+    static std::optional<ScopedScratchRange> covered_child(void* base,size_t bytes) {
+        if (!checked()) return std::nullopt;
+        return std::optional<ScopedScratchRange>(std::in_place,base,bytes);
+    }
     static size_t limit(void* base, size_t capacity) {
         const auto address = reinterpret_cast<uintptr_t>(base);
+        if (current_.owner) {
+            current_.owner->require(address,1);
+            if (!contains(base) || address-current_.base==current_.bytes)
+                throw std::runtime_error("W5 diagnostic scratch base escaped its active child");
+        }
         if (current_.bytes && address >= current_.base && address - current_.base <= current_.bytes) {
             const size_t remaining = current_.bytes - (address - current_.base);
             return capacity < remaining ? capacity : remaining;
@@ -103,9 +137,22 @@ public:
         const auto address = reinterpret_cast<uintptr_t>(base);
         return current_.bytes && address >= current_.base && address - current_.base <= current_.bytes;
     }
+    static void observe(void* base,size_t end) {
+        const auto addr=reinterpret_cast<uintptr_t>(base);
+        if (current_.owner) current_.owner->require(addr,end);
+        if (!contains(base)) {
+            if (current_.owner) throw std::runtime_error("W5 diagnostic access escaped its active child");
+            return;
+        }
+        if (!current_.owner && !current_.peak) return;
+        if (end>current_.bytes-(addr-current_.base))
+            throw std::runtime_error("W5 scratch span exceeds active partition");
+        const size_t off=addr-(current_.owner?current_.owner->work.begin:current_.base);
+        if (current_.peak && off+end>*current_.peak) *current_.peak=off+end;
+    }
 private:
-    struct Range { uintptr_t base; size_t bytes; };
-    inline static thread_local Range current_ = {0, 0};
+    struct Range {uintptr_t base; size_t bytes; size_t* peak; const w5_trim::WorkOwnership* owner;};
+    inline static thread_local Range current_ = {0,0,nullptr,nullptr};
     Range previous_;
 };
 
@@ -130,6 +177,7 @@ public:
             throw std::runtime_error("ScratchBumpAllocator overflow: need " + std::to_string(next) +
                                      " bytes, capacity " + std::to_string(capacity_));
         }
+        ScopedScratchRange::observe(base_,next);
         offset_ = next;
         if (offset_ > high_water_) high_water_ = offset_;
         return base_ + aligned_off;

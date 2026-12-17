@@ -66,7 +66,7 @@ public:
     // Initialize ring pools inside the pre-allocated HugePage region (`host_dma.prefix_ring_ptr()`).
     // `kv_pct` defaults to 67 (2/3 KV / 1/3 state); raise to 85 for 200K+ multi-user workloads.
     void init(void* hugepage_base, size_t total_bytes, int kv_pct = 67,
-              int kvarn_tile_bytes = 0, bool enable_mtp = true);
+              int kvarn_tile_bytes = 0, bool enable_mtp = true, bool exact_only = false);
     size_t kv_slot_bytes() const { return kv_slot_bytes_; }
     bool init_disk_spill(const std::string& spill_dir, size_t max_bytes, uint32_t kv_layout_tag = 0);
     void spill_all_live_to_disk();
@@ -127,9 +127,10 @@ public:
     };
 
     void attach_tier2_kv(Tier2ColdKvPool* t2) { tier2_kv_ = t2; }
-    void attach_mtp_kv(QsaPagedKvCache* mtp_kv, float* d_prev_streams) {
+    void attach_mtp_kv(QsaPagedKvCache* mtp_kv, float* d_prev_streams,const int* origin = nullptr) {
         mtp_kv_ = mtp_kv;
         d_prev_streams_ = d_prev_streams;
+        mtp_origin_ = origin;
     }
 
     // Exact KVarN sub-block snapshots; never reserve or restore non-existent MTP tail data.
@@ -300,6 +301,7 @@ private:
     int kvarn_tile_bytes_ = 0;
     bool mtp_enabled_ = true;
     bool enabled_ = false;
+    bool exact_only_ = false;
     uint8_t* kv_pool_base_ = nullptr;
     uint8_t* state_pool_base_ = nullptr;
     int num_kv_slots_ = 0;
@@ -329,6 +331,7 @@ private:
     Tier2ColdKvPool* tier2_kv_ = nullptr;
     QsaPagedKvCache* mtp_kv_ = nullptr;
     float* d_prev_streams_ = nullptr;
+    const int* mtp_origin_ = nullptr;
 };
 
 // Pack / unpack the 2,048-token QSA KV chunk starting at `tok_start` (multiple of BLOCK_TOKENS) to / from a

@@ -1,3 +1,4 @@
+#include "w5_vram_trim.hpp"
 #include "prefix_ring_cache.cuh"
 #include "arena_allocator.cuh"
 #include "photon_adapter.cuh"
@@ -436,6 +437,55 @@ void prefix_unpack_mtp_chunk_kernel(
     }
 }
 
+// The original disk-capable INT8 tag stays 1; compact records are RAM-only.
+static uint8_t mtp_prefix_layout(const QsaPagedKvCache& kv) {
+    return kv.kvarn_mode==kvarn::KVarNMode::K4V2?2:kv.kvarn_mode==kvarn::KVarNMode::K4V4?3:1;
+}
+
+static void copy_packed_mtp_chunk(const QsaPagedKvCache& kv,uint8_t* stage,int tok_start,
+                                  bool save,bool leaf,cudaStream_t stream) {
+    static_assert(mtp_link::packed_prefix_bytes(mtp_link::Format::K4V2)<=PrefixRingCache::MTP_CHUNK_BYTES &&
+                  mtp_link::packed_prefix_bytes(mtp_link::Format::K4V4)<=PrefixRingCache::MTP_CHUNK_BYTES);
+    constexpr size_t fp16_kv_side_per_row=2*256*sizeof(half);
+    const auto fmt=kv_link_format(kv.kvarn_mode);
+    const auto p=mtp_link::prefix_span(tok_start+PrefixRingCache::BLOCK_TOKENS);
+    if (!kv.is_mtp_layer || !mtp_link::packed(fmt) || p.open_tile>=kv.kvarn_num_tiles ||
+        kv.kvarn_tile_bytes!=static_cast<int>(mtp_link::tile_bytes(fmt)) ||
+        p.first_index+p.index_count>kv.num_pages*QsaPagedKvCache::BLOCKS_PAGE)
+        throw std::runtime_error("invalid packed one-layer MTP prefix span");
+    if (save) HF_CUDA_CHECK(cudaMemsetAsync(stage,0,PrefixRingCache::MTP_CHUNK_BYTES,stream));
+    auto copy=[&](uint8_t* wire,void* native,size_t bytes) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(save?wire:native,save?native:wire,bytes,cudaMemcpyDeviceToDevice,stream));
+    };
+    const size_t tile=2*mtp_link::tile_bytes(fmt);
+    copy(stage,kv.kvarn_tiles+size_t(p.first_tile)*tile,size_t(p.tile_count)*tile);
+    copy(stage+mtp_link::prefix_index_off(fmt),kv.idx_pool+size_t(p.first_index)*128,
+         size_t(p.index_count)*mtp_link::idx_row_bytes);
+    if (p.sink) {
+        const size_t off=mtp_link::prefix_sink_off(fmt), side=mtp_link::rotated_sink/2;
+        copy(stage+off,kv.k_kvarn_sink,side);
+        copy(stage+off+side,kv.v_kvarn_sink,side);
+    }
+    // Ancestors contribute only complete tiles. The committed leaf owns the open tile.
+    if (save || leaf) {
+        const size_t off=mtp_link::prefix_tail_off(fmt), side=mtp_link::rotated_sink/2;
+        const size_t row=static_cast<size_t>(p.open_tile&1)*128*2*256;
+        const size_t bytes=static_cast<size_t>(p.open_rows)*fp16_kv_side_per_row;
+        copy(stage+off,kv.k_kvarn_tail+row,bytes);
+        copy(stage+off+side,kv.v_kvarn_tail+row,bytes);
+    }
+}
+
+static void save_mtp_prefix_chunk(const QsaPagedKvCache& kv,uint8_t* stage,int start,cudaStream_t stream) {
+    if (kv.kvarn_mode!=kvarn::KVarNMode::OFF) {
+        copy_packed_mtp_chunk(kv,stage,start,true,true,stream);
+    } else {
+        if (start==0) HF_CUDA_CHECK(cudaMemsetAsync(stage,0,PrefixRingCache::MTP_CHUNK_BYTES,stream));
+        prefix_pack_mtp_chunk_kernel<<<64,256,0,stream>>>(
+            kv.k_int8,kv.v_int8,kv.k_scale,kv.v_scale,kv.idx_pool,stage,start);
+    }
+}
+
 __global__ __launch_bounds__(256)
 void prefix_pack_kvarn_chunk_kernel(
     const uint8_t* __restrict__ kvarn_tiles,
@@ -805,7 +855,8 @@ bool PrefixRingCache::state_slot_live(const ImprintEntry& e) const {
     return e.state_slot >= 0 && e.state_slot < num_state_slots_ && state_slot_gen_[e.state_slot] == e.state_gen;
 }
 
-void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct, int kvarn_tile_bytes, bool enable_mtp) {
+void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct, int kvarn_tile_bytes, bool enable_mtp, bool exact_only) {
+    exact_only_=exact_only;
     clear(/*clear_disk=*/false);
     tail_slots_.clear();
     tail_pool_ = nullptr;
@@ -873,6 +924,7 @@ void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct, 
 
 bool PrefixRingCache::init_disk_spill(const std::string& spill_dir, size_t max_bytes, uint32_t kv_layout_tag) {
     if (!enabled_ || spill_dir.empty()) return false;
+    if (exact_only_) throw std::invalid_argument("W5 exact-only prefix ring cannot spill");
     return spill_.init(spill_dir, max_bytes, kv_slot_bytes_, STATE_TOTAL_BYTES, kv_layout_tag);
 }
 
@@ -1333,7 +1385,7 @@ int PrefixRingCache::restore_prefix(
     LeafInfo* out_info,
     std::vector<uint8_t>* out_exact_blk_mask
 ) const {
-    if (!enabled_) return 0;
+    if (!enabled_ || (exact_only_ && spill_.enabled())) return 0;
     restore_us_.store(0, std::memory_order_relaxed);
     restore_skipped_.store(0, std::memory_order_relaxed);
     restore_copied_.store(0, std::memory_order_relaxed);
@@ -1349,6 +1401,9 @@ int PrefixRingCache::restore_prefix(
         auto it = entries_.find(target_hash);
         if (it != entries_.end() && state_slot_live(it->second)) {
             leaf_meta = it->second;
+            if (exact_only_ && !w5_trim::exact_entry(leaf_meta.comp_start,leaf_meta.comp_end,leaf_meta.kv_has_exact_mask)) {
+                return 0;
+            }
             leaf_state_slot = leaf_meta.state_slot;
             state_slot_epoch_[leaf_state_slot] = ++access_epoch_;
             if (state_slot_hits_[leaf_state_slot] < UINT32_MAX) ++state_slot_hits_[leaf_state_slot];
@@ -1401,6 +1456,9 @@ int PrefixRingCache::restore_prefix(
         chain_hashes[static_cast<size_t>(c)] = cur;
         auto cit = entries_.find(cur);
         if (cit != entries_.end() && kv_slot_live(cit->second)) {
+            if (exact_only_ && !w5_trim::exact_entry(cit->second.comp_start,cit->second.comp_end,
+                    cit->second.kv_has_exact_mask || kv_slot_has_exact_mask_[cit->second.kv_slot]))
+                return 0; // synthetic match is a miss before any DMA or promotion
             kv_slots[static_cast<size_t>(c)] = cit->second.kv_slot;
             kv_slot_epoch_[cit->second.kv_slot] = ++access_epoch_;
             if (kv_slot_hits_[cit->second.kv_slot] < UINT32_MAX) ++kv_slot_hits_[cit->second.kv_slot];
@@ -1465,10 +1523,11 @@ int PrefixRingCache::restore_prefix(
     resident_chunks_.clear(); // a partial failed restore must not certify the old suffix
     const cudaStream_t state_stream = use_async_dma ? stream_dma : stream_compute;
     bool restore_mtp = (mtp_enabled_ && mtp_kv_ != nullptr && mtp_kv_->max_tokens > 0 && d_prev_streams_ != nullptr &&
-                        leaf_meta.has_mtp_kv && leaf_meta.prefix_len <= mtp_kv_->max_tokens);
+                        leaf_meta.has_mtp_kv && leaf_meta.prefix_len <= mtp_kv_->token_limit());
     if (restore_mtp) {
+        const auto layout=mtp_prefix_layout(*mtp_kv_);
         for (int c = 0; c < num_chunks; ++c) {
-            if (!kv_slot_has_mtp_[kv_slots[static_cast<size_t>(c)]]) {
+            if (kv_slot_has_mtp_[kv_slots[static_cast<size_t>(c)]]!=layout) {
                 restore_mtp = false;
                 break;
             }
@@ -1507,9 +1566,11 @@ int PrefixRingCache::restore_prefix(
                                           MTP_CHUNK_BYTES, cudaMemcpyHostToDevice, stream));
         }
     };
-    auto unpack_chunk = [&](int c, const uint8_t* stage) {
+    auto unpack_chunk = [&](int c, uint8_t* stage) {
         if (c >= skip_main) kv_chunk_unpack(kv, c * BLOCK_TOKENS, stage, stream_compute, tier2_kv_);
-        if (restore_mtp) {
+        if (restore_mtp && mtp_kv_->kvarn_mode!=kvarn::KVarNMode::OFF) {
+            copy_packed_mtp_chunk(*mtp_kv_,stage+main_chunk_bytes_,c*BLOCK_TOKENS,false,c+1==num_chunks,stream_compute);
+        } else if (restore_mtp) {
             prefix_unpack_mtp_chunk_kernel<<<64, 256, 0, stream_compute>>>(
                 stage + main_chunk_bytes_, mtp_kv_->k_int8, mtp_kv_->v_int8, mtp_kv_->k_scale,
                 mtp_kv_->v_scale, mtp_kv_->idx_pool, c * BLOCK_TOKENS);
@@ -1599,6 +1660,10 @@ int PrefixRingCache::restore_prefix(
     kv.seq_len = leaf_meta.prefix_len;
     if (mtp_kv_) {
         mtp_kv_->seq_len = restore_mtp ? (leaf_meta.prefix_len - 1) : 0;
+        if (restore_mtp && mtp_kv_->kvarn_mode!=kvarn::KVarNMode::OFF) {
+            std::fprintf(stderr,"[MTP prefix] restored %d packed MTP rows, body=%d format=%s main_skip=%d\n",
+                         mtp_kv_->seq_len,leaf_meta.prefix_len,kvarn::kvarn_mode_name(mtp_kv_->kvarn_mode),skip_main);
+        }
     }
     state.ple_last_ids[0] = leaf_meta.ple_last_ids[0];
     state.ple_last_ids[1] = leaf_meta.ple_last_ids[1];
@@ -1627,6 +1692,7 @@ void PrefixRingCache::attach_tiles(const Hash128& leaf_hash, const std::vector<i
 
 void PrefixRingCache::mark_leaf_exact_mask_live(const Hash128& leaf_hash) {
     if (!enabled_) return;
+    if (exact_only_) throw std::runtime_error("PHOTON mask arm on W5 exact-only ring");
     auto it = entries_.find(leaf_hash);
     if (it == entries_.end()) return;
     it->second.kv_has_exact_mask = true;
@@ -1640,6 +1706,7 @@ bool PrefixRingCache::update_kv_chunk_exact(
     void* gpu_scratch,
     cudaStream_t stream_compute
 ) {
+    if (exact_only_) throw std::runtime_error("PHOTON mask update on W5 exact-only ring");
     if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return false;
     const int total_cap = kv.max_tokens + ((tier2_kv_ && tier2_kv_->enabled) ? tier2_kv_->cold_max_tokens : 0);
     if (prefix_len > total_cap) return false;
@@ -1773,6 +1840,8 @@ void PrefixRingCache::capture_boundary(
     bool supersede_parent_state,
     const uint8_t* chunk_exact_blk_mask_512
 ) {
+    if (exact_only_ && !w5_trim::exact_entry(comp_start,comp_end,chunk_exact_blk_mask_512!=nullptr))
+        throw std::runtime_error("compressed prefix writer on W5 exact-only ring");
     if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return;
     const int total_cap = kv.max_tokens + ((tier2_kv_ && tier2_kv_->enabled) ? tier2_kv_->cold_max_tokens : 0);
     if (prefix_len > total_cap) return;
@@ -1819,18 +1888,14 @@ void PrefixRingCache::capture_boundary(
     state_slot_pinned_[st_slot] = 0;
 
     const bool cap_mtp = (mtp_enabled_ && mtp_kv_ != nullptr && mtp_kv_->max_tokens > 0 && d_prev_streams_ != nullptr &&
-                          prefix_len <= mtp_kv_->max_tokens && mtp_kv_->seq_len == prefix_len - 1);
+                          prefix_len <= mtp_kv_->token_limit() && mtp_kv_->seq_len == prefix_len - 1 &&
+                          (mtp_kv_->kvarn_mode==kvarn::KVarNMode::OFF || (mtp_origin_ && *mtp_origin_==0 && kv.seq_len==prefix_len)));
     if (!reuse_live_kv) {
         // Pack the newest 2,048-token QSA KV chunk (+ optional 1-layer MTP KV) -> D2H
         ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
         uint8_t* stage = static_cast<uint8_t*>(sb.alloc(kv_slot_bytes_, 256));
         kv_chunk_pack(kv, prefix_len - BLOCK_TOKENS, stage, stream_compute, tier2_kv_);
-        if (cap_mtp) {
-            if (prefix_len == BLOCK_TOKENS) HF_CUDA_CHECK(cudaMemsetAsync(stage + main_chunk_bytes_, 0, MTP_CHUNK_BYTES, stream_compute));
-            prefix_pack_mtp_chunk_kernel<<<64, 256, 0, stream_compute>>>(
-                mtp_kv_->k_int8, mtp_kv_->v_int8, mtp_kv_->k_scale, mtp_kv_->v_scale, mtp_kv_->idx_pool,
-                stage + main_chunk_bytes_, prefix_len - BLOCK_TOKENS);
-        }
+        if (cap_mtp) save_mtp_prefix_chunk(*mtp_kv_,stage+main_chunk_bytes_,prefix_len-BLOCK_TOKENS,stream_compute);
 
         uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * kv_slot_bytes_;
         const size_t main_copy = (kvarn_tile_bytes_ > 0 && prefix_len > BLOCK_TOKENS) ? main_chunk_bytes_ - KVARN_SINK_BYTES : main_chunk_bytes_;
@@ -1841,7 +1906,7 @@ void PrefixRingCache::capture_boundary(
 
         pack_exact_mask_512(chunk_exact_blk_mask_512, &kv_slot_exact_mask_[static_cast<size_t>(kv_slot) * 8]);
         kv_slot_has_exact_mask_[kv_slot] = (chunk_exact_blk_mask_512 != nullptr) ? 1 : 0;
-        kv_slot_has_mtp_[kv_slot] = cap_mtp ? 1 : 0;
+        kv_slot_has_mtp_[kv_slot] = cap_mtp ? mtp_prefix_layout(*mtp_kv_) : 0;
     }
 
     // Copy recurrent state (+ MTP idx_raw & prev_streams) -> HugePage state slot
@@ -1871,7 +1936,7 @@ void PrefixRingCache::capture_boundary(
     e.state_gen = st_gen;
     e.kv_slot = kv_slot;
     e.kv_gen = kv_gen;
-    e.has_mtp_kv = cap_mtp && kv_slot_has_mtp_[kv_slot];
+    e.has_mtp_kv = cap_mtp && kv_slot_has_mtp_[kv_slot]==mtp_prefix_layout(*mtp_kv_);
     e.ple_last_ids[0] = state.ple_last_ids[0];
     e.ple_last_ids[1] = state.ple_last_ids[1];
     e.comp_start = comp_start;
@@ -1892,6 +1957,7 @@ void PrefixRingCache::capture_kv_only_boundary(
     bool pin,
     const uint8_t* chunk_exact_blk_mask_512
 ) {
+    if (exact_only_) throw std::runtime_error("PHOTON KV-only writer on W5 exact-only ring");
     if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return;
     const int total_cap = kv.max_tokens + ((tier2_kv_ && tier2_kv_->enabled) ? tier2_kv_->cold_max_tokens : 0);
     if (prefix_len > total_cap) return;
@@ -1917,14 +1983,10 @@ void PrefixRingCache::capture_kv_only_boundary(
     ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
     uint8_t* stage = static_cast<uint8_t*>(sb.alloc(kv_slot_bytes_, 256));
     const bool cap_mtp = (mtp_enabled_ && mtp_kv_ != nullptr && mtp_kv_->max_tokens > 0 && d_prev_streams_ != nullptr &&
-                          prefix_len <= mtp_kv_->max_tokens && mtp_kv_->seq_len == prefix_len - 1);
+                          prefix_len <= mtp_kv_->token_limit() && mtp_kv_->seq_len == prefix_len - 1 &&
+                          (mtp_kv_->kvarn_mode==kvarn::KVarNMode::OFF || (mtp_origin_ && *mtp_origin_==0 && kv.seq_len==prefix_len)));
     kv_chunk_pack(kv, prefix_len - BLOCK_TOKENS, stage, stream_compute, tier2_kv_);
-    if (cap_mtp) {
-        if (prefix_len == BLOCK_TOKENS) HF_CUDA_CHECK(cudaMemsetAsync(stage + main_chunk_bytes_, 0, MTP_CHUNK_BYTES, stream_compute));
-        prefix_pack_mtp_chunk_kernel<<<64, 256, 0, stream_compute>>>(
-            mtp_kv_->k_int8, mtp_kv_->v_int8, mtp_kv_->k_scale, mtp_kv_->v_scale, mtp_kv_->idx_pool,
-            stage + main_chunk_bytes_, prefix_len - BLOCK_TOKENS);
-    }
+    if (cap_mtp) save_mtp_prefix_chunk(*mtp_kv_,stage+main_chunk_bytes_,prefix_len-BLOCK_TOKENS,stream_compute);
 
     uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * kv_slot_bytes_;
     const size_t main_copy = (kvarn_tile_bytes_ > 0 && prefix_len > BLOCK_TOKENS) ? main_chunk_bytes_ - KVARN_SINK_BYTES : main_chunk_bytes_;
@@ -1936,7 +1998,7 @@ void PrefixRingCache::capture_kv_only_boundary(
 
     pack_exact_mask_512(chunk_exact_blk_mask_512, &kv_slot_exact_mask_[static_cast<size_t>(kv_slot) * 8]);
     kv_slot_has_exact_mask_[kv_slot] = (chunk_exact_blk_mask_512 != nullptr) ? 1 : 0;
-    kv_slot_has_mtp_[kv_slot] = cap_mtp ? 1 : 0;
+    kv_slot_has_mtp_[kv_slot] = cap_mtp ? mtp_prefix_layout(*mtp_kv_) : 0;
 
     ImprintEntry e{};
     e.hash = boundary_hash;

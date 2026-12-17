@@ -1,4 +1,6 @@
 #include "kernel_contract.cuh"
+#include "w5_vram_trim.hpp"
+#include "mtp_kv_link.hpp"
 #include "photon_adapter.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
@@ -84,22 +86,9 @@ void qsa_set_rope_override(const int32_t* d_table, int32_t count, int32_t delta)
 }
 
 void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode, size_t max_pages) {
-
-    kvarn_mode = mode;
-    static constexpr int MAX_LAZY_BLOCKS = 655360; // covers up to 2.62M tokens across VRAM + Tier-2!
-    const size_t raw_tail_bytes = align_up(10ULL * 4 * IDX_DIM * sizeof(half), 256) * 2
-                                + align_up(10ULL * DualSlotRecurrentState::MAX_VERIFY_TOK * IDX_DIM * sizeof(half), 256);
-    const size_t lazy_meta_bytes = align_up(MAX_LAZY_BLOCKS * sizeof(uint8_t), 256)
-                                 + align_up(MAX_LAZY_BLOCKS * sizeof(uint32_t), 256)
-                                 + 256;
-    const size_t kvarn_fixed = (mode != kvarn::KVarNMode::OFF)
-        ? (align_up(10ULL * 128 * KV_HEADS * HEAD_DIM * sizeof(half), 256) * 2
-         + align_up(10ULL * 256 * KV_HEADS * HEAD_DIM * sizeof(half), 256) * 2
-         + align_up(16ULL * KV_HEADS * 128 * HEAD_DIM * sizeof(float), 256))
-        : 0;
-    const size_t fixed_meta = raw_tail_bytes + lazy_meta_bytes + kvarn_fixed + 4096;
-    const size_t page_bytes = arena_qsa_page_bytes(PAGE_SIZE, KV_HEADS, HEAD_DIM, GROUPS_HEAD, BLOCKS_PAGE, IDX_DIM,
-        mode == kvarn::KVarNMode::OFF ? 0 : kvarn::KVarNTileLayout::make(HEAD_DIM, 4, mode == kvarn::KVarNMode::K4V2 ? 2 : 4).tile_bytes);
+    const auto f=mode==kvarn::KVarNMode::OFF ? mtp_link::Format::Int8 :
+                 mode==kvarn::KVarNMode::K4V2 ? mtp_link::Format::K4V2 : mtp_link::Format::K4V4;
+    const size_t fixed_meta=mtp_link::body_fixed(f), page_bytes=mtp_link::body_page(f);
     size_t rem_bytes = 0;
     void* base = nullptr;
     if (max_pages) {
@@ -111,6 +100,25 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
     } else {
         base = arena.alloc_remaining(&rem_bytes, "qsa_paged_kv_pool", 256);
     }
+    bind_main_pool(base,rem_bytes,mode);
+}
+
+void QsaPagedKvCache::bind_main_pool(void* base,size_t rem_bytes,kvarn::KVarNMode mode,mtp_link::Layout layout) {
+    kvarn_mode=mode;
+    logical_tokens=0;
+    constexpr int MAX_LAZY_BLOCKS=mtp_link::lazy_blocks;
+    d_exact_blk_mask=nullptr;
+    d_unexact_blk_hits=nullptr;
+    d_lazy_max_blk=nullptr;
+    shared_rotor_stream=nullptr;
+    rotor_guard_low=rotor_guard_high=nullptr;
+    static_assert(PAGE_SIZE==256 && KV_HEADS==2 && HEAD_DIM==256 && GROUPS_HEAD==8 && IDX_DIM==128 &&
+                  DualSlotRecurrentState::MAX_VERIFY_TOK==16);
+    static_assert(kvarn::KVarNTileLayout::make(256,4,2).tile_bytes==mtp_link::tile_bytes(mtp_link::Format::K4V2) &&
+                  kvarn::KVarNTileLayout::make(256,4,4).tile_bytes==mtp_link::tile_bytes(mtp_link::Format::K4V4));
+    const auto f=mode==kvarn::KVarNMode::OFF ? mtp_link::Format::Int8 :
+                 mode==kvarn::KVarNMode::K4V2 ? mtp_link::Format::K4V2 : mtp_link::Format::K4V4;
+    const size_t fixed_meta=mtp_link::body_fixed(f,layout), page_bytes=mtp_link::body_page(f);
     const size_t usable = (rem_bytes > fixed_meta) ? (rem_bytes - fixed_meta) : 0;
     if (!base || usable < page_bytes) throw std::runtime_error("QSA KV: insufficient VRAM for metadata and one page");
 
@@ -123,7 +131,7 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
         num_pages       = static_cast<int>(usable / bytes_per_page_10L);
         max_tokens      = num_pages * PAGE_SIZE;
         kvarn_num_tiles = num_pages * 2;
-        max_blocks      = MAX_LAZY_BLOCKS;
+        max_blocks      = layout.body_lazy_metadata ? MAX_LAZY_BLOCKS : 0;
         seq_len         = 0;
 
         uint8_t* p = static_cast<uint8_t*>(base);
@@ -144,15 +152,21 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
         v_kvarn_sink      = static_cast<half*>(slice(sink_elem * sizeof(half)));
         k_kvarn_tail      = static_cast<half*>(slice(tail_elem * sizeof(half)));
         v_kvarn_tail      = static_cast<half*>(slice(tail_elem * sizeof(half)));
-        kvarn_rot_scratch = static_cast<float*>(slice(16ULL * KV_HEADS * 128 * HEAD_DIM * sizeof(float)));
+        if (!layout.mtp_private_rotor) rotor_guard_low=static_cast<uint8_t*>(slice(w5_trim::guard_each));
+        kvarn_rot_scratch = static_cast<float*>(slice(mtp_link::rotor));
+        if (!layout.mtp_private_rotor) rotor_guard_high=static_cast<uint8_t*>(slice(w5_trim::guard_each));
         idx_pool          = static_cast<half*>(slice(idx_elem * sizeof(half)));
         idx_raw           = static_cast<half*>(slice(10ULL * 4 * IDX_DIM * sizeof(half)));
         idx_raw_saved     = static_cast<half*>(slice(10ULL * 4 * IDX_DIM * sizeof(half)));
         idx_raw_replay    = static_cast<half*>(slice(10ULL * DualSlotRecurrentState::MAX_VERIFY_TOK * IDX_DIM * sizeof(half)));
-        d_exact_blk_mask   = static_cast<uint8_t*>(slice(MAX_LAZY_BLOCKS * sizeof(uint8_t)));
-        d_unexact_blk_hits = static_cast<uint32_t*>(slice(MAX_LAZY_BLOCKS * sizeof(uint32_t)));
-        d_lazy_max_blk     = static_cast<int32_t*>(slice(sizeof(int32_t)));
-        HF_CUDA_CHECK(cudaMemset(d_lazy_max_blk, 0, sizeof(int32_t)));
+        if (layout.body_lazy_metadata) {
+            d_exact_blk_mask   = static_cast<uint8_t*>(slice(MAX_LAZY_BLOCKS * sizeof(uint8_t)));
+            d_unexact_blk_hits = static_cast<uint32_t*>(slice(MAX_LAZY_BLOCKS * sizeof(uint32_t)));
+            d_lazy_max_blk     = static_cast<int32_t*>(slice(sizeof(int32_t)));
+            HF_CUDA_CHECK(cudaMemset(d_lazy_max_blk, 0, sizeof(int32_t)));
+        }
+        if (static_cast<size_t>(p-static_cast<uint8_t*>(base))+(layout.mtp_private_rotor?4096:0)>rem_bytes)
+            throw std::runtime_error("main QSA KV pool layout exceeded its slot");
 
         std::fprintf(stderr,
                      "[QSA KV] Allocated %.2f MiB (%s) -> %d pages (%d tiles, %d tokens exact)\n",
@@ -166,7 +180,7 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
 
     num_pages  = static_cast<int>(usable / bytes_per_page_10L);
     max_tokens = num_pages * PAGE_SIZE;
-    max_blocks = MAX_LAZY_BLOCKS;
+    max_blocks = layout.body_lazy_metadata ? MAX_LAZY_BLOCKS : 0;
     seq_len    = 0;
 
     uint8_t* p = static_cast<uint8_t*>(base);
@@ -188,10 +202,14 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
     idx_raw        = static_cast<half*>(slice(10ULL * 4 * IDX_DIM * sizeof(half)));
     idx_raw_saved  = static_cast<half*>(slice(10ULL * 4 * IDX_DIM * sizeof(half)));
     idx_raw_replay = static_cast<half*>(slice(10ULL * DualSlotRecurrentState::MAX_VERIFY_TOK * IDX_DIM * sizeof(half)));
-    d_exact_blk_mask   = static_cast<uint8_t*>(slice(MAX_LAZY_BLOCKS * sizeof(uint8_t)));
-    d_unexact_blk_hits = static_cast<uint32_t*>(slice(MAX_LAZY_BLOCKS * sizeof(uint32_t)));
-    d_lazy_max_blk     = static_cast<int32_t*>(slice(sizeof(int32_t)));
-    HF_CUDA_CHECK(cudaMemset(d_lazy_max_blk, 0, sizeof(int32_t)));
+    if (layout.body_lazy_metadata) {
+        d_exact_blk_mask   = static_cast<uint8_t*>(slice(MAX_LAZY_BLOCKS * sizeof(uint8_t)));
+        d_unexact_blk_hits = static_cast<uint32_t*>(slice(MAX_LAZY_BLOCKS * sizeof(uint32_t)));
+        d_lazy_max_blk     = static_cast<int32_t*>(slice(sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMemset(d_lazy_max_blk, 0, sizeof(int32_t)));
+    }
+    if (static_cast<size_t>(p-static_cast<uint8_t*>(base))+4096>rem_bytes)
+        throw std::runtime_error("main QSA KV pool layout exceeded its slot");
 
     std::fprintf(stderr,
                  "[QSA KV] Allocated %.2f MiB -> %d pages (%d tokens Mode-A exact, up to %dM Mode-B RecGen)\n",
@@ -5629,6 +5647,9 @@ void launch_qsa_forward(
     int kv_base_offset,
     half* idx_raw_override
 ) {
+    if (!w5_trim::same_rotor_stream(kv.shared_rotor_stream!=nullptr,
+        reinterpret_cast<uintptr_t>(kv.shared_rotor_stream),reinterpret_cast<uintptr_t>(stream)))
+        throw std::runtime_error("shared KVarN rotor used on a foreign stream");
     const bool is_batch      = (batch_desc != nullptr);
     const bool photon_mode_a = (!is_batch && photon != nullptr && photon->skip_layer != nullptr && !photon->mode_b_recgen);
     const bool trace_exact   = (!is_batch && photon != nullptr && photon->trace_attend_exact_kv);
@@ -5641,6 +5662,26 @@ void launch_qsa_forward(
     const int eff_vram_cap   = std::max(0, kv.max_tokens - kv_base_offset);
     const int total_cap      = eff_vram_cap + ((kv_base_offset == 0 && tier2 && tier2->enabled) ? tier2->cold_max_tokens : 0);
     const int max_end_pos    = d_span_starts ? photon->max_span_end_pos : (past_len + M * query_stride);
+
+    // Only the compact MTP state-only caller may omit the unwatched output.
+    const bool mtp_seed_only = out_f32 == nullptr;
+    const bool compact_mtp=kv.kvarn_mode==kvarn::KVarNMode::OFF
+        ? kv.k_int8 && kv.v_int8 && kv.k_scale && kv.v_scale
+        : kv.kvarn_tiles && kv.k_kvarn_sink && kv.v_kvarn_sink &&
+          kv.k_kvarn_tail && kv.v_kvarn_tail && kv.kvarn_rot_scratch &&
+          kv.kvarn_num_tiles==kv.num_pages*2 &&
+          kv.kvarn_tile_bytes==static_cast<int>(mtp_link::tile_bytes(kv_link_format(kv.kvarn_mode)));
+    if (mtp_seed_only &&
+        (is_batch || photon || tier2 || speculative_verify || d_past_len ||
+         force_sparse_graph || d_branch_b_idx || kv_base_offset || idx_raw_override ||
+         qsa_ord != 0 || !kv.is_mtp_layer || !compact_mtp || kv.max_blocks != 0 ||
+         kv.d_exact_blk_mask || kv.d_unexact_blk_hits || kv.d_lazy_max_blk ||
+         past_len < 0 || M < 1 || M > 128 || !scratch || !cublas ||
+         !kv.idx_pool ||
+         !kv.idx_raw || !kv.idx_raw_saved || !kv.idx_raw_replay ||
+         kv.num_pages <= 0 || static_cast<int64_t>(kv.num_pages) * QsaPagedKvCache::PAGE_SIZE != kv.max_tokens)) {
+        throw std::runtime_error("invalid compact MTP QSA seed-only contract");
+    }
 
     if (!is_batch && d_past_len == nullptr && max_end_pos > total_cap) {
         throw std::runtime_error("QSA KV cache capacity exceeded (" +
@@ -5702,10 +5743,10 @@ void launch_qsa_forward(
     const size_t l_idx_stride = static_cast<size_t>(vram_blocks) * 128;
     const int    eff_vram_blocks = std::max(0, vram_blocks - (kv_base_offset >> 2));
 
-    int8_t* k_cache_l = kv.k_int8   + qsa_ord * l_kv_stride  + static_cast<size_t>(kv_base_offset) * 2 * 256;
-    int8_t* v_cache_l = kv.v_int8   + qsa_ord * l_kv_stride  + static_cast<size_t>(kv_base_offset) * 2 * 256;
-    half*   k_sc_l    = kv.k_scale  + qsa_ord * l_sc_stride  + static_cast<size_t>(kv_base_offset) * 2 * 8;
-    half*   v_sc_l    = kv.v_scale  + qsa_ord * l_sc_stride  + static_cast<size_t>(kv_base_offset) * 2 * 8;
+    int8_t* k_cache_l = kv.k_int8  ? kv.k_int8  + qsa_ord * l_kv_stride + static_cast<size_t>(kv_base_offset) * 2 * 256 : nullptr;
+    int8_t* v_cache_l = kv.v_int8  ? kv.v_int8  + qsa_ord * l_kv_stride + static_cast<size_t>(kv_base_offset) * 2 * 256 : nullptr;
+    half*   k_sc_l    = kv.k_scale ? kv.k_scale + qsa_ord * l_sc_stride + static_cast<size_t>(kv_base_offset) * 2 * 8 : nullptr;
+    half*   v_sc_l    = kv.v_scale ? kv.v_scale + qsa_ord * l_sc_stride + static_cast<size_t>(kv_base_offset) * 2 * 8 : nullptr;
     half*   idx_pool_l= kv.idx_pool + qsa_ord * l_idx_stride + static_cast<size_t>(kv_base_offset >> 2) * 128;
     half*   idx_raw_l = (idx_raw_override ? idx_raw_override : kv.idx_raw) + static_cast<size_t>(qsa_ord) * 4 * 128;
     half*   idx_sav_l = speculative_verify ? (kv.idx_raw_saved  + static_cast<size_t>(qsa_ord) * 4 * 128) : nullptr;
@@ -5936,6 +5977,12 @@ void launch_qsa_forward(
                 idx_qk_f32, qsa.idx_k_norm_p1, idx_raw_l, idx_pool_l, idx_sav_l, idx_rep_l, past_len, d_past_len, M,
                 eff_vram_blocks, t2_idx_l, t2_idx_i8_l, t2_idx_sc_l);
         }
+    }
+
+    // M1 fused and regular INT8 K/V + raw/pool writers already ran in stock order.
+    if (mtp_seed_only) {
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
     }
 
     const int max_abs_pos = max_end_pos - 1;

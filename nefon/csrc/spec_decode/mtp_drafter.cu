@@ -2,6 +2,7 @@
 #include "arena_allocator.cuh"
 #include "host_hugepage_dma.cuh"
 #include "sampler_248k.cuh"
+#include "w4_feature_receipt.hpp"
 #include "exl3_sm86/mcg_codebook.cuh"
 
 #include <algorithm>
@@ -373,6 +374,7 @@ void launch_mtp_input_projections(const MTPWeights& mtp, const half* hidden, con
 
 // Allocate a compact 1-layer QSA KV cache for the temporary M2 MTP drafter (16,384 tokens = ~18 MiB)
 void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_tokens) {
+    mtp_kv.is_mtp_layer = true;
     const int pages = (max_tokens + QsaPagedKvCache::PAGE_SIZE - 1) / QsaPagedKvCache::PAGE_SIZE;
     mtp_kv.num_pages = pages;
     mtp_kv.max_tokens = pages * QsaPagedKvCache::PAGE_SIZE;
@@ -391,6 +393,44 @@ void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_t
     mtp_kv.idx_raw        = arena.alloc_typed<half>(4 * 128, "mtp_kv_raw");
     mtp_kv.idx_raw_saved  = arena.alloc_typed<half>(4 * 128, "mtp_kv_raw_sav");
     mtp_kv.idx_raw_replay = arena.alloc_typed<half>(DualSlotRecurrentState::MAX_VERIFY_TOK * 128, "mtp_kv_raw_rep");
+}
+
+void bind_mtp_kv_pool(QsaPagedKvCache& kv,void* base,size_t bytes,size_t pages,
+                      int logical,kvarn::KVarNMode mode,mtp_link::Layout layout,float* shared_rotor) {
+    const auto fmt=kv_link_format(mode);
+    if(!base || !pages || logical<1 || static_cast<size_t>(logical)>pages*mtp_link::page_tokens ||
+       bytes!=mtp_link::mtp_bytes(fmt,pages,layout) ||
+       (layout.mtp_private_rotor ? shared_rotor!=nullptr : !shared_rotor || !mtp_link::packed(fmt)))
+        throw std::runtime_error("invalid bound one-layer MTP KV pool");
+    kv=QsaPagedKvCache{};
+    kv.is_mtp_layer=true;
+    kv.kvarn_mode=mode;
+    kv.logical_tokens=logical;
+    kv.num_pages=static_cast<int>(pages);
+    kv.max_tokens=kv.num_pages*QsaPagedKvCache::PAGE_SIZE;
+    auto* p=static_cast<uint8_t*>(base);
+    auto slice=[&](size_t n) {auto* x=p;p+=n;return x;};
+    if (mtp_link::packed(fmt)) {
+        kv.kvarn_num_tiles=kv.num_pages*2;
+        kv.kvarn_tile_bytes=static_cast<int>(mtp_link::tile_bytes(fmt));
+        kv.kvarn_tiles=slice(static_cast<size_t>(kv.kvarn_num_tiles)*2*kv.kvarn_tile_bytes);
+        kv.k_kvarn_sink=reinterpret_cast<half*>(slice(mtp_link::rotated_sink/2));
+        kv.v_kvarn_sink=reinterpret_cast<half*>(slice(mtp_link::rotated_sink/2));
+        kv.k_kvarn_tail=reinterpret_cast<half*>(slice(mtp_link::rotated_tail/2));
+        kv.v_kvarn_tail=reinterpret_cast<half*>(slice(mtp_link::rotated_tail/2));
+        kv.kvarn_rot_scratch=layout.mtp_private_rotor ? reinterpret_cast<float*>(slice(mtp_link::rotor)) : shared_rotor;
+    } else {
+        const size_t rows=static_cast<size_t>(kv.max_tokens);
+        kv.k_int8=reinterpret_cast<int8_t*>(slice(rows*512));
+        kv.v_int8=reinterpret_cast<int8_t*>(slice(rows*512));
+        kv.k_scale=reinterpret_cast<half*>(slice(rows*16*sizeof(half)));
+        kv.v_scale=reinterpret_cast<half*>(slice(rows*16*sizeof(half)));
+    }
+    kv.idx_pool=reinterpret_cast<half*>(slice(pages*64*mtp_link::idx_row_bytes));
+    kv.idx_raw=reinterpret_cast<half*>(slice(4*mtp_link::idx_row_bytes));
+    kv.idx_raw_saved=reinterpret_cast<half*>(slice(4*mtp_link::idx_row_bytes));
+    kv.idx_raw_replay=reinterpret_cast<half*>(slice(DualSlotRecurrentState::MAX_VERIFY_TOK*mtp_link::idx_row_bytes));
+    if(p!=static_cast<uint8_t*>(base)+bytes) throw std::runtime_error("MTP KV pool layout size mismatch");
 }
 
 // Run 1 autoregressive MTP draft step:
@@ -413,9 +453,10 @@ void launch_mtp_single_step(
     int grid_blocks
 ) {
     if (!weights.mtp.loaded) return;
-    if (mtp_pos >= mtp_kv.max_tokens) return;
+    if (mtp_pos >= mtp_kv.token_limit()) return;
 
-    ScratchBumpAllocator sb(scratch, 64ULL << 20);
+    const bool checked=ScopedScratchRange::checked();
+    ScratchBumpAllocator sb(scratch,checked?w5_trim::mtp_diag_single_parent:(64ULL<<20));
     auto* d_emb_bf16  = sb.alloc_typed<__nv_bfloat16>(ModelConfig::HIDDEN_SIZE);
     auto* d_norm_h    = sb.alloc_typed<half>(ModelConfig::HC_FLAT_DIM);
     auto* d_norm_e    = sb.alloc_typed<half>(ModelConfig::HIDDEN_SIZE);
@@ -425,7 +466,10 @@ void launch_mtp_single_step(
     auto* d_sub_y     = sb.alloc_typed<float>(ModelConfig::HIDDEN_SIZE);
     auto* d_post_a    = sb.alloc_typed<float>(ModelConfig::HC_MULT);
     auto* d_post_b    = sb.alloc_typed<float>(ModelConfig::HC_MULT);
-    void* work        = sb.alloc(32ULL << 20);
+    // Work is terminal. Packed QSA holds a 64 MiB linear slice plus live projections/index.
+    const size_t work_bytes=checked?w5_trim::mtp_diag_single_work:(32ULL<<20);
+    void* work=sb.alloc(work_bytes);
+    auto child_bounds=ScopedScratchRange::covered_child(work,work_bytes);
 
     // 1. Copy 4 KB BF16 token embedding from 2MB HugePages host DRAM -> GPU
     const int64_t tid_clamped = std::max<int64_t>(0, std::min<int64_t>(token_id, ModelConfig::VOCAB_SIZE - 1));
@@ -506,9 +550,10 @@ void launch_mtp_single_step_gpu_tok(
     int grid_blocks
 ) {
     if (!weights.mtp.loaded) return;
-    if (d_mtp_pos_ptr == nullptr && mtp_pos >= mtp_kv.max_tokens) return;
+    if (d_mtp_pos_ptr == nullptr && mtp_pos >= mtp_kv.token_limit()) return;
 
-    ScratchBumpAllocator sb(scratch, 64ULL << 20);
+    const bool checked=ScopedScratchRange::checked();
+    ScratchBumpAllocator sb(scratch,checked?w5_trim::mtp_diag_single_parent:(64ULL<<20));
     auto* d_emb_bf16  = sb.alloc_typed<__nv_bfloat16>(ModelConfig::HIDDEN_SIZE);
     auto* d_norm_h    = sb.alloc_typed<half>(ModelConfig::HC_FLAT_DIM);
     auto* d_norm_e    = sb.alloc_typed<half>(ModelConfig::HIDDEN_SIZE);
@@ -518,7 +563,10 @@ void launch_mtp_single_step_gpu_tok(
     auto* d_sub_y     = sb.alloc_typed<float>(ModelConfig::HIDDEN_SIZE);
     auto* d_post_a    = sb.alloc_typed<float>(ModelConfig::HC_MULT);
     auto* d_post_b    = sb.alloc_typed<float>(ModelConfig::HC_MULT);
-    void* work        = sb.alloc(32ULL << 20);
+    // Work is terminal. Packed QSA holds a 64 MiB linear slice plus live projections/index.
+    const size_t work_bytes=checked?w5_trim::mtp_diag_single_work:(32ULL<<20);
+    void* work=sb.alloc(work_bytes);
+    auto child_bounds=ScopedScratchRange::covered_child(work,work_bytes);
 
     mtp_gather_embed_gpu_tok_kernel<<<1, 256, 0, stream>>>(d_embed_mapped, d_token_id_ptr, d_emb_bf16);
     const bool fused_nw = mtp_fused_norm_wht_enabled(weights.mtp, 1);
@@ -640,11 +688,12 @@ void launch_mtp_prefill_chunk(
     QsaPagedKvCache& mtp_kv,
     void* scratch,
     cublasHandle_t cublas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    MtpCacheWork cache_work
 ) {
     if (!weights.mtp.loaded || M <= 0) return;
-    if (mtp_pos >= mtp_kv.max_tokens) return;
-    M = std::min(M, mtp_kv.max_tokens - mtp_pos);
+    if (mtp_pos >= mtp_kv.token_limit()) return;
+    M = std::min(M, mtp_kv.token_limit() - mtp_pos);
 
     constexpr int MAX_SUB = 128;
     std::vector<__nv_bfloat16> h_emb_buf(static_cast<size_t>(std::min(M, MAX_SUB)) * ModelConfig::HIDDEN_SIZE);
@@ -662,7 +711,9 @@ void launch_mtp_prefill_chunk(
         auto* d_mixed    = sb.alloc_typed<half>(static_cast<size_t>(sub) * ModelConfig::HIDDEN_SIZE);
         auto* d_sub_y    = sb.alloc_typed<float>(static_cast<size_t>(sub) * ModelConfig::HIDDEN_SIZE);
         auto* d_post_a   = sb.alloc_typed<float>(static_cast<size_t>(sub) * ModelConfig::HC_MULT);
-        void* work       = sb.alloc(160ULL << 20);
+        constexpr size_t work_bytes=160ULL<<20;
+        void* work=sb.alloc(work_bytes);
+        auto child_bounds=ScopedScratchRange::covered_child(work,work_bytes);
 
         const __nv_bfloat16* emb_table = host_dma.embed_table_ptr();
         for (int i = 0; i < sub; ++i) {
@@ -688,9 +739,17 @@ void launch_mtp_prefill_chunk(
         const auto& l0 = weights.mtp.layer0;
         launch_gated_residual_mix(
             d_streams, l0.attn_hc, nullptr, nullptr, d_mixed, d_post_a, work, cublas, sub, stream);
+        const bool seed_only = w4_mtp::omit_attention(cache_work, sub);
         launch_qsa_forward(
-            d_mixed, l0.qsa, /*qsa_ord=*/0, mtp_kv, mtp_pos + off, d_sub_y, work, sub, stream,
+            d_mixed, l0.qsa, /*qsa_ord=*/0, mtp_kv, mtp_pos + off, seed_only ? nullptr : d_sub_y, work, sub, stream,
             /*d_past_len=*/nullptr, /*force_sparse_graph=*/false, cublas);
+        if (seed_only && cache_work == MtpCacheWork::PromptSeed) {
+            w4_feature_receipt::add(w4_feature_receipt::PromptSeedRows,sub);
+            [[maybe_unused]] static const int announced = std::fprintf(stderr, "[W4 MTP opt] prompt-seed K/V/index-only\n");
+        } else if (seed_only) {
+            w4_feature_receipt::add(w4_feature_receipt::AcceptedRefreshRows,sub);
+            [[maybe_unused]] static const int announced = std::fprintf(stderr, "[W4 MTP opt] accepted-refresh K/V/index-only\n");
+        }
 
         // Sync before reusing h_emb_buf on next sub-chunk
         if (off + sub < M) {

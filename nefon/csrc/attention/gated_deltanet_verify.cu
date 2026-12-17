@@ -40,20 +40,34 @@ static inline const GdnFusionFlags& gdn_default_fusion_flags() {
 }
 
 
-void DualSlotRecurrentState::alloc(StaticGpuArena& arena) {
+void DualSlotRecurrentState::alloc(StaticGpuArena& arena, bool separate_replay) {
     for (int s = 0; s < 2; ++s) {
         gdn_state[s] = arena.alloc_typed<float>(ModelConfig::NUM_GDN_LAYERS * GDN_LAYER_STATE_FLOATS, "gdn_state");
         gdn_conv[s]  = arena.alloc_typed<half>(ModelConfig::NUM_GDN_LAYERS * GDN_LAYER_CONV_HALFS, "gdn_conv");
         ple_conv[s]  = arena.alloc_typed<half>(PLE_CONV_HALFS, "ple_conv");
     }
+    committed = 0;
+    working = 1;
+    if (!separate_replay) return;
     gdn_replay_k       = arena.alloc_typed<float>(ModelConfig::NUM_GDN_LAYERS * MAX_VERIFY_TOK * ModelConfig::GDN_K_DIM, "gdn_rep_k");
     gdn_replay_v       = arena.alloc_typed<float>(ModelConfig::NUM_GDN_LAYERS * MAX_VERIFY_TOK * ModelConfig::GDN_V_DIM, "gdn_rep_v");
     gdn_replay_g       = arena.alloc_typed<float>(ModelConfig::NUM_GDN_LAYERS * MAX_VERIFY_TOK * ModelConfig::GDN_NUM_V_HEADS, "gdn_rep_g");
     gdn_replay_beta    = arena.alloc_typed<float>(ModelConfig::NUM_GDN_LAYERS * MAX_VERIFY_TOK * ModelConfig::GDN_NUM_V_HEADS, "gdn_rep_b");
     gdn_replay_qkv_raw = arena.alloc_typed<half>(ModelConfig::NUM_GDN_LAYERS * MAX_VERIFY_TOK * ModelConfig::GDN_QKV_DIM, "gdn_rep_raw");
     ple_replay_normed  = arena.alloc_typed<half>(MAX_VERIFY_TOK * ModelConfig::HC_FLAT_DIM, "ple_rep");
-    committed = 0;
-    working = 1;
+}
+
+void DualSlotRecurrentState::bind_replay(void* base,size_t bytes) {
+    if (!base || (reinterpret_cast<uintptr_t>(base)&255) || bytes!=replay_bytes())
+        throw std::invalid_argument("W5 recurrent replay size/alignment mismatch");
+    ScratchBumpAllocator s(base,bytes);
+    gdn_replay_k       = s.alloc_typed<float>(ModelConfig::NUM_GDN_LAYERS*MAX_VERIFY_TOK*ModelConfig::GDN_K_DIM);
+    gdn_replay_v       = s.alloc_typed<float>(ModelConfig::NUM_GDN_LAYERS*MAX_VERIFY_TOK*ModelConfig::GDN_V_DIM);
+    gdn_replay_g       = s.alloc_typed<float>(ModelConfig::NUM_GDN_LAYERS*MAX_VERIFY_TOK*ModelConfig::GDN_NUM_V_HEADS);
+    gdn_replay_beta    = s.alloc_typed<float>(ModelConfig::NUM_GDN_LAYERS*MAX_VERIFY_TOK*ModelConfig::GDN_NUM_V_HEADS);
+    gdn_replay_qkv_raw = s.alloc_typed<half>(ModelConfig::NUM_GDN_LAYERS*MAX_VERIFY_TOK*ModelConfig::GDN_QKV_DIM);
+    ple_replay_normed  = s.alloc_typed<half>(MAX_VERIFY_TOK*ModelConfig::HC_FLAT_DIM);
+    if (s.used()!=bytes) throw std::runtime_error("W5 recurrent replay slices disagree");
 }
 
 void DualSlotRecurrentState::reset(cudaStream_t stream) {

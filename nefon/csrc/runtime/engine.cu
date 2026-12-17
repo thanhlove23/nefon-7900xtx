@@ -1,14 +1,19 @@
 #include "engine.hpp"
 #include "arena_sizing.hpp"
+#include "mac_prefill_shared_aux.hpp"
 #include "photon_prefix_layout.hpp"
 #include "prefix_ring_cache.cuh"
 #include "session_policy.hpp"
+#include "w4_feature_receipt.hpp"
 #if defined(NEFON_USE_HIP)
 #include "hip_uma_guard.hpp"
 #endif
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <sstream>
@@ -36,6 +41,23 @@ void launch_qsa_write_kv_from_x(
 namespace {
 
 constexpr size_t kCompactScratchBytes = 560ULL << 20;
+
+bool w4_mtp_option(const char* name) {
+#if defined(NEFON_HIP_WMMA_GFX1100) && !defined(NEFON_MCG)
+    return w4_mtp::enabled(std::getenv(name)) &&
+           !std::getenv("HF_DIAG_PRINT_TOPK") && !std::getenv("HF_DIAG_PROFILE_DECODE") &&
+           !std::getenv("HF_DIAG_PROFILE_PREFILL");
+#else
+    (void)name;
+    return false;
+#endif
+}
+
+bool w4_mtp_mac_k4v2(const Qwen4ModelWeights& w, const QsaPagedKvCache& main_kv) {
+    return w.lm_head.bits == 8 && w.lm_head.in_features == ModelConfig::HIDDEN_SIZE &&
+           w.lm_head.out_features == ModelConfig::VOCAB_SIZE &&
+           main_kv.kvarn_mode == kvarn::KVarNMode::K4V2;
+}
 
 // Disk entries are shared only by the same model inputs and execution mode.
 // Metadata is deliberately included so replacing a shard invalidates old entries.
@@ -192,6 +214,7 @@ static void launch_fast_argmax_vocab(
     const float* logits, void* scratch, int64_t* out_id, int V, cudaStream_t stream
 ) {
     constexpr int NB = 128;
+    ScopedScratchRange::observe(scratch,NB*(sizeof(float)+sizeof(int32_t)));
     float*   bvals = static_cast<float*>(scratch);
     int32_t* bids  = reinterpret_cast<int32_t*>(bvals + NB);
     argmax_vocab_stage1_kernel<<<NB, 256, 0, stream>>>(logits, bvals, bids, V);
@@ -1082,8 +1105,21 @@ HyperFoldEngine::~HyperFoldEngine() {
 }
 
 void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConfig& cfg) {
+    const w5_trim::Options next_trim{
+        w5_trim::flag(std::getenv("NEFON_W5_TRIM_LAZY")),
+        w5_trim::flag(std::getenv("NEFON_W5_SHARE_MTP_ROTOR")),
+        w5_trim::flag(std::getenv("NEFON_W5_RELOCATE_REPLAY")),
+        w5_trim::flag(std::getenv("NEFON_W5_VRAM_CANARIES"))};
+    if (init_attempted_ && (trim_.any() || next_trim.any()))
+        throw std::invalid_argument("W5 trim requires a fresh engine; runtime re-init is not supported");
+    if (next_trim.any() && (!cfg.load_mtp || cfg.load_photon || cfg.photon_mode_b || cfg.alloc_tier2_cold_kv ||
+        cfg.load_dfly2 || cfg.load_dflash2 || cfg.session_resume || cfg.min_vram ||
+        !cfg.prefix_ring_file.empty() || !cfg.prefix_spill_dir.empty()))
+        throw std::invalid_argument("W5 trim requires native MTP/PHOTON OFF with a fresh RAM-only prefix ring");
     release();
     cfg_ = cfg;
+    trim_ = next_trim;
+    init_attempted_=true;
     HF_CUDA_CHECK(cudaSetDevice(cfg_.device_id));
     if (const char* cs = std::getenv("HF_PREFILL_CHUNK")) {
         int c = std::atoi(cs);
@@ -1142,8 +1178,23 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     (void)kvarn::parse_kvarn_mode(cfg_.kv_cache_mode, kv_mode);
     if (kv_mode == kvarn::KVarNMode::OFF) {
         if (const char* env_kv = std::getenv("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
-            (void)kvarn::parse_kvarn_mode(env_kv, kv_mode);
+            const bool known=kvarn::parse_kvarn_mode(env_kv, kv_mode);
+            if (!known && cfg_.mtp_kv_cache_mode=="auto")
+                throw std::invalid_argument("MTP KV auto cannot size an unknown main KV format");
         }
+    }
+    const bool mtp_auto=cfg_.mtp_kv_cache_mode=="auto";
+    const bool mtp_packed_requested=mtp_auto || mtp_link::packed(mtp_link::resolve_explicit(cfg_.mtp_kv_cache_mode));
+#if !defined(NEFON_HIP_WMMA_GFX1100)
+    if (mtp_packed_requested) throw std::invalid_argument("packed MTP KV is supported only in the gfx1100 HIP build");
+#endif
+    // All auto candidates are packed. Reject incompatible persistent storage before
+    // touching any legacy INT8 spill path, regardless of which candidate fits later.
+    if (mtp_packed_requested &&
+        (!cfg_.load_mtp || cfg_.min_vram || cfg_.load_photon || cfg_.photon_mode_b || cfg_.alloc_tier2_cold_kv ||
+         cfg_.load_dfly2 || cfg_.load_dflash2 || !cfg_.prefix_ring_file.empty() || !cfg_.prefix_spill_dir.empty() ||
+         cfg_.session_resume)) {
+        throw std::invalid_argument("packed MTP KV requires native MTP/whole-resident KV and RAM-only prefix ring; no alternate drafter, session resume, or disk spill");
     }
     if (kv_mode != kvarn::KVarNMode::OFF) {
         if (cfg_.min_vram) {
@@ -1181,6 +1232,11 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         !cfg_.load_photon && !cfg_.photon_mode_b && !cfg_.load_dfly2 && !cfg_.load_dflash2 &&
         cfg_.max_batch_slots == 1 && !cfg_.min_vram;
 #endif
+    if (trim_.any() && (!compact_scratch || !mtp_packed_requested || !cfg_.alloc_prefix_ring ||
+        cfg_.prefix_ring_gib!=8 || cfg_.arena_context_tokens!=262144 || cfg_.vram_kv_cap_override!=262144 ||
+        !cfg_.mtp_kv_cap_explicit || cfg_.mtp_kv_cap!=262144 ||
+        (trim_.tape && !w5_trim::flag(std::getenv("NEFON_QSA_Q_F16_DIRECT")))))
+        throw std::invalid_argument("W5 trim expects RDNA3/body K4V2/packed native MTP, actual 262144, PP2048, one slot, RAM ring8GiB and direct F16 Q for replay");
     const size_t desired_scratch_bytes = compact_scratch ? kCompactScratchBytes : (cfg_.max_prefill_chunk > 1024)
         ? (cfg_.min_vram ? (720ULL << 20) : (768ULL << 20))
         : (cfg_.min_vram ? (432ULL << 20) : (480ULL << 20));
@@ -1200,6 +1256,8 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     // 1. GPU arena (zero runtime cudaMalloc after init).
     const bool auto_arena = cfg_.vram_arena_mib == 0 &&
         (cfg_.min_vram || cfg_.arena_context_tokens > 0 || cfg_.vram_kv_cap_override > 0);
+    if (mtp_packed_requested && !auto_arena)
+        throw std::invalid_argument("packed MTP requires an auto VRAM arena with an explicit body context or KV limit");
     const size_t arena_mib = cfg_.vram_arena_mib ? cfg_.vram_arena_mib : 24256;
     const size_t arena_target = auto_arena ? SIZE_MAX : arena_mib << 20;
 #if defined(NEFON_USE_HIP) && defined(__linux__)
@@ -1218,7 +1276,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         const int tile_bytes = kv_mode == kvarn::KVarNMode::OFF ? 0 :
             kvarn::KVarNTileLayout::make(ModelConfig::QSA_HEAD_DIM, 4,
                 kv_mode == kvarn::KVarNMode::K4V2 ? 2 : 4).tile_bytes;
-        prefix_ring_.init(host_dma_.prefix_ring_ptr(), host_dma_.prefix_ring_bytes(), cfg_.prefix_kv_pct, tile_bytes, cfg_.load_mtp);
+        prefix_ring_.init(host_dma_.prefix_ring_ptr(), host_dma_.prefix_ring_bytes(), cfg_.prefix_kv_pct, tile_bytes, cfg_.load_mtp, trim_.lazy);
         if (!cfg_.prefix_spill_dir.empty()) {
             const uint32_t kv_layout_tag =
                 (kv_mode == kvarn::KVarNMode::K4V2) ? 1u
@@ -1234,6 +1292,8 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
 
     // 3. Load frozen EXL3 weights directly into Arena Partition 1 (zero repacking)
     weights_.load(model_dir, arena_, host_dma_, cfg_.load_mtp, stream_compute_, cfg_.ple_dir);
+    if (trim_.any() && (!weights_.ple.is_bf16 || !weights_.mtp.loaded || !prefix_ring_.enabled()))
+        throw std::invalid_argument("W5 trim expects the original BF16 PLE, native MTP and a live RAM prefix ring");
 
     // 3b. Load Milestone 3 DFly2 Cross-QSA Drafter (~130.5 MiB <= 148 MiB, 0 B separate KV!)
     if (cfg_.load_dfly2 && !cfg_.dfly2_path.empty()) {
@@ -1261,11 +1321,10 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     }
     has_photon_gdn_anchor_ = false;
 
-    // 4. Allocate Dual-Slot Recurrent States (Arena Partition 4: ~124 MiB) + optional M2 MTP KV (18 MiB)
-    state_.alloc(arena_);
-    if (weights_.mtp.loaded) {
-        init_mtp_kv_cache(mtp_kv_, arena_, cfg_.mtp_kv_cap);
-    }
+    // 4. Allocate dual-slot recurrent states. MTP storage is decided with main KV after fixed allocations.
+    state_.alloc(arena_,!trim_.tape);
+    if (cfg_.load_mtp && !weights_.mtp.loaded)
+        throw std::runtime_error("MTP was requested but the selected model did not load native MTP weights");
 
     // 4b. Continuous Batching Extra Slots (123.1 MiB each for slots 1..max_batch_slots_-1)
     {
@@ -1331,7 +1390,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     d_argmax_out_    = sb.alloc_typed<int64_t>(1);
     d_prev_streams_  = sb.alloc_typed<float>(ModelConfig::HC_FLAT_DIM);
     if (weights_.mtp.loaded) {
-        prefix_ring_.attach_mtp_kv(&mtp_kv_, d_prev_streams_);
+        prefix_ring_.attach_mtp_kv(&mtp_kv_, d_prev_streams_, &mtp_origin_);
     }
     d_verify_streams_= sb.alloc_typed<float>(MV * ModelConfig::HC_FLAT_DIM);
     d_last_mixed_    = sb.alloc_typed<half>(ModelConfig::HIDDEN_SIZE);
@@ -1527,13 +1586,33 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     cublasSetWorkspace(cublas_, d_cublas_ws, 32ULL << 20);
     if (sb.used() > sb.capacity() - 4096)
         throw std::runtime_error("scratch pool has no work area");
-    work_scratch_bytes_ = sb.capacity() - sb.used() - 4096;
+    const size_t fixed_scratch_bytes = sb.used();
+    const size_t tape_bytes = trim_.tape ? DualSlotRecurrentState::replay_bytes() : 0;
+    const auto partition = trim_.tape ? w5_trim::split_scratch(sb.capacity(),fixed_scratch_bytes,tape_bytes) : w5_trim::ScratchSplit{};
+    work_scratch_bytes_ = trim_.tape ? partition.work : sb.capacity()-fixed_scratch_bytes-4096;
     if (compact_scratch && work_scratch_bytes_ < (384ULL << 20))
         throw std::runtime_error("compact scratch work area below 384 MiB");
     d_work_scratch_  = sb.alloc(work_scratch_bytes_);
+    if (trim_.tape) {
+        replay_guard_low_=static_cast<uint8_t*>(sb.alloc(w5_trim::guard_each));
+        void* replay=sb.alloc(tape_bytes);
+        replay_guard_high_=static_cast<uint8_t*>(sb.alloc(w5_trim::guard_each));
+        if (static_cast<uint8_t*>(replay)!=static_cast<uint8_t*>(scratch_base_)+partition.tape_begin ||
+            sb.used()!=partition.end)
+            throw std::runtime_error("W5 replay does not occupy a dedicated in-bounds scratch region");
+        state_.bind_replay(replay,tape_bytes);
+        const auto bytes=[](const void* p,size_t n) {return w5_trim::ByteRange{reinterpret_cast<uintptr_t>(p),n};};
+        trim_work_ownership_={bytes(scratch_base_,scratch_bytes_),bytes(d_work_scratch_,work_scratch_bytes_),
+                              bytes(replay_guard_low_,w5_trim::guard_each),bytes(replay,tape_bytes),
+                              bytes(replay_guard_high_,w5_trim::guard_each)};
+        if (!trim_work_ownership_.valid()) throw std::runtime_error("invalid replay scratch ownership map");
+        std::fprintf(stderr,"[W5 scratch ownership] fixed=%zu work=%zu guard_each=%zu replay=%zu total=%zu mtp_m1_child=%zu mtp_prefill_child=%zu\n",
+                     fixed_scratch_bytes,work_scratch_bytes_,w5_trim::guard_each,tape_bytes,scratch_bytes_,
+                     w5_trim::mtp_diag_single_work,size_t(160ULL<<20));
+    }
     if (compact_scratch)
         std::fprintf(stderr, "[Engine] compact scratch fixed=%zu MiB work=%zu MiB\n",
-                     (sb.used() - work_scratch_bytes_) / size_t(1 << 20),
+                     fixed_scratch_bytes / size_t(1 << 20),
                      work_scratch_bytes_ / size_t(1 << 20));
 
     // Allocate 16-slot pinned host packet ring + DFly2 & Verify runtime packets
@@ -1577,14 +1656,91 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     }
 
     // 6. Allocate the dedicated QSA paged KV cache pool.
-    const size_t auto_pages = auto_arena
+    size_t auto_pages = auto_arena
         ? arena_kv_pages(cfg_.arena_context_tokens, cfg_.vram_kv_cap_override, max_batch_slots_, QsaPagedKvCache::PAGE_SIZE)
         : 0;
-    kv_.init_from_remaining_arena(arena_, kv_mode, auto_pages);
-    if (cfg_.vram_kv_cap_override > 0 && cfg_.vram_kv_cap_override < kv_.max_tokens) {
-        const int capped_pages = std::max(1, cfg_.vram_kv_cap_override / QsaPagedKvCache::PAGE_SIZE);
-        kv_.num_pages  = capped_pages;
-        kv_.max_tokens = capped_pages * QsaPagedKvCache::PAGE_SIZE;
+    if (weights_.mtp.loaded) {
+        if (max_batch_slots_!=1) throw std::runtime_error("linked MTP KV requires one resident slot (--max-batch 1)");
+        const int request=cfg_.arena_context_tokens>0 ? cfg_.arena_context_tokens : std::numeric_limits<int>::max()-mtp_link::page_tokens;
+        const int cold=tier2_kv_.enabled?tier2_kv_.cold_max_tokens:0;
+        const size_t before=arena_.physical_capacity(), used_before=arena_.used();
+        const mtp_link::Layout layout{!trim_.lazy,!trim_.rotor};
+        auto choose=[&](std::optional<mtp_link::Format> retry={}) {
+            StaticGpuArena::Availability avail;
+            const size_t largest=arena_.largest_available(&avail);
+            auto c=mtp_link::choose(cfg_.mtp_kv_cache_mode,kv_link_format(kv_mode),request,cfg_.vram_kv_cap_override,cold,largest,retry,layout);
+            if (auto_arena)
+                std::fprintf(stderr,"[Joint KV budget] safe_free_bytes=%zu largest_allocator_bytes=%zu fresh_segment_budget_bytes=%zu largest_owned_tail_bytes=%zu reserve_bytes=%zu physical_before_bytes=%zu hip_contiguous_largest=unknown\n",
+                             avail.safe_free_bytes,largest,avail.fresh_segment_budget_bytes,avail.largest_owned_tail_bytes,
+                             avail.reserve_bytes,before);
+            if (trim_.any()) {
+                std::fprintf(stderr,"[W5 VRAM pre-KV] mask=%d%d%d chosen=%s pages=%zu target_pool_bytes=%zu fixed_physical=%zu fixed_logical=%zu bytes_request=%zu\n",
+                             int(trim_.lazy),int(trim_.rotor),int(trim_.tape),mtp_link::name(c.format),c.allocation.pages,
+                             mtp_link::joint_bytes(kv_link_format(kv_mode),c.format,1024,layout),before,used_before,c.allocation.total_bytes);
+                if (avail.reserve_bytes!=(384ull<<20) || c.allocation.pages!=1024 ||
+                    c.allocation.total_tokens!=262144 || c.allocation.resident_tokens!=262144)
+                    throw std::runtime_error("W5 trim exact KV/384 MiB reserve gate failed before allocation");
+            }
+            if (cfg_.mtp_kv_cap_explicit && cfg_.mtp_kv_cap!=c.allocation.resident_tokens)
+                throw std::invalid_argument("--mtp-kv-cap must match final resident main KV capacity ("+
+                                            std::to_string(c.allocation.resident_tokens)+"); it does not size MTP independently");
+            return c;
+        };
+        auto choice=choose();
+        uint8_t* joint=nullptr;
+        try {
+            joint=static_cast<uint8_t*>(arena_.alloc(choice.allocation.total_bytes,"joint_main_mtp_kv_pool",256));
+        } catch(const StaticGpuArena::AllocationExhausted&) {
+            if(!mtp_auto || arena_.physical_capacity()!=before || arena_.used()!=used_before) throw;
+            std::fprintf(stderr,"[MTP KV auto retry] failed_format=%s owned_physical_bytes=%zu owned_logical_bytes=%zu\n",
+                         mtp_link::name(choice.format),before,used_before);
+            choice=choose(choice.format);
+            joint=static_cast<uint8_t*>(arena_.alloc(choice.allocation.total_bytes,"joint_main_mtp_kv_pool",256));
+        }
+        const auto& p=choice.allocation;
+        if (auto_arena)
+            std::fprintf(stderr,"[Joint KV physical] arena_after_bytes=%zu pool_delta_bytes=%zu\n",
+                         arena_.physical_capacity(),arena_.physical_capacity()-before);
+        kv_.bind_main_pool(joint,p.main_bytes,kv_mode,p.layout);
+        kv_.logical_tokens=p.resident_tokens;
+        bind_mtp_kv_pool(mtp_kv_,joint+p.main_bytes,p.mtp_bytes,p.pages,p.resident_tokens,
+                         kv_link_mode(choice.format),p.layout,trim_.rotor?kv_.kvarn_rot_scratch:nullptr);
+        if (trim_.rotor) {
+            if (!kv_.kvarn_rot_scratch || kv_.kvarn_rot_scratch!=mtp_kv_.kvarn_rot_scratch ||
+                !kv_.rotor_guard_low || !kv_.rotor_guard_high)
+                throw std::runtime_error("W5 shared rotor binding mismatch");
+            kv_.shared_rotor_stream=mtp_kv_.shared_rotor_stream=stream_compute_;
+        }
+        if (trim_.lazy && (kv_.max_blocks || kv_.d_exact_blk_mask || kv_.d_unexact_blk_hits || kv_.d_lazy_max_blk))
+            throw std::runtime_error("W5 lazy OFF metadata was bound");
+        if (trim_.any())
+            std::fprintf(stderr,"[W5 VRAM trim] lazy=%d shared_rotor=%d replay=%d probe=%d scratch=%zu work=%zu replay_bytes=%zu logical_cut_bytes=%zu arena_after_bytes=%zu\n",
+                         int(trim_.lazy),int(trim_.rotor),int(trim_.tape),int(trim_.probe),scratch_bytes_,work_scratch_bytes_,
+                         tape_bytes,(trim_.lazy?mtp_link::body_lazy_bytes:0)+(trim_.rotor?mtp_link::rotor:0)+tape_bytes,
+                         arena_.physical_capacity());
+        if (kv_.max_tokens!=mtp_kv_.max_tokens || kv_.token_limit()!=mtp_kv_.token_limit())
+            throw std::runtime_error("joint KV capacities disagree after allocation");
+        mtp_kv_selection_reason_=choice.reason;
+        mtp_kv_requested_resident_=choice.requested_resident;
+        mtp_kv_layout_bytes_=p.mtp_bytes;
+        joint_kv_physical_delta_bytes_=arena_.physical_capacity()-before;
+        std::fprintf(stderr,"[MTP KV selection] requested=%s resolved=%s reason=%s requested_resident=%d resident_reduced=%d joint_bytes=%zu actual_arena_delta_bytes=%zu\n",
+                     cfg_.mtp_kv_cache_mode.c_str(),mtp_link::name(choice.format),choice.reason,choice.requested_resident,
+                     int(p.resident_tokens!=choice.requested_resident),p.total_bytes,joint_kv_physical_delta_bytes_);
+        if (cfg_.arena_context_tokens>0 || cfg_.vram_kv_cap_override>0) {
+            const int want=cfg_.vram_kv_cap_override>0 ? std::min(request,cfg_.vram_kv_cap_override):request;
+            auto_pages=(size_t(want)+mtp_link::page_tokens-1)/mtp_link::page_tokens;
+        }
+        std::fprintf(stderr,"[Joint KV] body=%s mtp=%s resident=%d storage=%d total=%d pages=%zu main_bytes=%zu mtp_bytes=%zu\n",
+                     kvarn::kvarn_mode_name(kv_mode),kvarn::kvarn_mode_name(mtp_kv_.kvarn_mode),
+                     p.resident_tokens,p.storage_tokens,p.total_tokens,p.pages,p.main_bytes,p.mtp_bytes);
+    } else {
+        kv_.init_from_remaining_arena(arena_, kv_mode, auto_pages);
+        if (cfg_.vram_kv_cap_override > 0 && cfg_.vram_kv_cap_override < kv_.max_tokens) {
+            const int capped_pages = std::max(1, cfg_.vram_kv_cap_override / QsaPagedKvCache::PAGE_SIZE);
+            kv_.num_pages  = capped_pages;
+            kv_.max_tokens = capped_pages * QsaPagedKvCache::PAGE_SIZE;
+        }
     }
     if (max_batch_slots_ > 1) {
         const int pages_per_slot = kv_.num_pages / max_batch_slots_;
@@ -1598,7 +1754,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                          max_batch_slots_, slot_kv_cap_, kv_.max_tokens);
         }
     } else {
-        slot_kv_cap_ = kv_.max_tokens;
+        slot_kv_cap_ = kv_.token_limit();
     }
     if (tier2_kv_.enabled) tier2_kv_.vram_token_cap = kv_.max_tokens;
     const bool kv_reduced = auto_pages && static_cast<size_t>(kv_.num_pages) < auto_pages;
@@ -1614,6 +1770,10 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     std::fprintf(stderr, "[Arena] Physically allocated %.2f MiB\n", double(arena_.physical_capacity()) / (1024.0 * 1024.0));
     arena_.freeze(); // ZERO runtime cudaMalloc guaranteed from here on!
 
+    if (trim_.probe) {
+        for (uint8_t* g : {replay_guard_low_,replay_guard_high_,kv_.rotor_guard_low,kv_.rotor_guard_high})
+            if (g) HF_CUDA_CHECK(cudaMemsetAsync(g,0xa7,w5_trim::guard_each,stream_compute_));
+    }
     reset_state();
     initialized_ = true;
 
@@ -1669,6 +1829,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
             }
         }
     }
+    check_trim_canaries("startup_graphs");
 }
 
 void HyperFoldEngine::destroy_m1_graphs() {
@@ -1803,6 +1964,7 @@ void HyperFoldEngine::capture_batch_graph(int B, int is_sparse) {
 }
 
 void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
+    auto trim_scratch = trim_scope(TrimVerify);
     if (graph_ver_exec_[slot][M][is_sparse] != nullptr) return;
     const int saved_committed = state_.committed;
     const int saved_working   = state_.working;
@@ -1888,11 +2050,13 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
     HF_CUDA_CHECK(cudaGraphInstantiate(&graph_ver_exec_[slot][M][is_sparse], graph, nullptr, nullptr, 0));
     HF_CUDA_CHECK(cudaGraphDestroy(graph));
 
+    if (trim_.probe) std::fprintf(stderr,"[W5 VRAM capture] phase=verify_capture pp=%zu prefix=%zu m1=%zu mtp=%zu verify=%zu\n",trim_peaks_[TrimPP],trim_peaks_[TrimPrefix],trim_peaks_[TrimM1],trim_peaks_[TrimMtp],trim_peaks_[TrimVerify]);
     state_.committed = saved_committed;
     state_.working   = saved_working;
 }
 
 void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
+    auto trim_scratch = trim_scope(TrimM1);
     if (graph_m1_exec_[slot][is_sparse] != nullptr) return;
     const int saved_committed = state_.committed;
     state_.committed = slot;
@@ -1980,7 +2144,30 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
     HF_CUDA_CHECK(cudaGraphInstantiate(&graph_m1_exec_[slot][is_sparse], graph, nullptr, nullptr, 0));
     HF_CUDA_CHECK(cudaGraphDestroy(graph));
 
+    if (trim_.probe) std::fprintf(stderr,"[W5 VRAM capture] phase=m1_capture pp=%zu prefix=%zu m1=%zu mtp=%zu verify=%zu\n",trim_peaks_[TrimPP],trim_peaks_[TrimPrefix],trim_peaks_[TrimM1],trim_peaks_[TrimMtp],trim_peaks_[TrimVerify]);
     state_.committed = saved_committed;
+}
+
+// Optional correctness receipt only; diagnostic synchronization is never used for timing.
+void HyperFoldEngine::check_trim_canaries(const char* phase,int n,int total) const {
+    if (trim_failed_) throw std::runtime_error("W5 trim correctness guard previously failed");
+    if (!trim_.probe) return;
+    std::array<uint8_t,w5_trim::guard_each> copy{};
+    unsigned checked=0;
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+    for (const uint8_t* g : {replay_guard_low_,replay_guard_high_,kv_.rotor_guard_low,kv_.rotor_guard_high}) {
+        if (!g) continue;
+        HF_CUDA_CHECK(cudaMemcpy(copy.data(),g,copy.size(),cudaMemcpyDeviceToHost));
+        if (!std::all_of(copy.begin(),copy.end(),[](uint8_t b) {return b==0xa7;})) {
+            trim_failed_=true;
+            std::fprintf(stderr,"[W5 VRAM canary] FAIL phase=%s guard=%u\n",phase,checked);
+            throw std::runtime_error("W5 device scratch/rotor boundary changed");
+        }
+        ++checked;
+    }
+    std::fprintf(stderr,"[W5 VRAM canary] PASS phase=%s checked=%u n=%d total=%d body_pos=%d mtp_pos=%d pp=%zu prefix=%zu m1=%zu mtp=%zu verify=%zu capacity=%zu\n",
+                 phase,checked,n,total,kv_.seq_len,mtp_kv_.seq_len,
+                 trim_peaks_[TrimPP],trim_peaks_[TrimPrefix],trim_peaks_[TrimM1],trim_peaks_[TrimMtp],trim_peaks_[TrimVerify],work_scratch_bytes_);
 }
 
 void HyperFoldEngine::release() {
@@ -2013,6 +2200,9 @@ void HyperFoldEngine::release() {
     gdn_ckpt_io_buf_.clear();
     host_dma_.release();
     arena_.release();
+    replay_guard_low_=replay_guard_high_=nullptr;
+    trim_work_ownership_={};
+    kv_.rotor_guard_low=kv_.rotor_guard_high=nullptr;
     d_photon_gdn_anchor_f16_ = nullptr;
     has_photon_gdn_anchor_   = false;
     initialized_ = false;
@@ -2307,6 +2497,7 @@ void HyperFoldEngine::reset_state(bool preserve_prefix_vram) {
 void HyperFoldEngine::set_visual_embedding_override(int64_t image_pad_id,
                                                     int64_t video_pad_id,
                                                     std::vector<float> rows) {
+    if (trim_.any()) throw std::invalid_argument("W5 trim does not run visual overrides");
     clear_tail_cursor();
     host_dma_.set_visual_embedding_override(image_pad_id, video_pad_id, std::move(rows));
 }
@@ -2316,6 +2507,7 @@ void HyperFoldEngine::clear_visual_embedding_override() {
 }
 
 void HyperFoldEngine::set_mrope_positions(const std::vector<int32_t>& pos3) {
+    if (trim_.any()) throw std::invalid_argument("W5 trim does not run MROPE overrides");
     if (pos3.empty() || pos3.size() % 3 != 0)
         throw std::runtime_error("set_mrope_positions: expected [M][3] positions");
     const size_t n = pos3.size();
@@ -2411,7 +2603,8 @@ const float* HyperFoldEngine::forward_tokens(
     const ForwardDebugHooks* hooks,
     const QsaPhotonCoarseHooks* qsa_probe_hooks
 ) {
-    ScopedScratchRange scratch_range(scratch_bytes_ == kCompactScratchBytes ? d_work_scratch_ : nullptr, work_scratch_bytes_);
+    if (trim_failed_) throw std::runtime_error("W5 trim correctness guard previously failed");
+    ScopedScratchRange scratch_range(scratch_bytes_ == kCompactScratchBytes ? d_work_scratch_ : nullptr, work_scratch_bytes_, trim_.probe?&trim_peaks_[TrimPP]:nullptr,trim_owner());
     if (!initialized_ || M <= 0) return nullptr;
     prefix_ring_.invalidate_vram_tracking(kv_.seq_len);
     if (kv_.seq_len + M > total_context_capacity()) {
@@ -2421,7 +2614,7 @@ const float* HyperFoldEngine::forward_tokens(
     }
     last_fwd_computed_argmax_ = false;
     if (M == 1) last_step_had_overhead_ = false;
-    if (weights_.mtp.loaded && mtp_prev_valid_ && mtp_kv_.seq_len >= mtp_kv_.max_tokens) {
+    if (weights_.mtp.loaded && mtp_prev_valid_ && mtp_kv_.seq_len >= mtp_kv_.token_limit()) {
         mtp_kv_.reset();
         mtp_origin_ = kv_.seq_len - 1;
     }
@@ -2429,7 +2622,7 @@ const float* HyperFoldEngine::forward_tokens(
     // ULTRA-FAST M=1 STATIC CUDA GRAPH PATH (1 x 5KB H2D DMA + 1 x cudaGraphLaunch = ZERO launch gaps!)
     // Note: when Tier-2 Cold KV is active past VRAM cap, fall back to eager M=1 so score_stride adapts cleanly!
     static const bool diag_no_graph = (std::getenv("HF_DIAG_PRINT_TOPK") != nullptr);
-    const int graph_ctx_limit = (tier2_kv_.enabled && tier2_kv_.has_vram_idx) ? total_context_capacity() : kv_.max_tokens;
+    const int graph_ctx_limit = (tier2_kv_.enabled && tier2_kv_.has_vram_idx) ? total_context_capacity() : kv_.token_limit();
     if (!diag_no_graph && M == 1 && compute_logits && hooks == nullptr && use_m1_cuda_graph_ &&
         host_dma_.has_disjoint_heads() && kv_.seq_len + 1 <= graph_ctx_limit) {
         const int pkt_idx = m1_pkt_cursor_;
@@ -2453,13 +2646,17 @@ const float* HyperFoldEngine::forward_tokens(
         HF_CUDA_CHECK(cudaEventRecord(ev_m1_dma_[pkt_idx], stream_compute_));
         // Keep MTP QSA KV synchronized when M=1 graphed fallback runs
         if (weights_.mtp.loaded && mtp_prev_valid_ && kv_.seq_len > 0 && mtp_origin_ + mtp_kv_.seq_len == kv_.seq_len - 1 &&
-            mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+            mtp_kv_.seq_len < mtp_kv_.token_limit()) {
             launch_mtp_prefill_chunk(
                 d_prev_streams_, tokens, 1, mtp_kv_.seq_len,
                 weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
             mtp_kv_.seq_len += 1;
         }
         HF_CUDA_CHECK(cudaGraphLaunch(graph_m1_exec_[slot][is_sparse], stream_compute_));
+        if (trim_.probe && !(trim_m1_seen_ & (1u<<is_sparse))) {
+            check_trim_canaries("m1_graph_executed",1,is_sparse);
+            trim_m1_seen_|=1u<<is_sparse;
+        }
 
         kv_.seq_len += 1;
         mtp_prev_valid_ = weights_.mtp.loaded;
@@ -2622,7 +2819,33 @@ const float* HyperFoldEngine::forward_tokens(
             prof_end(t_hc_ms);
 
             prof_begin();
-            launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_);
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX1100) && !defined(NEFON_MCG)
+            static const bool shared_prefill_aux =
+                mac_prefill_aux::enabled(std::getenv("NEFON_MAC_PREFILL_SHARED_AUX"));
+            // Prefix restore/capture enqueues on stream_compute_. The producer
+            // is before fork, and join is before reduce and ring capture.
+            if (shared_prefill_aux && mac_prefill_aux::engine_supported(
+                    true, chunk, cfg_.max_prefill_chunk, max_batch_slots_,
+                    kv_.kvarn_mode == kvarn::KVarNMode::K4V2,
+                    hooks || qsa_probe_hooks || dflash2_.loaded() || photon_.loaded ||
+                        tier2_kv_.enabled || host_dma_.has_visual_embedding_override())) {
+                const bool used = launch_mac_prefill_shared_aux(
+                    d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, work_scratch_bytes_, chunk,
+                    stream_compute_, stream_aux_, ev_fork_, ev_join_);
+                if (used) {
+                    w4_feature_receipt::add(w4_feature_receipt::SharedAuxLayers);
+                    static std::atomic_uint reported{0};
+                    const unsigned bit = chunk == 2048 ? 1u : 2u;
+                    if ((reported.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+                        std::fprintf(stderr,
+                            "[MAC shared prefill aux] active M=%d ctx=%d ring=%d work=%zu gate=%d down=%d\n",
+                            chunk, total_context_capacity(), int(prefix_ring_.enabled()),
+                            work_scratch_bytes_, lw.moe.gate_bits, lw.moe.down_bits);
+                    }
+                }
+            } else
+#endif
+                launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, chunk, stream_compute_);
             prof_end(t_moe_ms);
             pend_y = d_sublayer_y_;
             pend_post = cur_post;
@@ -2670,18 +2893,22 @@ const float* HyperFoldEngine::forward_tokens(
         // Prefill MTP QSA KV cache BEFORE overwriting d_prev_streams_ with R[past_len + chunk - 1]
         if (weights_.mtp.loaded) {
             // Feed (R[past_len-1], tokens[offset]) if continuing from a prior chunk/step
-            if (mtp_prev_valid_ && past_len > 0 && mtp_origin_ + mtp_kv_.seq_len == past_len - 1 && mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+            if (mtp_prev_valid_ && past_len > 0 && mtp_origin_ + mtp_kv_.seq_len == past_len - 1 && mtp_kv_.seq_len < mtp_kv_.token_limit()) {
                 launch_mtp_prefill_chunk(
                     d_prev_streams_, tokens + offset, 1, mtp_kv_.seq_len,
                     weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
                 mtp_kv_.seq_len += 1;
             }
             // Feed (d_streams_[0..chunk-2], tokens[offset+1..offset+chunk-1]) for this chunk
-            if (chunk > 1 && mtp_origin_ + mtp_kv_.seq_len == past_len && mtp_kv_.seq_len < mtp_kv_.max_tokens) {
-                const int feed_n = std::min(chunk - 1, mtp_kv_.max_tokens - mtp_kv_.seq_len);
+            if (chunk > 1 && mtp_origin_ + mtp_kv_.seq_len == past_len && mtp_kv_.seq_len < mtp_kv_.token_limit()) {
+                const int feed_n = std::min(chunk - 1, mtp_kv_.token_limit() - mtp_kv_.seq_len);
+                static const bool seed_opt = w4_mtp_option("NEFON_MTP_QSA_SEED_ONLY");
+                const bool seed = seed_opt && !hooks && !tier2_kv_.enabled && !photon_.loaded &&
+                                  !has_dflash2() && !has_dfly2() && w4_mtp_mac_k4v2(weights_, kv_);
                 launch_mtp_prefill_chunk(
                     d_streams_, tokens + offset + 1, feed_n, mtp_kv_.seq_len,
-                    weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
+                    weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_,
+                    seed ? MtpCacheWork::PromptSeed : MtpCacheWork::Full);
                 mtp_kv_.seq_len += feed_n;
             }
         }
@@ -2724,6 +2951,13 @@ const float* HyperFoldEngine::forward_tokens(
         state_.ple_last_ids[0] = hist[chunk];
         state_.ple_last_ids[1] = hist[chunk + 1];
         append_recent_tokens(tokens + offset, chunk);
+        if (trim_.probe && chunk==2048) {
+            const bool sparse=past_len+chunk-1>=ModelConfig::QSA_SPARSE_THRESHOLD;
+            if (!(trim_pp_seen_ & (1u<<sparse))) {
+                check_trim_canaries("pp2048_executed",chunk,past_len);
+                trim_pp_seen_|=1u<<sparse;
+            }
+        }
         offset += chunk;
     }
 
@@ -3390,6 +3624,9 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     bool use_prefix_cache,
     int pinned_prefix
 ) {
+    if (trim_failed_) throw std::runtime_error("W5 trim correctness guard previously failed");
+    auto trim_scratch = trim_scope(TrimPrefix);
+    last_mtp_prefix_restored_=0;
     if (!initialized_ || M <= 0) return 0;
 
     // Multimodal visual override: mix per-block visual embedding hashes into the PrefixRing
@@ -3481,6 +3718,8 @@ int HyperFoldEngine::prefill_with_prefix_cache(
             }
             if (restored > 0) {
                 const bool has_mtp = weights_.mtp.loaded && mtp_kv_.seq_len == restored - 1;
+                last_mtp_prefix_restored_=has_mtp ? mtp_kv_.seq_len : 0;
+                if (trim_.probe && trim_.tape) check_trim_canaries("prefix_dma_before_suffix",restored,last_mtp_prefix_restored_);
                 mtp_origin_ = has_mtp ? 0 : restored;
                 mtp_prev_valid_ = has_mtp;
                 cur_hash = hit_hash;
@@ -3751,6 +3990,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
             tail_cursor_tokens_.assign(tokens + base,tokens + M);
         }
     }
+    check_trim_canaries(restored>0?"prefix_hit":"prefix_cold",restored,M);
     return restored;
 }
 
@@ -3769,6 +4009,7 @@ void HyperFoldEngine::refresh_compressed_spans_exact(
     int num_spans,
     int halo_tokens
 ) {
+    if (trim_.any()) throw std::invalid_argument("PHOTON span refresh is outside W5 trim");
     if (num_spans <= 0 || full_tokens == nullptr || span_starts_64 == nullptr) return;
     constexpr int SPAN_LEN = 64;
     const Tier2ColdKvPool* t2 = tier2_kv_.enabled ? &tier2_kv_ : nullptr;
@@ -5289,6 +5530,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
 }
 
 void HyperFoldEngine::compact_kv_mode_b(int num_exact_tokens) {
+    if (trim_.any()) throw std::invalid_argument("PHOTON Mode B is outside W5 trim");
     clear_tail_cursor();
     prefix_ring_.invalidate_vram_tracking();
     if (!initialized_ || num_exact_tokens <= 0) return;
@@ -5306,6 +5548,7 @@ void HyperFoldEngine::run_photon_trace_pair(
     uint16_t* h_out_exact_gdn_s_f16,
     uint16_t* h_out_coarse_gdn_s_f16
 ) {
+    if (trim_.any()) throw std::invalid_argument("PHOTON trace is outside W5 trim");
     ScopedScratchRange scratch_range(scratch_bytes_ == kCompactScratchBytes ? d_work_scratch_ : nullptr, work_scratch_bytes_);
     if (!initialized_ || N_pre <= 0 || (N_pre & 7) != 0 || N_pre > 8192) {
         throw std::runtime_error("run_photon_trace_pair requires 0 < N_pre <= 8192 multiple of 8");
@@ -5501,6 +5744,7 @@ void HyperFoldEngine::run_photon_trace_pair(
 }
 
 const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, int M, int branch_b_idx) {
+    auto trim_scratch = trim_scope(TrimVerify);
     if (!initialized_ || M <= 0 || M > DualSlotRecurrentState::MAX_VERIFY_TOK) {
         throw std::runtime_error("forward_verify_speculative requires 1 <= M <= MAX_VERIFY_TOK");
     }
@@ -5521,7 +5765,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
     static int diag_prof_ver_cnt = 0;
     const bool do_prof_ver = diag_prof_dec && (diag_prof_ver_cnt == 2 || (diag_prof_ver_cnt == 3 && past_len >= 4096));
     if (diag_prof_dec && !do_prof_ver && diag_prof_ver_cnt < 2) ++diag_prof_ver_cnt;
-    const int ver_graph_limit = (tier2_kv_.enabled && tier2_kv_.has_vram_idx) ? total_context_capacity() : kv_.max_tokens;
+    const int ver_graph_limit = (tier2_kv_.enabled && tier2_kv_.has_vram_idx) ? total_context_capacity() : kv_.token_limit();
     const int branch_b = branch_b_idx & 0xFF;
     const int fork_d   = (branch_b_idx >> 8) & 0xFF;
     auto tok_at_b = [&](int ld) -> int64_t {
@@ -5558,6 +5802,10 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         HF_CUDA_CHECK(cudaMemcpyAsync(
             d_ver_pkt_, h_ver_pkt_, sizeof(VerifyInputPacket), cudaMemcpyHostToDevice, stream_compute_));
         HF_CUDA_CHECK(cudaGraphLaunch(graph_ver_exec_[slot][M][is_sparse], stream_compute_));
+        if (trim_.probe && !(trim_verify_seen_&1u)) {
+            check_trim_canaries("verify_graph_executed",M,past_len);
+            trim_verify_seen_|=1u;
+        }
         return d_logits_;
     }
 
@@ -5678,10 +5926,16 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         cudaEventDestroy(ev0); cudaEventDestroy(ev1);
         ++diag_prof_ver_cnt;
     }
+    if (trim_.probe && !(trim_verify_seen_&2u)) {
+        check_trim_canaries("verify_eager_executed",M,past_len);
+        trim_verify_seen_|=2u;
+    }
     return d_logits_;
 }
 
 void HyperFoldEngine::commit_speculative(const int64_t* verify_tokens, int num_accepted, int total_verify) {
+    if (trim_.any() && (total_verify<1 || total_verify>DualSlotRecurrentState::MAX_VERIFY_TOK))
+        throw std::invalid_argument("W5 verify width outside the unchanged replay tape");
     if (num_accepted <= 0 || num_accepted > total_verify) {
         throw std::runtime_error("commit_speculative: invalid num_accepted");
     }
@@ -5705,6 +5959,7 @@ void HyperFoldEngine::commit_speculative(const int64_t* verify_tokens, int num_a
     if (dflash2_.loaded()) {
         dflash2_.ingest_taps(past_before, num_accepted, stream_compute_);
     }
+    if (trim_.probe && num_accepted<total_verify) check_trim_canaries("partial_commit",num_accepted,total_verify);
     append_recent_tokens(verify_tokens, num_accepted);
     if (num_accepted == 1) {
         state_.ple_last_ids[0] = state_.ple_last_ids[1];
@@ -5741,6 +5996,7 @@ void HyperFoldEngine::apply_foreign_logit_penalty(float* logits, int M) {
 }
 
 void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse, int sl_mode) {
+    auto trim_scratch = trim_scope(TrimMtp);
     if (draft_k < 1 || draft_k > 5 || sl_mode < 0 || sl_mode > 2) return;
     if (graph_mtp_exec_[draft_k][is_sparse][sl_mode] != nullptr) return;
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
@@ -5754,6 +6010,11 @@ void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse, int sl_mode)
     draft_greedy.temperature = 0.0f;
     const bool sl_on = (sl_mode != 0);
     const int sl_grid = (sl_mode == 2) ? 1536 : 768;
+    static const bool top1_opt = w4_mtp_option("NEFON_MAC_DRAFT_TOP1_EXACT");
+    const bool top1 = top1_opt && sl_on && draft_k <= 3 && mtp_margin_threshold_ == 0.f &&
+                      !tier2_kv_.enabled && !photon_.loaded && !has_dflash2() && !has_dfly2() &&
+                      w4_mtp_mac_k4v2(weights_, kv_);
+    uint8_t top1_steps=0;
 
     for (int k = 0; k < draft_k; ++k) {
         const int64_t* tok_ptr = (k == 0) ? &d_mtp_pkt_->pending_token : (d_spec_draft_ + (k - 1));
@@ -5765,11 +6026,22 @@ void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse, int sl_mode)
             sl_on ? d_mtp_shortlist_blocks_ : nullptr,
             sl_on ? &d_mtp_pkt_->num_sl_blocks : nullptr,
             sl_on ? sl_grid : 0);
+        // The new packed path protects the canonical k0 tail against provisional writes.
+        // Leave the existing INT8 verifier/drafter behavior intact.
+        if (k==0 && draft_k>1 && mtp_kv_.kvarn_mode!=kvarn::KVarNMode::OFF)
+            HF_CUDA_CHECK(cudaMemcpyAsync(mtp_kv_.idx_raw_saved,mtp_kv_.idx_raw,4*mtp_link::idx_row_bytes,
+                                          cudaMemcpyDeviceToDevice,stream_compute_));
         apply_foreign_logit_penalty(d_mtp_logits_, 1);
         if (sl_on) {
-            launch_mtp_argmax_blocks128_margin(
-                d_mtp_logits_, d_mtp_shortlist_blocks_, 0,
-                d_spec_draft_ + k, nullptr, stream_compute_, &d_mtp_pkt_->num_sl_blocks);
+            if (try_launch_mac_draft_top1(d_mtp_logits_, d_mtp_shortlist_blocks_, &d_mtp_pkt_->num_sl_blocks,
+                                          sl_grid, d_spec_draft_ + k, nullptr, d_work_scratch_, top1, stream_compute_)) {
+                ++top1_steps;
+                [[maybe_unused]] static const int announced = std::fprintf(stderr, "[W4 MTP opt] exact draft Top-1 in native graph\n");
+            } else {
+                launch_mtp_argmax_blocks128_margin(
+                    d_mtp_logits_, d_mtp_shortlist_blocks_, 0,
+                    d_spec_draft_ + k, nullptr, stream_compute_, &d_mtp_pkt_->num_sl_blocks);
+            }
         } else {
             launch_sample_single_248k(d_mtp_logits_, draft_greedy, static_cast<uint64_t>(k),
                                       d_work_scratch_, d_spec_draft_ + k, stream_compute_);
@@ -5780,7 +6052,9 @@ void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse, int sl_mode)
 
     HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
     HF_CUDA_CHECK(cudaGraphInstantiate(&graph_mtp_exec_[draft_k][is_sparse][sl_mode], graph, nullptr, nullptr, 0));
+    graph_mtp_top1_steps_[draft_k][is_sparse][sl_mode]=top1_steps;
     HF_CUDA_CHECK(cudaGraphDestroy(graph));
+    if (trim_.probe) std::fprintf(stderr,"[W5 VRAM capture] phase=mtp_capture pp=%zu prefix=%zu m1=%zu mtp=%zu verify=%zu\n",trim_peaks_[TrimPP],trim_peaks_[TrimPrefix],trim_peaks_[TrimM1],trim_peaks_[TrimMtp],trim_peaks_[TrimVerify]);
     last_step_had_overhead_ = true;
 }
 
@@ -5790,13 +6064,14 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     const SamplingParams& params,
     uint64_t step_counter
 ) {
+    auto trim_scratch = trim_scope(TrimMtp);
     if (!weights_.mtp.loaded) {
         throw std::runtime_error("decode_step_speculative_mtp requires cfg.load_mtp = true");
     }
     draft_k = std::max(1, std::min(draft_k, DualSlotRecurrentState::MAX_VERIFY_TOK - 1));
-    if (mtp_kv_.max_tokens < 1) throw std::runtime_error("MTP KV cache has no capacity");
-    draft_k = std::min(draft_k, mtp_kv_.max_tokens);
-    if (mtp_kv_.seq_len + draft_k > mtp_kv_.max_tokens) {
+    if (mtp_kv_.token_limit() < 1) throw std::runtime_error("MTP KV cache has no capacity");
+    draft_k = std::min(draft_k, mtp_kv_.token_limit());
+    if (mtp_kv_.seq_len + draft_k > mtp_kv_.token_limit()) {
         mtp_kv_.reset();
         mtp_origin_ = kv_.seq_len - 1;
     }
@@ -5878,7 +6153,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     const int sl_idx = !use_sl_now ? 0 : ((num_sl_blocks <= 768) ? 1 : 2);
     const bool use_mtp_graph = use_m1_cuda_graph_ && (mtp_margin_threshold_ == 0.0f) &&
                                (draft_k >= 1 && draft_k <= 5) &&
-                               (mtp_base_pos + draft_k <= mtp_kv_.max_tokens);
+                               (mtp_base_pos + draft_k <= mtp_kv_.token_limit());
     if (use_mtp_graph) {
         const int is_sparse = ((mtp_base_pos + draft_k - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
         if (graph_mtp_exec_[draft_k][is_sparse][sl_idx] == nullptr) {
@@ -5895,6 +6170,12 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
             cudaMemcpyDeviceToHost, stream_compute_));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
         actual_draft_k = draft_k;
+        const unsigned witness_bit=1u<<(5*is_sparse+draft_k-1);
+        if (trim_.probe && trim_.tape && !(trim_mtp_graph_seen_&witness_bit)) {
+            check_trim_canaries("native_mtp_graph_executed",draft_k,mtp_base_pos);
+            trim_mtp_graph_seen_|=witness_bit;
+        }
+        w4_feature_receipt::add(w4_feature_receipt::DraftTop1Steps,graph_mtp_top1_steps_[draft_k][is_sparse][sl_idx]);
     } else {
     for (int k = 0; k < draft_k; ++k) {
         launch_mtp_single_step(
@@ -5903,6 +6184,9 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
             next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_,
             (num_sl_blocks > 0) ? d_mtp_shortlist_blocks_ : nullptr,
             nullptr, num_sl_blocks);
+        if (k==0 && draft_k>1 && mtp_kv_.kvarn_mode!=kvarn::KVarNMode::OFF)
+            HF_CUDA_CHECK(cudaMemcpyAsync(mtp_kv_.idx_raw_saved,mtp_kv_.idx_raw,4*mtp_link::idx_row_bytes,
+                                          cudaMemcpyDeviceToDevice,stream_compute_));
         apply_foreign_logit_penalty(d_mtp_logits_, 1);
         float margin = 1e9f;
         if (num_sl_blocks > 0) {
@@ -5946,6 +6230,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
         d_spec_acc_, d_spec_emitted_, stream_compute_);
 
     SpeculativeAcceptResult res{};
+    res.actual_native_mtp_k = actual_draft_k;
     HF_CUDA_CHECK(cudaMemcpyAsync(&res.num_accepted_drafts, d_spec_acc_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_compute_));
     HF_CUDA_CHECK(cudaMemcpyAsync(res.emitted_tokens, d_spec_emitted_, static_cast<size_t>(M) * sizeof(int64_t),
                                   cudaMemcpyDeviceToHost, stream_compute_));
@@ -5957,17 +6242,46 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     commit_speculative(verify_tokens, res.num_emitted, M);
     // Refresh MTP KV slots [mtp_base_pos + 1 .. mtp_base_pos + num_emitted - 1] with exact
     // target backbone streams (slot mtp_base_pos already used exact d_prev_streams_ on k=0).
-    if (res.num_emitted >= 2 && mtp_base_pos + 1 < mtp_kv_.max_tokens) {
-        const int refresh_n = std::min(res.num_emitted - 1, mtp_kv_.max_tokens - (mtp_base_pos + 1));
+    const bool restore_packed_raw=actual_draft_k>1 && mtp_kv_.kvarn_mode!=kvarn::KVarNMode::OFF;
+    static const bool boundary_receipt=w4_mtp_option("NEFON_W4_MTP_BOUNDARY_RECEIPT");
+    const int close_pos=((mtp_base_pos>>7)+1)*128;
+    const bool edge=boundary_receipt && restore_packed_raw && close_pos>128 && mtp_base_pos+actual_draft_k>=close_pos;
+    uint8_t before_raw[4*mtp_link::idx_row_bytes], saved_raw[4*mtp_link::idx_row_bytes], restored_raw[4*mtp_link::idx_row_bytes];
+    if (edge) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(before_raw,mtp_kv_.idx_raw,sizeof(before_raw),cudaMemcpyDeviceToHost,stream_compute_));
+        HF_CUDA_CHECK(cudaMemcpyAsync(saved_raw,mtp_kv_.idx_raw_saved,sizeof(saved_raw),cudaMemcpyDeviceToHost,stream_compute_));
+    }
+    if (restore_packed_raw)
+        HF_CUDA_CHECK(cudaMemcpyAsync(mtp_kv_.idx_raw,mtp_kv_.idx_raw_saved,4*mtp_link::idx_row_bytes,
+                                      cudaMemcpyDeviceToDevice,stream_compute_));
+    if (edge) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(restored_raw,mtp_kv_.idx_raw,sizeof(restored_raw),cudaMemcpyDeviceToHost,stream_compute_));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+        if (std::memcmp(saved_raw,restored_raw,sizeof(saved_raw))!=0)
+            throw std::runtime_error("packed MTP canonical raw index restoration differed");
+        const size_t live=((mtp_base_pos+1)&3)*mtp_link::idx_row_bytes;
+        std::fprintf(stderr,"[MTP boundary] origin=%d base=%d end=%d k=%d accepted=%d kept_len=%d graph=%d raw_restored=1 live_idx_changed=%d\n",
+                     mtp_origin_,mtp_base_pos,close_pos,actual_draft_k,res.num_accepted_drafts,mtp_base_pos+res.num_emitted,
+                     int(use_mtp_graph),int(std::memcmp(before_raw,saved_raw,live)!=0));
+    }
+    if (res.num_emitted >= 2 && mtp_base_pos + 1 < mtp_kv_.token_limit()) {
+        const int refresh_n = std::min(res.num_emitted - 1, mtp_kv_.token_limit() - (mtp_base_pos + 1));
+        static const bool refresh_opt = w4_mtp_option("NEFON_MAC_MTP_ACCEPTED_SEED_ONLY");
+        const bool refresh = refresh_opt && actual_draft_k >= 1 && actual_draft_k <= 3 &&
+                             !tier2_kv_.enabled && !photon_.loaded && !has_dflash2() && !has_dfly2() &&
+                             w4_mtp_mac_k4v2(weights_, kv_);
         launch_mtp_prefill_chunk(
             d_verify_streams_, verify_tokens + 1, refresh_n, mtp_base_pos + 1,
-            weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
+            weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_,
+            refresh ? MtpCacheWork::AcceptedRefresh : MtpCacheWork::Full);
     }
-    mtp_kv_.seq_len = std::min(mtp_kv_.max_tokens, mtp_base_pos + res.num_emitted);
+    mtp_kv_.seq_len = std::min(mtp_kv_.token_limit(), mtp_base_pos + res.num_emitted);
     if (mtp_origin_ + mtp_kv_.seq_len != kv_.seq_len - 1) {
         mtp_kv_.reset();
         mtp_origin_ = kv_.seq_len - 1;
     }
+    if (trim_.probe && res.num_accepted_drafts<actual_draft_k)
+        check_trim_canaries(edge?"mtp_boundary_repaired":"mtp_partial_repaired",res.num_accepted_drafts,actual_draft_k);
     return res;
 }
 
@@ -6438,6 +6752,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
     const SamplingParams& params,
     uint64_t step_counter
 ) {
+    auto trim_scratch = trim_scope(TrimMtp);
     const int avail_toks = total_context_capacity() - kv_.seq_len;
     if (avail_toks <= 1) {
         throw std::runtime_error("QSA KV cache capacity reached during external speculative decode");
@@ -6451,7 +6766,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
 
     const int mtp_base_pos = weights_.mtp.loaded ? mtp_kv_.seq_len : 0;
     if (weights_.mtp.loaded && mtp_prev_valid_ && kv_.seq_len > 0 && mtp_origin_ + mtp_kv_.seq_len == kv_.seq_len - 1 &&
-        mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+        mtp_kv_.seq_len < mtp_kv_.token_limit()) {
         launch_mtp_prefill_chunk(
             d_prev_streams_, &pending_token, 1, mtp_kv_.seq_len,
             weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
@@ -6472,6 +6787,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
         d_spec_acc_, d_spec_emitted_, stream_compute_);
 
     SpeculativeAcceptResult res{};
+    res.actual_lookup_k = draft_k;
     HF_CUDA_CHECK(cudaMemcpyAsync(&res.num_accepted_drafts, d_spec_acc_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_compute_));
     HF_CUDA_CHECK(cudaMemcpyAsync(res.emitted_tokens, d_spec_emitted_, static_cast<size_t>(M) * sizeof(int64_t),
                                   cudaMemcpyDeviceToHost, stream_compute_));
@@ -6480,12 +6796,12 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
 
     commit_speculative(verify_tokens, res.num_emitted, M);
 
-    if (weights_.mtp.loaded && mtp_prev_valid_ && mtp_kv_.seq_len == mtp_base_pos + 1 && res.num_emitted >= 2 && mtp_base_pos + 1 < mtp_kv_.max_tokens) {
-        const int refresh_n = std::min(res.num_emitted - 1, mtp_kv_.max_tokens - (mtp_base_pos + 1));
+    if (weights_.mtp.loaded && mtp_prev_valid_ && mtp_kv_.seq_len == mtp_base_pos + 1 && res.num_emitted >= 2 && mtp_base_pos + 1 < mtp_kv_.token_limit()) {
+        const int refresh_n = std::min(res.num_emitted - 1, mtp_kv_.token_limit() - (mtp_base_pos + 1));
         launch_mtp_prefill_chunk(
             d_verify_streams_, verify_tokens + 1, refresh_n, mtp_base_pos + 1,
             weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
-        mtp_kv_.seq_len = std::min(mtp_kv_.max_tokens, mtp_base_pos + res.num_emitted);
+        mtp_kv_.seq_len = std::min(mtp_kv_.token_limit(), mtp_base_pos + res.num_emitted);
     } else if (weights_.mtp.loaded && mtp_origin_ + mtp_kv_.seq_len != kv_.seq_len - 1) {
         // A missing boundary pair (or a full cache) cannot be treated as valid KV.
         mtp_kv_.reset();
@@ -6499,6 +6815,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
 }
 
 int64_t HyperFoldEngine::sample_token_gpu(const SamplingParams& params, uint64_t step_counter) {
+    auto trim_scratch = trim_scope(TrimM1);
     if (params.temperature <= 1e-5f) return sample_argmax_gpu();
     launch_sample_single_248k(d_logits_, params, step_counter, d_work_scratch_, d_argmax_out_, stream_compute_);
     int64_t id = 0;
@@ -6508,6 +6825,7 @@ int64_t HyperFoldEngine::sample_token_gpu(const SamplingParams& params, uint64_t
 }
 
 int64_t HyperFoldEngine::sample_argmax_gpu() {
+    auto trim_scratch = trim_scope(TrimM1);
     if (!last_fwd_computed_argmax_) {
         launch_fast_argmax_vocab(d_logits_, d_work_scratch_, d_argmax_out_, ModelConfig::VOCAB_SIZE, stream_compute_);
         HF_CUDA_CHECK(cudaPeekAtLastError());
