@@ -34,7 +34,8 @@ with tempfile.TemporaryDirectory() as tmp:
     profile = check(mia=True, expected=['build-mia/nefon-serve', 'codebook=MCG',
         'opt_mask=0000', 'trim_mask=000', 'gaad=off', '--port 8080',
         '--model-id qwen4-35b-a3b-exl3-24gb', '--kv-cache kvarn-k4v4',
-        '--mtp-kv-cache kvarn-k4v4', '--mtp-kv-cap 131072'])
+        '--mtp-kv-cache kvarn-k4v4', '--mtp-kv-cap 262144',
+        '--max-context 262144', '--vram-kv-cap 262144'])
     assert 'NEFON_GAAD_LITE=1' not in profile
     assert 'MACaQ-R' not in profile
     custom = {'mia.path':'/models/Mia with spaces', 'mia.capacity_tokens':65536,

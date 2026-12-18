@@ -14,10 +14,10 @@ This is an annotated copy of the `config.json` beside the launcher. **Keep `#` c
 
 | Launcher | Model directory | Default caches and context | Default address |
 |---|---|---|---|
-| `./nefon-0428-mia` | `mia.path` | K4V4 / K4V4, 131,072 tokens | `127.0.0.1:8080` |
+| `./nefon-0428-mia` | `mia.path` | K4V4 / K4V4, 262,144 tokens | `127.0.0.1:8080` |
 | `./nefon-0428` | `model.path` | K4V2 / K4V2, 262,144 tokens | `127.0.0.1:8080` |
 
-The Mia launcher selects the MCG build and takes its model name and cache settings from `mia`. It runs the safe profile and shares `server.port` with MACaQ. It disables the MACaQ performance mask, VRAM trim and GaaD, and inherits other shared settings. The initial request is 131,072 tokens. Check the actual allocation at `/health` after startup. For older configs, add the `mia` group shown below.
+The Mia launcher selects the MCG build and takes its model name and cache settings from `mia`. It runs the safe profile and shares `server.port` with MACaQ. It disables the MACaQ performance mask, VRAM trim and GaaD, and inherits other shared settings. Both models request 262,144 tokens for each of the main and MTP caches. Check the actual allocation at `/health` after startup. For older configs, add the `mia` group shown below.
 
 Use `NEFON_CONFIG` to select another config file. Run one server at a time on the shared GPU. The default MACaQ trim profile is text-only and needs at least 23,578 MiB of free VRAM with GaaD enabled. Loading the BF16 n-gram table into RAM requires about 38 GiB in addition to other allocations.
 
@@ -35,7 +35,7 @@ Use `NEFON_CONFIG` to select another config file. Run one server at a time on th
     "id": "qwen4-35b-a3b-exl3-24gb",  # Name the Mia server presents to API clients.
     "main_type": "kvarn-k4v4",      # Main Mia KV format. Choose int8, kvarn-k4v2 or kvarn-k4v4.
     "mtp_type": "kvarn-k4v4",       # Mia MTP cache format. Accepts the same three formats plus auto.
-    "capacity_tokens": 131072       # Context limit and tokens per cache for Mia, minimum 256. Lower it if VRAM is tight.
+    "capacity_tokens": 262144       # Context limit and tokens per cache for Mia, minimum 256. Lower it if VRAM is tight.
   },
   "server": {                       # Set the listening address, concurrency and per-request output and reasoning limits.
     "host": "127.0.0.1",            # This launcher accepts only 127.0.0.1. Only local clients can connect directly.
@@ -146,7 +146,7 @@ When a reasoning budget applies and the output limit exceeds 256, the engine adj
 
 ### Cache sizing
 
-- **To reduce context to 131,072 tokens**, set both `kv_cache.capacity_tokens` and `kv_cache.max_context` to `131072`. If they differ, the smaller value applies to both the main model and MTP.
+- **Context length** — Mia uses `mia.capacity_tokens`. MACaQ uses the smaller of `kv_cache.capacity_tokens` and `kv_cache.max_context`.
 - **To reuse more of previous prompts**, adjust the total system RAM with `prefix_cache.ram_gib` and the split between KV data and recurrent state with `kv_percent`. The GPU context limit stays unchanged.
 - **In the test system’s startup log**, 8 GiB at 67 allocates about 5.33 GiB to KV and 2.67 GiB to state. The actual allocation holds 384 KV chunks of 2,048 tokens each and 44 recurrent checkpoints. Chunks can come from many requests, so their sum does not describe the context limit of one request.
 

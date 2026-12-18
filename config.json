@@ -9,7 +9,7 @@
     "id": "qwen4-35b-a3b-exl3-24gb",
     "main_type": "kvarn-k4v4",
     "mtp_type": "kvarn-k4v4",
-    "capacity_tokens": 131072
+    "capacity_tokens": 262144
   },
   "server": {
     "host": "127.0.0.1",
