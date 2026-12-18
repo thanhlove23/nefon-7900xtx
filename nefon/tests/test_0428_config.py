@@ -3,21 +3,23 @@ from pathlib import Path
 root=Path(__file__).resolve().parents[2]
 os.environ.pop("NEFON_CONFIG", None)
 count=0
-def check(changes=None, expected=(), opts=(), invalid=False):
+def check(changes=None, expected=(), opts=(), invalid=False, mia=False, legacy=False):
     global count
     c=json.loads((root/'config.json').read_text())
     for path,value in (changes or {}).items():
         group,key=path.split('.')
         c[group][key]=value
+    if legacy: del c['mia']
+    launcher = 'nefon-0428-mia' if mia else 'nefon-0428'
     (d/'config.json').write_text(json.dumps(c))
-    p=subprocess.run([d/'nefon-0428','--print-profile',*opts],capture_output=True,text=True)
+    p=subprocess.run([d/launcher,'--print-profile',*opts],capture_output=True,text=True)
     assert (p.returncode==64 if invalid else p.returncode==0), (changes,p.stderr)
     assert all(t in p.stdout for t in expected),(changes,expected,p.stdout)
     count+=1
     return p.stdout
 with tempfile.TemporaryDirectory() as tmp:
     d=Path(tmp)
-    for name in ('nefon-0428','launch_config.py'): shutil.copy(root/name,d)
+    for name in ('nefon-0428','nefon-0428-mia','launch_config.py'): shutil.copy(root/name,d)
     def signature(profile):
         return ([x for x in profile.splitlines() if x.startswith(('NEFON_', 'HF_'))],shlex.split(profile.splitlines()[-1])[1:])
     a=check()
@@ -27,6 +29,24 @@ with tempfile.TemporaryDirectory() as tmp:
     for k in ('--max-context','--vram-kv-cap','--mtp-kv-cap'):
         assert args[args.index(k)+1]=='262144'
 
+    assert signature(check(legacy=True)) == signature(a)
+    check(mia=True, legacy=True, invalid=True)
+    profile = check(mia=True, expected=['build-mia/nefon-serve', 'codebook=MCG',
+        'opt_mask=0000', 'trim_mask=000', 'gaad=off', '--port 18764',
+        '--model-id qwen4-35b-a3b-exl3-24gb', '--kv-cache kvarn-k4v4',
+        '--mtp-kv-cache kvarn-k4v4', '--mtp-kv-cap 131072'])
+    assert 'NEFON_GAAD_LITE=1' not in profile
+    assert 'MACaQ-R' not in profile
+    custom = {'mia.path':'/models/Mia with spaces', 'mia.capacity_tokens':65536,
+              'mia.main_type':'int8', 'mia.mtp_type':'int8', 'mia.id':'mia-test'}
+    out = check(custom, ['--max-context 65536', '--vram-kv-cap 65536', '--mtp-kv-cap 65536',
+                         '--kv-cache int8','--mtp-kv-cache int8','--model-id mia-test'], mia=True)
+    assert signature(out)[1][1] == custom['mia.path']
+    assert signature(check(custom)) == signature(a)
+    for opts in (['--port','8080'],['--preset','performance'],['--gaad','on'],['--opt-mask','1111']):
+        check(mia=True,opts=opts,invalid=True)
+    for changes in ({'mia.path':'relative'},{'mia.capacity_tokens':True},{'mia.main_type':'auto'}):
+        check(changes,mia=True,invalid=True)
     check(expected=['gaad=off','opt_mask=0000'],opts=['--preset','safe'])
     check(expected=['gaad=off','opt_mask=1111'],opts=['--gaad','off'])
     check(expected=['mtp=auto','18764'],opts=['--preset','experimental'])

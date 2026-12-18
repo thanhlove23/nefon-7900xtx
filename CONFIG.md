@@ -2,13 +2,24 @@
 
 **v0.4.28** · RX 7900 XTX · [한국어](CONFIG.ko.md) · [Runtime config.json](config.json)
 
-Run from the repository root with the MACaQ build. Set `model.path` to an absolute directory. Set `NEFON_CONFIG` to use a separate config file.
+Run Mia with `./nefon-0428-mia` and MACaQ with `./nefon-0428`. Both launchers use the same `config.json`.
 
 This is an annotated copy of the `config.json` beside the launcher. **Keep `#` comments out of the runtime file.** Use the numbers `1` and `0` for on and off. For sizes, budgets and mode selectors, follow the notes beside each value.
 
 1. Edit the values in the runtime file. Keep every key and avoid duplicate keys within a group.
-2. Run `./nefon-0428 --print-profile` to check the port, caches, masks and arguments. It does not use the GPU or start the server.
-3. If the server is running, stop it and restart with `./nefon-0428`. Command-line overrides apply to that launch only.
+2. Use the selected launcher with `--print-profile` to check the port, caches, masks and arguments. It does not use the GPU or start the server.
+3. If the server is running, stop it and restart with the selected launcher. Command-line overrides apply to that launch only.
+
+## Select a model
+
+| Launcher | Model directory | Default caches and context | Default address |
+|---|---|---|---|
+| `./nefon-0428-mia` | `mia.path` | K4V4 / K4V4, 131,072 tokens | `127.0.0.1:18764` |
+| `./nefon-0428` | `model.path` | K4V2 / K4V2, 262,144 tokens | `127.0.0.1:8080` |
+
+The Mia launcher selects the MCG build and takes its model name and cache settings from `mia`. It uses the safe profile on port 18764 only. It disables the MACaQ performance mask, VRAM trim and GaaD, and inherits other shared settings. The initial request is 131,072 tokens. Check the actual allocation at `/health` after startup. For older configs, add the `mia` group shown below.
+
+Use `NEFON_CONFIG` to select another config file. Run one server at a time on the shared GPU. The default MACaQ trim profile is text-only and needs at least 23,578 MiB of free VRAM with GaaD enabled. Loading the BF16 n-gram table into RAM requires about 38 GiB in addition to other allocations.
 
 ## Complete config.json
 
@@ -18,6 +29,13 @@ This is an annotated copy of the `config.json` beside the launcher. **Keep `#` c
   "model": {                        # Select the weights to load and the name clients see.
     "path": "/path/to/models/Qwen4-35B-A3B-MACaQ-R-EXL3",  # Absolute path to the model directory containing config.json, tiktoken.model and compatible weights.
     "id": "qwen4-35b-a3b-macaq-r-exl3"  # Model name for API requests. Renaming it leaves the loaded weights unchanged.
+  },
+  "mia": {                          # MCG settings used only by the Mia launcher.
+    "path": "/path/to/models/Qwen4-35B-A3B-EXL3-24GB",  # Absolute directory containing the Mia weights and tiktoken.model.
+    "id": "qwen4-35b-a3b-exl3-24gb",  # Name the Mia server presents to API clients.
+    "main_type": "kvarn-k4v4",      # Main Mia KV format. Choose int8, kvarn-k4v2 or kvarn-k4v4.
+    "mtp_type": "kvarn-k4v4",       # Mia MTP cache format. Accepts the same three formats plus auto.
+    "capacity_tokens": 131072       # Context limit and tokens per cache for Mia, minimum 256. Lower it if VRAM is tight.
   },
   "server": {                       # Set the listening address, concurrency and per-request output and reasoning limits.
     "host": "127.0.0.1",            # This launcher accepts only 127.0.0.1. Only local clients can connect directly.

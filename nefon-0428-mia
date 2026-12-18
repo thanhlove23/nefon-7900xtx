@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Use the MCG binary and the Mia settings in the shared config.
+set -euo pipefail
+root=$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")
+exec "$root/nefon-0428" --mia "$@"

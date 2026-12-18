@@ -22,15 +22,30 @@ EOF
 
 entry=$(realpath -e -- "${BASH_SOURCE[0]}") || die 'cannot resolve launcher path'
 root=$(dirname -- "$entry")
-app="$root/nefon/build/nefon-serve"
+build_dir="$root/nefon/build"
+variant=macaq
+if [[ ${1:-} == --mia ]]; then
+    shift
+    variant=mia
+    build_dir+=-mia
+fi
+app="$build_dir/nefon-serve"
 gaad=auto
 preset= port= action=start action_set=0
 trim_mask= mtp_override= opt_override= canaries=0
 while (($#)); do
     case $1 in
-        --help|-h) usage; exit 0 ;;
+        --help|-h)
+            if [[ $variant == mia ]]; then
+                echo 'nefon-0428-mia [--print-profile | --start | --version] [--port 18764]'
+                echo 'Mia MCG uses the mia section of config.json and the shared GPU lock.'
+            else
+                usage
+            fi
+            exit 0 ;;
         --version)
             (($# == 1 && action_set == 0)) || die '--version is a standalone action'
+            if [[ $variant == mia ]]; then echo 'nefon-0428-mia (v0.4.28, MCG)'; exit 0; fi
             printf 'nefon-0428 (v0.4.28, RX 7900 XTX)\n'; exit 0 ;;
         --print-profile|--start)
             ((action_set == 0)) || die 'choose one action'
@@ -56,7 +71,7 @@ while (($#)); do
 done
 config="${NEFON_CONFIG:-$root/config.json}"
 settings=$(python3 -I "$root/launch_config.py" "$config" "$preset" "$port" "$gaad" \
-    "$opt_override" "$trim_mask" "$mtp_override" "$canaries") || exit 64
+    "$opt_override" "$trim_mask" "$mtp_override" "$canaries" "$variant") || exit 64
 # One validated value per line. Never evaluate model paths as shell code.
 mapfile -t values <<< "$settings"
 preset=${values[0]} port=${values[1]} gaad=${values[2]} mask=${values[3]}
@@ -71,21 +86,22 @@ rocm=${ROCM_PATH:-/opt/rocm}
 runtime_dir="$root/nefon/build/runtime"
 lock=${NEFON_GPU_LOCK:-${XDG_RUNTIME_DIR:-$runtime_dir}/nefon-7900xtx.lock}
 if [[ $action != start ]]; then
+    if [[ $variant == mia ]]; then echo 'launcher=nefon-0428-mia codebook=MCG'; fi
     printf 'config=%s\n' "$config"
     printf 'version=0.4.28 gaad=%s\n' "$gaad"
     printf 'nefon-0428 v0.4.28: preset=%s mtp=%s trim_mask=%s opt_mask=%s device_canaries=%s\n' "$preset" "$mtp" "$trim_mask" "$mask" "$canaries"
     printf 'context_tokens=%s kv_capacity_tokens=%s\n' "$tokens" "$tokens"
     printf 'listen=127.0.0.1:%s gpu_lease=%s runtime_tmp=%s\n' "$port" "$lock" "$runtime_dir"
     if [[ $trim_mask != 000 ]]; then printf '%s\n' 'input_support=text-only with trim; image/MRoPE are not supported'; fi
-    if [[ $mtp == auto || $mtp == kvarn-k4v4 ]]; then printf '%s\n' "$format_warn"; fi
+    if [[ $variant == macaq && ( $mtp == auto || $mtp == kvarn-k4v4 ) ]]; then printf '%s\n' "$format_warn"; fi
     if [[ $mask != 0000 ]]; then printf '%s\n' "$warn"; fi
     printf '%s\n' "${envs[@]}"
     printf '%q ' "$app" "${args[@]}"; printf '\n'
     exit 0
 fi
 
-[[ -x $app && ! -L $app ]] || die 'build nefon/build/nefon-serve first'
-[[ -d $model && -r $model/config.json && -r $model/tiktoken.model ]] || die "invalid model.path: $model"
+[[ -x $app && ! -L $app ]] || die "build $app first"
+[[ -d $model && -r $model/config.json && -r $model/tiktoken.model ]] || die "invalid $variant model directory: $model"
 umask 077
 mkdir -p -- "$runtime_dir"
 [[ -d $runtime_dir && ! -L $runtime_dir && -O $runtime_dir ]] || die 'invalid runtime directory'
@@ -129,6 +145,6 @@ fi
 [[ -d $rocm/lib ]] || die 'installed ROCm runtime is missing'
 libs="$rocm/lib:$rocm/lib64:$rocm/profiler/lib:$rocm/profiler/lib64:$rocm/opencl/lib:$rocm/hip/lib:$rocm/opencl/lib64:$rocm/hip/lib64"
 if [[ $mask != 0000 ]]; then printf '%s\n' "$warn" >&2; fi
-if [[ $mtp == auto || $mtp == kvarn-k4v4 ]]; then printf '%s\n' "$format_warn" >&2; fi
+if [[ $variant == macaq && ( $mtp == auto || $mtp == kvarn-k4v4 ) ]]; then printf '%s\n' "$format_warn" >&2; fi
 if [[ $trim_mask != 000 ]]; then printf '%s\n' 'nefon-0428: text-only profile; do not send image/MRoPE input.' >&2; fi
 exec env -i PATH=/usr/bin:/bin LANG=C.UTF-8 TMPDIR="$runtime_dir" LD_LIBRARY_PATH="$libs" "${envs[@]}" "$app" "${args[@]}"

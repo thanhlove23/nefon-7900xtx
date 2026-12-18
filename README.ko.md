@@ -6,7 +6,7 @@
 
 ## v0.4.28 변경 사항
 
-**[63개 설정 설명서](CONFIG.ko.md) · [채택·기각·보류 근거](docs/v0.4.28.md) · [GitHub 릴리스](https://github.com/thanhlove23/nefon-7900xtx/releases/tag/v0.4.28)**
+**[설정 파일 해설](CONFIG.ko.md) · [채택·기각·보류 근거](docs/v0.4.28.md) · [GitHub 릴리스](https://github.com/thanhlove23/nefon-7900xtx/releases/tag/v0.4.28)**
 
 이 포크는 0.4.17 기반에 [#49](https://github.com/catonooka/nefon/pull/49)의 짧은 GaaD-lite와 [#60](https://github.com/catonooka/nefon/pull/60)의 샘플러·HIP 검증 그래프 수정을 적용했습니다. 본체가 XML 도구 초안을 최대 5토큰까지 검증합니다. 샘플러 작업 공간 상한은 32MiB로 늘었고 그래프 메모리 할당에 실패하면 일반 실행으로 복귀합니다.
 
@@ -23,90 +23,65 @@
 
 ## 빠른 시작
 
-CMake 3.24 이상, OpenMP를 지원하는 C++20 컴파일러, PCRE2 개발 헤더와 라이브러리, ROCm HIP과 hipBLAS, `hf` CLI를 설치합니다. 저장소 루트에서 아래 예시 중 하나를 실행하세요. 원하는 모델 경로가 있으면 실행 전에 `MODEL_DIR`을 지정합니다. 모델을 전환할 때는 새 셸을 사용하거나 `MODEL_DIR`을 다시 설정하세요.
+저장소 루트에서 사용할 모델의 명령만 실행하세요. 두 모델은 서로 다른 빌드 폴더를 사용하므로 함께 설치할 수 있습니다.
 
-| 모델 | 권장 KV 캐시 | 옵션 |
-|---|---|---|
-| Mia AI (Mia-AiLab) | INT8 또는 K4V4 | `--kv-cache int8` 또는 `--kv-cache kvarn-k4v4` |
-| MACaQ | K4V4 또는 K4V2 | `--kv-cache kvarn-k4v4` 또는 `--kv-cache kvarn-k4v2` |
-
-실제 컨텍스트 용량은 가용 VRAM에 따라 달라집니다.
+- 다운로드에는 Hugging Face CLI(`hf`)가 필요합니다.
+- 빌드에는 CMake 3.24 이상, OpenMP를 지원하는 C++20 컴파일러, PCRE2 개발 패키지, ROCm HIP과 hipBLAS가 필요합니다.
+- 실행 환경은 Linux, RX 7900 XTX 한 장, Bash, Python 3, `flock`, `ss`입니다.
 
 ### Mia
 
-Mia 저장소에는 `tiktoken.model`이 없으므로 두 번째 명령으로 Qwen4 BF16과 일치함을 검증한 파일을 받습니다 (SHA-256: `0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315`). BF16 ngram을 메모리에 적재할 때 호스트 RAM 약 38 GiB가 필요하며, `--mmap-ngram`으로 상주 메모리 부담을 줄일 수 있습니다.
+Mia 가중치와 토크나이저를 받은 뒤 MCG 코드북으로 빌드합니다. 두 번째 다운로드는 MACaQ 저장소에서 `tiktoken.model` 한 파일만 가져옵니다.
 
 ```bash
-MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-EXL3-24GB}"
+MODEL_DIR="$PWD/models/Qwen4-35B-A3B-EXL3-24GB"
 hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB --local-dir "$MODEL_DIR"
 hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 tiktoken.model --local-dir "$MODEL_DIR"
+
 cmake -S nefon -B nefon/build-mia \
   -DNEFON_USE_HIP=ON -DNEFON_MCG=ON \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_BUILD_TYPE=Release
 cmake --build nefon/build-mia --target nefon-serve -j"$(nproc)"
-export HF_HC_FP16=1 HF_HIP_DUAL_STREAM_MOE=1 NEFON_MTP_KO_MAX_BLKS=448
-export NEFON_MTP_SHORTLIST="${NEFON_MTP_SHORTLIST:-auto}"
-unset NEFON_KV_CACHE
-./nefon/build-mia/nefon-serve \
-  --model "$MODEL_DIR" --model-id qwen4-35b-a3b-exl3-24gb \
-  --host 127.0.0.1 --port 8080 --max-batch 1 \
-  --vram-kv-cap 262144 --max-context 262144 \
-  --mtp --draft-k 3 --prefix-ring-gib 8 --prefill-chunk 2048 \
-  --kv-cache kvarn-k4v4
 ```
 
 ### MACaQ
 
+토크나이저가 포함된 MACaQ 가중치를 받은 뒤 MUL1 코드북으로 빌드합니다.
+
 ```bash
-MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-MACaQ-R-EXL3}"
+MODEL_DIR="$PWD/models/Qwen4-35B-A3B-MACaQ-R-EXL3"
 hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 --local-dir "$MODEL_DIR"
+
 cmake -S nefon -B nefon/build \
   -DNEFON_USE_HIP=ON -DNEFON_MCG=OFF \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_BUILD_TYPE=Release
 cmake --build nefon/build --target nefon-serve -j"$(nproc)"
-export HF_HC_FP16=1 HF_HIP_DUAL_STREAM_MOE=1 NEFON_MTP_KO_MAX_BLKS=448
-export NEFON_MTP_SHORTLIST="${NEFON_MTP_SHORTLIST:-auto}"
-unset NEFON_KV_CACHE
-./nefon/build/nefon-serve \
-  --model "$MODEL_DIR" --model-id qwen4-35b-a3b-macaq-r-exl3 \
-  --host 127.0.0.1 --port 8080 --max-batch 1 \
-  --vram-kv-cap 262144 --max-context 262144 \
-  --mtp --draft-k 3 --prefix-ring-gib 8 --prefill-chunk 2048 \
-  --kv-cache kvarn-k4v2
 ```
 
-각 예시는 VRAM arena 자동 크기 조절, 8 GiB 호스트 프리픽스 링과 MTP draft 3을 사용합니다. 262,144토큰은 상한이며 실제 용량은 가용 VRAM과 다른 할당량에 따라 줄어들 수 있습니다. 호스트 메모리가 부족하면 프리픽스 링 크기를 줄이세요. K4V4와 K4V2는 손실 양자화이므로 작업별 품질을 확인하세요. 상속된 값이 선택을 덮어쓰지 않도록 `NEFON_KV_CACHE`를 해제합니다.
+## config.json으로 실행하기
 
-실행 후 `http://127.0.0.1:8080/health`와 `/api/stats`에서 상태를 확인하세요. API는 `/v1/chat/completions`와 `/v1/messages`에서 사용할 수 있습니다. 엔진 상세 내용은 [nefon/README.md](nefon/README.md)를 참고하세요.
+**[config.json](config.json) · [설정 파일 해설](CONFIG.ko.md)**
 
-### nefon-0428
+저장소 루트의 `config.json`에서 사용할 모델의 경로를 위에서 다운로드한 폴더의 **절대 경로**로 바꾸세요. 같은 셸이라면 `echo "$MODEL_DIR"`로 마지막 다운로드 경로를 확인할 수 있습니다.
 
-위 MACaQ 빌드 후 Linux에서 Bash, Python 3, `flock`, `ss`를 사용합니다. 단일 RX 7900 XTX와 기본 ROCm 경로 `/opt/rocm`을 기준으로 합니다. 다른 ROCm 설치 경로는 `ROCM_PATH`로 지정합니다. 저장소 루트의 [config.json](config.json)을 복사하고 `model.path`를 실제 모델 폴더의 절대 경로로 지정하세요.
+| 모델 | 설정할 키 | 적용값 확인 | 서버 시작 |
+|---|---|---|---|
+| Mia | `mia.path` | `./nefon-0428-mia --print-profile` | `./nefon-0428-mia` |
+| MACaQ | `model.path` | `./nefon-0428 --print-profile` | `./nefon-0428` |
 
-```bash
-cp -n config.json config.local.json
-# config.local.json에서 model.path를 수정하세요.
-export NEFON_CONFIG="$PWD/config.local.json"
-./nefon-0428 --print-profile
-./nefon-0428
-```
+두 실행기는 설정 파일과 GPU 잠금을 공유합니다. 모델을 바꿀 때는 실행 중인 서버를 먼저 종료하세요. `--print-profile`은 서버를 띄우지 않고 적용할 설정을 표시합니다. 캐시 종류, 용량, 포트, 성능 옵션은 [항목별 해설](CONFIG.ko.md)에서 확인하세요.
 
-기본 포트는 8080입니다. 실행기는 GPU 사용 여부와 여유 VRAM을 확인합니다. 기본 GaaD 프로필은 가용 VRAM 23,578MiB 이상을 요구합니다. 아래 262K 프로필의 모델·RAM 조건도 확인하세요. `./nefon-0428 --gaad off`는 GaaD만 끄고 `./nefon-0428 --preset safe`는 기존 성능 옵션 네 개도 끕니다. 실험 조합은 포트 18764로 전환됩니다.
+<a id="macaq-262k"></a>
 
-### MACaQ 262K
+<details>
+<summary>MACaQ 262K 성능 측정 결과</summary>
 
-v0.4.28의 텍스트 전용 설정을 엔진에 직접 전달하는 예시입니다. 위와 같이 MACaQ를 빌드하고 `MODEL_DIR`을 지정한 뒤 8080 포트가 비어 있을 때 아래 명령으로 실행하세요. 원본 BF16 PLE와 RAM 프리픽스 링이 필요합니다. 본체와 MTP 모두 262,144토큰을 확보하지 못하면 기동을 중단합니다. 이 설정에서는 이미지 입력, MRoPE, 디스크 프리픽스 저장을 지원하지 않습니다.
-
-현재 `main`의 gfx1100 빌드에서 `--mtp`를 켜면 MTP 캐시는 기본적으로 `kvarn-k4v2`를 사용합니다. 자동 VRAM 할당과 RAM 전용 프리픽스가 필요합니다. `--min-vram`, Tier 2, 디스크 저장 등 호환되지 않는 모드에서는 기존 INT8을 유지합니다. 이전 동작을 지정하려면 `--mtp-kv-cache int8`을 사용하세요. 공개 태그 `v0.4.17`의 기본값은 INT8이므로 아래 예제는 형식을 직접 지정합니다. 실험 옵션 `--mtp-kv-cache auto`는 전체 용량을 확보할 수 있으면 K4V4를 우선하고, 부족하면 K4V2를 선택합니다. 기동 후 `/health`에서 `mtp_kv_cache`, `mtp_kv_resident_tokens`, `effective_max_context`를 확인하세요.
-
-**아래 262K 명령은 기존 성능 옵션 네 개와 짧은 GaaD를 켭니다.** 엔진에서 직접 실행하면 기본값은 모두 꺼짐입니다. 각 환경변수에서 `1`은 켜기, `0`은 끄기입니다. 예를 들어 공유 전문가 병렬화만 끄려면 아래에서 `NEFON_MAC_PREFILL_SHARED_AUX=0`으로 바꿔 서버를 다시 시작하세요. 기존 셸에서 먼저 export해도 아래 명령의 값이 우선합니다. 네 옵션을 모두 켠 장문 시험 한 건에서 프리픽스 재사용 여부에 따라 답이 달라졌고, 후속 비교에서는 재현되지 않았습니다.
-
-| 환경변수 | 켰을 때 동작 | 실측 효과 |
+| 설정 항목 | 켰을 때 동작 | 실측 효과 |
 |---|---|---|
-| ① `NEFON_MTP_QSA_SEED_ONLY` | 프롬프트에서 MTP 캐시를 채울 때 사용하지 않는 어텐션 출력을 생략합니다. | 장문 2건 프리필 약 +4.1~4.3% (131K) |
-| ② `NEFON_MAC_MTP_ACCEPTED_SEED_ONLY` | 수락한 초안의 MTP 캐시를 갱신할 때 불필요한 어텐션 연산을 생략합니다. | 단독 디코드 이득이 일관되지 않음 (131K) |
-| ③ `NEFON_MAC_DRAFT_TOP1_EXACT` | 점수 차가 필요 없는 초안 탐색에서 동점 처리 순서를 유지하며 1위만 찾습니다. | 디코드 한국어 약 +5.0%, 영어 +2.0%, 코딩 +1.5% (131K) |
-| ④ `NEFON_MAC_PREFILL_SHARED_AUX` | 프리필 중 공유 전문가와 라우팅된 전문가를 별도 GPU 스트림에서 병렬로 실행합니다. | 장문 프리필 단독 +2.47%, ①②③에 추가 시 +2.1% (262K) |
+| ① `mtp.prompt_seed_only` | 프롬프트에서 MTP 캐시를 채울 때 사용하지 않는 어텐션 출력을 생략합니다. | 장문 2건 프리필 약 +4.1~4.3% (131K) |
+| ② `mtp.accepted_refresh` | 수락한 초안의 MTP 캐시를 갱신할 때 불필요한 어텐션 연산을 생략합니다. | 단독 디코드 이득이 일관되지 않음 (131K) |
+| ③ `mtp.exact_draft_top1` | 점수 차가 필요 없는 초안 탐색에서 동점 처리 순서를 유지하며 1위만 찾습니다. | 디코드 한국어 약 +5.0%, 영어 +2.0%, 코딩 +1.5% (131K) |
+| ④ `moe.prefill_shared_aux` | 프리필 중 공유 전문가와 라우팅된 전문가를 별도 GPU 스트림에서 병렬로 실행합니다. | 장문 프리필 단독 +2.47%, ①②③에 추가 시 +2.1% (262K) |
 
 #### RX 7900 XTX 성능 비교 (기존 네 옵션, GaaD 미사용)
 
@@ -123,29 +98,7 @@ v0.4.28의 텍스트 전용 설정을 엔진에 직접 전달하는 예시입니
 
 출시 전 262K 비교에서는 MACaQ-R EXL3, 본체·MTP K4V2, 적응형 K3, 청크 2,048, lookup OFF를 유지했습니다. 8문항을 조합마다 두 번씩, 프리픽스 적중 없이 총 64회 요청했습니다. 262,144는 확보한 용량이며 실제 입력은 141~20,801토큰입니다. 속도는 합산 토큰 수를 합산 시간으로 나눴고, 첫 토큰 시간은 서버 측 중앙값입니다. 8문항 중 7개는 조합 간 출력이 같았고 장문 1개는 달랐습니다. 작은 차이는 반복 편차일 수 있습니다. 별도 131K 단독 시험은 5문항을 설정별로 두 번씩 측정했습니다.
 
-#### 네 옵션과 짧은 GaaD로 실행하기
-
-```bash
-(
-  unset NEFON_KV_CACHE
-  export HF_HC_FP16=1 HF_HIP_DUAL_STREAM_MOE=1 NEFON_MTP_KO_MAX_BLKS=448 NEFON_MTP_SHORTLIST=auto
-  export NEFON_HIP_HC_FUSED_EPILOGUE=1 NEFON_HIP_MOE_ROUTER_WHT=1 NEFON_HIP_MOE_ROUTED_FIRST=1
-  export NEFON_HIP_HC_RMS4_SINGLEPASS=1 NEFON_HIP_GDN_BYPASS_SCATTER=1 NEFON_HIP_GDN_FUSED_CONV_NORM=1 NEFON_HIP_MTP_FUSED_NORM_WHT=1
-  export NEFON_QSA_FUSED_IDX_PF=1 NEFON_QSA_FUSED_INDEXER=1 NEFON_QSA_IDX_REG_F16=1 NEFON_QSA_KVARN_UINT4=1 NEFON_QSA_Q_F16_DIRECT=1
-  export NEFON_W5_TRIM_LAZY=1 NEFON_W5_SHARE_MTP_ROTOR=1 NEFON_W5_RELOCATE_REPLAY=1 NEFON_W5_VRAM_CANARIES=0
-  export NEFON_MTP_QSA_SEED_ONLY=1
-  export NEFON_MAC_MTP_ACCEPTED_SEED_ONLY=1
-  export NEFON_MAC_DRAFT_TOP1_EXACT=1
-  export NEFON_MAC_PREFILL_SHARED_AUX=1
-  export NEFON_GAAD_LITE=1 NEFON_GAAD_MAX_K=5 NEFON_GAAD_TRACE=0
-  ./nefon/build/nefon-serve \
-    --model "$MODEL_DIR" --model-id qwen4-35b-a3b-macaq-r-exl3 \
-    --host 127.0.0.1 --port 8080 --max-batch 1 \
-    --kv-cache kvarn-k4v2 --max-context 262144 --vram-kv-cap 262144 \
-    --mtp --mtp-kv-cache kvarn-k4v2 --mtp-kv-cap 262144 \
-    --draft-k 3 --prefill-chunk 2048 --prefix-ring-gib 8 --no-ngram-draft
-)
-```
+</details>
 
 ## v0.4.5 실측
 

@@ -41,15 +41,26 @@ def group(name, flags="", **fields):
 def note(msg):
     print("nefon-0428: " + msg, file=sys.stderr)
 
-(path, preset, port_arg, gaad_arg, mask_arg, trim_arg, mtp_arg, probe) = sys.argv[1:]
+(path, preset, port_arg, gaad_arg, mask_arg, trim_arg, mtp_arg, probe, *mode) = sys.argv[1:]
+is_mia = mode == ["mia"]
 try:
     with open(path,encoding="utf-8") as f:
         cfg = json.load(f, object_pairs_hook=unique)
 except (ValueError, OSError) as exc:
     fail(str(exc))
+# Keep existing MACaQ configs usable. Mia never falls back to MUL1 weights.
+formats = ("int8","kvarn-k4v2","kvarn-k4v4")
+mia = None
+if isinstance(cfg, dict) and "mia" in cfg:
+    mia = group("mia", path=str, id=str, main_type=formats, mtp_type=(*formats,"auto"),
+                capacity_tokens=range(256,2**31-256))
+    if not Path(mia["path"]).is_absolute():
+        fail("mia.path must be an absolute model directory")
+    del cfg["mia"]
 check_keys(cfg, "preset model server kv_cache prefix_cache vram mtp gaad ngram prefill moe qsa hc gdn", "config")
 if cfg["preset"] not in ("performance", "safe"):
     fail("preset must be performance or safe")
+preset_arg = preset
 preset = preset or cfg["preset"]
 if preset not in ("performance","safe","auto","experimental","k4v4"):
     fail("invalid preset")
@@ -61,7 +72,6 @@ server = group("server","think_budget_from_effort",host=("127.0.0.1",),port=rang
                cap_max_tokens=range(1,2**31),think_budget=range(-1,2**31))
 if server["default_max_tokens"] > server["cap_max_tokens"]:
     fail("default_max_tokens exceeds cap_max_tokens")
-formats = ("int8","kvarn-k4v2","kvarn-k4v4")
 kv = group("kv_cache","upstream_wmma",main_type=formats,mtp_type=(*formats,"auto"),
            capacity_tokens=range(256,2**31-256),max_context=range(256,2**31-256))
 prefix = group("prefix_cache","enabled async_dma vram_skip tail_cache",ram_gib=range(1,2**31),kv_percent=range(50,93))
@@ -75,6 +85,19 @@ moe = group("moe","prefill_shared_aux dual_stream router_wht routed_first fused_
 qsa = group("qsa","fused_idx_pf fused_indexer idx_reg_f16 kvarn_uint4 q_f16_direct union8_group sp8q",vskip_eps=float)
 hc = group("hc","fp16 fused_epilogue rms4_singlepass")
 gdn = group("gdn","bypass_scatter fused_conv_norm")
+
+if is_mia:
+    if mia is None:
+        fail("missing mia section in config.json")
+    if preset_arg or mask_arg or trim_arg or mtp_arg or int(probe) or gaad_arg != "auto":
+        fail("Mia uses the safe MCG profile. Set cache options in config.json under mia.")
+    preset = "safe"
+    model = mia
+    kv.update({k: mia[k] for k in ("main_type", "mtp_type", "capacity_tokens")})
+    kv["max_context"] = mia["capacity_tokens"]
+    vram.update(trim_lazy=0, share_mtp_rotor=0, relocate_replay=0, canaries=0)
+    if prefix["tail_cache"]:
+        fail("disable prefix_cache.tail_cache for Mia")
 
 port = port_arg or str(server["port"])
 if not port.isascii() or not port.isdigit() or port.startswith("0") or len(port)>5 or int(port)>65535:
@@ -116,7 +139,7 @@ isolated = (preset not in ("performance","safe") or mask!=standard or trim!="111
 if isolated:
     if port_arg and port!="18764":
         fail("experimental overrides require port 18764")
-    if port!="18764":
+    if port!="18764" and not is_mia:
         note("experimental profile uses 127.0.0.1:18764")
     port="18764"
 gaad = gaad_arg if gaad_arg!="auto" else ("on" if g["enabled"] else "off")

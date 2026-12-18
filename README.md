@@ -6,7 +6,7 @@ This fork of [catonooka/nefon](https://github.com/catonooka/nefon) targets AMD R
 
 ## What's new in v0.4.28
 
-**[All 63 settings](CONFIG.md) · [Adoption decisions and benchmarks](docs/v0.4.28.md#english) · [GitHub release](https://github.com/thanhlove23/nefon-7900xtx/releases/tag/v0.4.28)**
+**[Configuration guide](CONFIG.md) · [Adoption decisions and benchmarks](docs/v0.4.28.md#english) · [GitHub release](https://github.com/thanhlove23/nefon-7900xtx/releases/tag/v0.4.28)**
 
 This fork builds on 0.4.17 with short GaaD-lite drafts from [#49](https://github.com/catonooka/nefon/pull/49) and the sampler and HIP graph changes from [#60](https://github.com/catonooka/nefon/pull/60). The model verifies up to five draft tokens of tool-call XML. The sampler scratch limit rises to 32 MiB and verification falls back to eager execution on graph allocation failure.
 
@@ -23,90 +23,65 @@ The [decision tables](docs/v0.4.28.md#english) separate five measured exclusions
 
 ## Quickstart
 
-Install CMake 3.24 or newer, a C++20 compiler with OpenMP, PCRE2 development headers and library, ROCm HIP and hipBLAS, and the `hf` CLI. Run one of the following from the repository root. Set `MODEL_DIR` to your preferred model location before running the block. Use a fresh shell or reset `MODEL_DIR` when switching models.
+Run the commands for your chosen model from the repository root. The two build directories can coexist.
 
-| Model | Recommended KV cache | Flag |
-|---|---|---|
-| Mia AI (Mia-AiLab) | INT8 or K4V4 | `--kv-cache int8` or `--kv-cache kvarn-k4v4` |
-| MACaQ | K4V4 or K4V2 | `--kv-cache kvarn-k4v4` or `--kv-cache kvarn-k4v2` |
-
-Actual context capacity depends on available VRAM.
+- Downloads require the Hugging Face CLI (`hf`).
+- Builds require CMake 3.24 or newer, a C++20 compiler with OpenMP, PCRE2 development files, ROCm HIP and hipBLAS.
+- The launchers target Linux with one RX 7900 XTX and require Bash, Python 3, `flock` and `ss`.
 
 ### Mia
 
-The Mia repository lacks `tiktoken.model`; the second download supplies the file verified against Qwen4 BF16 (SHA-256: `0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315`). The BF16 ngram requires approximately 38 GiB of host RAM when loaded; `--mmap-ngram` can reduce resident memory pressure.
+Download the Mia weights and tokenizer, then build with the MCG codebook. The second download fetches only `tiktoken.model` from the MACaQ repository.
 
 ```bash
-MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-EXL3-24GB}"
+MODEL_DIR="$PWD/models/Qwen4-35B-A3B-EXL3-24GB"
 hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB --local-dir "$MODEL_DIR"
 hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 tiktoken.model --local-dir "$MODEL_DIR"
+
 cmake -S nefon -B nefon/build-mia \
   -DNEFON_USE_HIP=ON -DNEFON_MCG=ON \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_BUILD_TYPE=Release
 cmake --build nefon/build-mia --target nefon-serve -j"$(nproc)"
-export HF_HC_FP16=1 HF_HIP_DUAL_STREAM_MOE=1 NEFON_MTP_KO_MAX_BLKS=448
-export NEFON_MTP_SHORTLIST="${NEFON_MTP_SHORTLIST:-auto}"
-unset NEFON_KV_CACHE
-./nefon/build-mia/nefon-serve \
-  --model "$MODEL_DIR" --model-id qwen4-35b-a3b-exl3-24gb \
-  --host 127.0.0.1 --port 8080 --max-batch 1 \
-  --vram-kv-cap 262144 --max-context 262144 \
-  --mtp --draft-k 3 --prefix-ring-gib 8 --prefill-chunk 2048 \
-  --kv-cache kvarn-k4v4
 ```
 
 ### MACaQ
 
+Download the MACaQ weights, which include the tokenizer, then build with the MUL1 codebook.
+
 ```bash
-MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-MACaQ-R-EXL3}"
+MODEL_DIR="$PWD/models/Qwen4-35B-A3B-MACaQ-R-EXL3"
 hf download janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3 --local-dir "$MODEL_DIR"
+
 cmake -S nefon -B nefon/build \
   -DNEFON_USE_HIP=ON -DNEFON_MCG=OFF \
   -DCMAKE_HIP_ARCHITECTURES=gfx1100 -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_BUILD_TYPE=Release
 cmake --build nefon/build --target nefon-serve -j"$(nproc)"
-export HF_HC_FP16=1 HF_HIP_DUAL_STREAM_MOE=1 NEFON_MTP_KO_MAX_BLKS=448
-export NEFON_MTP_SHORTLIST="${NEFON_MTP_SHORTLIST:-auto}"
-unset NEFON_KV_CACHE
-./nefon/build/nefon-serve \
-  --model "$MODEL_DIR" --model-id qwen4-35b-a3b-macaq-r-exl3 \
-  --host 127.0.0.1 --port 8080 --max-batch 1 \
-  --vram-kv-cap 262144 --max-context 262144 \
-  --mtp --draft-k 3 --prefix-ring-gib 8 --prefill-chunk 2048 \
-  --kv-cache kvarn-k4v2
 ```
 
-Each example uses an automatically sized VRAM arena, an 8 GiB host prefix ring and MTP draft 3. The 262,144-token values are upper bounds, not guaranteed capacity: available VRAM and other allocations determine the actual capacity. Reduce the prefix ring if host memory is limited. K4V4 and K4V2 are lossy; evaluate quality for your workload. `NEFON_KV_CACHE` is unset so an inherited value cannot override the selected mode.
+## Run with config.json
 
-Check `http://127.0.0.1:8080/health` and `/api/stats` after launch. The APIs are available at `/v1/chat/completions` and `/v1/messages`. See [nefon/README.md](nefon/README.md) for engine details.
+**[config.json](config.json) · [Annotated configuration guide](CONFIG.md)**
 
-### nefon-0428
+In the repository’s `config.json`, set the path for your model to the **absolute directory** used for the download. In the same shell, `echo "$MODEL_DIR"` shows the last download directory.
 
-After the MACaQ build above, the launcher requires Linux, Bash, Python 3, `flock` and `ss`. It targets one RX 7900 XTX and uses ROCm at `/opt/rocm` unless you set `ROCM_PATH`. Copy [config.json](config.json) in the repository root and set `model.path` to the absolute model directory.
+| Model | Key to edit | Preview settings | Start server |
+|---|---|---|---|
+| Mia | `mia.path` | `./nefon-0428-mia --print-profile` | `./nefon-0428-mia` |
+| MACaQ | `model.path` | `./nefon-0428 --print-profile` | `./nefon-0428` |
 
-```bash
-cp -n config.json config.local.json
-# Edit model.path in config.local.json.
-export NEFON_CONFIG="$PWD/config.local.json"
-./nefon-0428 --print-profile
-./nefon-0428
-```
+Both launchers share one config file and GPU lock. Stop the running server before switching models. `--print-profile` displays the effective settings without starting a server. See the [field-by-field guide](CONFIG.md) for cache formats, capacities, ports and performance switches.
 
-The default port is 8080. The launcher checks for GPU users and requires at least 23,578 MiB of free VRAM for the default GaaD profile. Check the model and RAM requirements for the 262K profile below. Use `./nefon-0428 --gaad off` to disable only GaaD or `./nefon-0428 --preset safe` to disable the four existing performance options as well. Experimental combinations use port 18764.
+<a id="macaq-262k"></a>
 
-### MACaQ 262K
+<details>
+<summary>MACaQ 262K benchmark results</summary>
 
-To run the v0.4.28 text-only profile directly, build MACaQ as above, set `MODEL_DIR` and use this launch command with port 8080 free. It requires the original BF16 PLE, a RAM prefix ring and enough VRAM for 262,144 tokens in both caches. Startup fails if capacity falls short. Image inputs, MRoPE and disk prefix spill are unsupported in this profile.
-
-On current `main`, the gfx1100 build defaults to `kvarn-k4v2` with native `--mtp`, automatic VRAM sizing and RAM-only prefix caching. Incompatible modes such as `--min-vram`, Tier 2 and persistent prefix storage retain INT8. Use `--mtp-kv-cache int8` to select the previous behavior. The published `v0.4.17` tag defaults to INT8, so the command below explicitly sets both caches to K4V2. Experimental `--mtp-kv-cache auto` prefers K4V4 when it fits, then K4V2. Check `mtp_kv_cache`, `mtp_kv_resident_tokens` and `effective_max_context` at `/health` after startup.
-
-**The 262K command below enables the four existing performance options and short GaaD.** The engine leaves them off when unset. Set each variable to `1` to enable or `0` to disable, then restart the server. For example, change only `NEFON_MAC_PREFILL_SHARED_AUX=0` in the block to disable parallel shared-expert prefill. The block overrides previous shell exports. With all four enabled, one long prompt produced different outputs with and without prefix reuse. A later comparison did not reproduce the difference.
-
-| Environment variable | Effect when enabled | Measured effect |
+| Config key | Effect when enabled | Measured effect |
 |---|---|---|
-| ① `NEFON_MTP_QSA_SEED_ONLY` | Skip unused attention output when filling the MTP prompt cache. | Long prefill +4.1–4.3% on two prompts (131K) |
-| ② `NEFON_MAC_MTP_ACCEPTED_SEED_ONLY` | Skip redundant attention work when refreshing accepted draft positions. | No consistent standalone decode gain (131K) |
-| ③ `NEFON_MAC_DRAFT_TOP1_EXACT` | Select the best draft token with the original tie order when no margin is needed. | Decode +5.0% Korean, +2.0% English, +1.5% code (131K, approximate) |
-| ④ `NEFON_MAC_PREFILL_SHARED_AUX` | Run shared and routed experts on separate GPU streams during eligible prefill work. | Long prefill +2.47% alone, +2.1% on top of ①②③ (262K) |
+| ① `mtp.prompt_seed_only` | Skip unused attention output when filling the MTP prompt cache. | Long prefill +4.1–4.3% on two prompts (131K) |
+| ② `mtp.accepted_refresh` | Skip redundant attention work when refreshing accepted draft positions. | No consistent standalone decode gain (131K) |
+| ③ `mtp.exact_draft_top1` | Select the best draft token with the original tie order when no margin is needed. | Decode +5.0% Korean, +2.0% English, +1.5% code (131K, approximate) |
+| ④ `moe.prefill_shared_aux` | Run shared and routed experts on separate GPU streams during eligible prefill work. | Long prefill +2.47% alone, +2.1% on top of ①②③ (262K) |
 
 #### RX 7900 XTX measurements (four existing options, GaaD off)
 
@@ -123,29 +98,7 @@ For long prompts, start with ① and ④. For Korean generation, try ③ first. 
 
 The pre-release 262K comparison used MACaQ-R EXL3, K4V2 for both caches, adaptive K3, 2,048-token chunks and lookup off. Each configuration ran twice on eight prompts with no prefix hits (64 requests). Capacity was 262,144 tokens. Actual inputs ranged from 141 to 20,801 tokens. Rates use total tokens divided by total time. First-token times are server medians. Output matched across configurations on seven of eight prompts. One long response changed. Small differences may reflect run-to-run variation. The separate 131K test used five prompts twice per setting.
 
-#### Launch with all four options and short GaaD
-
-```bash
-(
-  unset NEFON_KV_CACHE
-  export HF_HC_FP16=1 HF_HIP_DUAL_STREAM_MOE=1 NEFON_MTP_KO_MAX_BLKS=448 NEFON_MTP_SHORTLIST=auto
-  export NEFON_HIP_HC_FUSED_EPILOGUE=1 NEFON_HIP_MOE_ROUTER_WHT=1 NEFON_HIP_MOE_ROUTED_FIRST=1
-  export NEFON_HIP_HC_RMS4_SINGLEPASS=1 NEFON_HIP_GDN_BYPASS_SCATTER=1 NEFON_HIP_GDN_FUSED_CONV_NORM=1 NEFON_HIP_MTP_FUSED_NORM_WHT=1
-  export NEFON_QSA_FUSED_IDX_PF=1 NEFON_QSA_FUSED_INDEXER=1 NEFON_QSA_IDX_REG_F16=1 NEFON_QSA_KVARN_UINT4=1 NEFON_QSA_Q_F16_DIRECT=1
-  export NEFON_W5_TRIM_LAZY=1 NEFON_W5_SHARE_MTP_ROTOR=1 NEFON_W5_RELOCATE_REPLAY=1 NEFON_W5_VRAM_CANARIES=0
-  export NEFON_MTP_QSA_SEED_ONLY=1
-  export NEFON_MAC_MTP_ACCEPTED_SEED_ONLY=1
-  export NEFON_MAC_DRAFT_TOP1_EXACT=1
-  export NEFON_MAC_PREFILL_SHARED_AUX=1
-  export NEFON_GAAD_LITE=1 NEFON_GAAD_MAX_K=5 NEFON_GAAD_TRACE=0
-  ./nefon/build/nefon-serve \
-    --model "$MODEL_DIR" --model-id qwen4-35b-a3b-macaq-r-exl3 \
-    --host 127.0.0.1 --port 8080 --max-batch 1 \
-    --kv-cache kvarn-k4v2 --max-context 262144 --vram-kv-cap 262144 \
-    --mtp --mtp-kv-cache kvarn-k4v2 --mtp-kv-cap 262144 \
-    --draft-k 3 --prefill-chunk 2048 --prefix-ring-gib 8 --no-ngram-draft
-)
-```
+</details>
 
 ## v0.4.5 measurements
 
@@ -200,6 +153,9 @@ The historical launch instructions are available in the [v0.4.0-macaq README](ht
 </details>
 
 ---
+
+<details>
+<summary>Upstream Nefon and legacy DSpine documentation</summary>
 
 # Nefon (Upstream)
 
@@ -379,6 +335,8 @@ Server features (all measured, live):
 Reproduce the benches: each script under `benches/` is standalone (`python benches/spinecamp1.py`),
 reads its prompts from the pipeline directory, and writes its result JSON next to
 the copies in `benches/results/`.
+
+</details>
 
 ## Credits
 
