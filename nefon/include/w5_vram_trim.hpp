@@ -16,6 +16,11 @@ struct Options {
     bool lazy=false, rotor=false, tape=false, probe=false;
     bool any() const {return lazy || rotor || tape || probe;}
 };
+// A small INT8 cache can fit even where full-context INT8 cannot. Keep
+// the same upper bound and require an exact logical capacity on both sides.
+constexpr bool linked_capacity(int context, int main, int mtp) {
+    return context >= 256 && context <= 262144 && main == context && mtp == context;
+}
 constexpr bool exact_entry(int start,int end,bool mask) {return start==0 && end==0 && !mask;}
 constexpr bool same_rotor_stream(bool shared,std::uintptr_t owner,std::uintptr_t stream) {
     return !shared || (owner && owner==stream);

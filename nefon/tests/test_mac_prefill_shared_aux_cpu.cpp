@@ -89,13 +89,12 @@ int main() {
           "AUX is exact opt-in only");
     for (int m = 0; m <= 2050; ++m) {
         check(rows_supported(m) == (m >= 1024 && m <= 2048), "admitted row range");
-        const bool ready = engine_supported(true, m, 2048, 1, true, false);
-        check(ready == rows_supported(m), "single-slot 2048-K4V2 engine policy");
-        check(!engine_supported(false, m, 2048, 1, true, false), "baseline always serial");
-        check(!engine_supported(true, m, 2048, 2, true, false), "multi-slot excluded");
-        check(!engine_supported(true, m, 4096, 1, true, false), "other outer chunk excluded");
-        check(!engine_supported(true, m, 2048, 1, false, false), "K4V4 and other KV excluded");
-        check(!engine_supported(true, m, 2048, 1, true, true), "alternate/diagnostic paths excluded");
+        const bool ready = engine_supported(true, m, 2048, 1, false);
+        check(ready == rows_supported(m), "single-slot 2048 engine policy");
+        check(!engine_supported(false, m, 2048, 1, false), "baseline always serial");
+        check(!engine_supported(true, m, 2048, 2, false), "multi-slot excluded");
+        check(!engine_supported(true, m, 4096, 1, false), "other outer chunk excluded");
+        check(!engine_supported(true, m, 2048, 1, true), "alternate/diagnostic paths excluded");
     }
     check(stock_linear_limit(2048) == (640ull << 20) && stock_linear_limit(1024) == (340ull << 20) &&
           bounded_linear_limit(2048, 4096) == 4096 &&

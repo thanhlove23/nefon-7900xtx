@@ -102,6 +102,8 @@ if not port.isascii() or not port.isdigit() or port.startswith("0") or len(port)
     fail("expected port 1..65535")
 body = kv["main_type"]
 mtp = mtp_arg or {"experimental":"auto","auto":"auto","k4v4":"kvarn-k4v4"}.get(preset,kv["mtp_type"])
+if preset == "k4v4":  # Legacy MTP-format shortcut inherits the configured performance switches.
+    preset = cfg["preset"]
 tokens = min(kv["max_context"],kv["capacity_tokens"])
 if kv["max_context"] != kv["capacity_tokens"]:
     note(f"RAM-only context limited to {tokens} by the smaller KV/context setting")
@@ -120,20 +122,33 @@ if not m["enabled"]:
     mask="000"+mask[3]
 trim = trim_arg or ''.join(str(vram[k]) for k in ("trim_lazy","share_mtp_rotor","relocate_replay"))
 canary = int(probe) or vram["canaries"]
-compatible = (body=="kvarn-k4v2" and mtp not in ("int8","off") and tokens==262144
+compatible = (m["enabled"] and not vram["arena_mib"] and tokens<=262144
               and pf["chunk_tokens"]==2048 and prefix["enabled"] and prefix["ram_gib"]==8)
+# Only two KVarN caches have a rotation workspace to share. INT8 still
+# supports exact-prefix metadata omission and disjoint replay storage.
+can_share = body!="int8" and mtp!="int8"
+full_trim = "111" if can_share else "101"
 effective = trim if compatible else "000"
-if not qsa["q_f16_direct"]:
+if not can_share:
+    effective=effective[0]+"0"+effective[2]
+if body!="int8" and not qsa["q_f16_direct"]:
     effective=effective[:2]+"0"
 if trim!=effective:
-    if trim_arg or canary:
-        fail("explicit trim/probes incompatible with KV, prefix, prefill or QSA settings")
-    note(f"trim {trim} -> {effective}: requires body K4V2, packed MTP, 262144 tokens, PP2048, RAM ring 8 GiB and direct F16 Q for replay")
+    if trim_arg:
+        fail("explicit trim incompatible with KV, prefix, prefill or QSA settings")
+    if not compatible:
+        reason="requires native MTP, automatic arena, up to 262144 tokens, PP2048 and RAM ring 8 GiB"
+    else:
+        reasons=[]
+        if trim[1]!=effective[1]: reasons.append("INT8 has no KVarN rotor to share")
+        if trim[2]!=effective[2]: reasons.append("KVarN replay requires direct F16 Q")
+        reason=", ".join(reasons)
+    note(f"trim {trim} -> {effective}: {reason}")
     trim=effective
 if canary and trim=="000":
     fail("canaries require active trim")
 gaad = gaad_arg if gaad_arg!="auto" else ("on" if g["enabled"] else "off")
-if preset!="performance" or mask!="1111" or trim!="111" or mtp!="kvarn-k4v2" or canary:
+if preset!="performance" or mask!="1111" or trim!=full_trim or canary:
     if gaad_arg=="on":
         fail("GaaD requires standard performance settings")
     if gaad=="on" and preset=="performance":

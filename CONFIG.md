@@ -17,7 +17,7 @@ This is an annotated copy of the `config.json` beside the launcher. **Keep `#` c
 | `./nefon-0428-mia` | `mia.path` | K4V2 / K4V2, 262,144 tokens | `127.0.0.1:8080` |
 | `./nefon-0428` | `model.path` | K4V2 / K4V2, 262,144 tokens | `127.0.0.1:8080` |
 
-Only the model path, API model ID and codebook build differ. Keep only `path` and `id` in `mia`. Both launchers share `kv_cache`, all performance settings and the same command-line options. The launcher warns and ignores legacy `main_type`, `mtp_type` and `capacity_tokens` keys under `mia`. Rebuild the MCG binary when updating Mia.
+Only the model path, API model ID and codebook build differ. Keep only `path` and `id` in `mia`. Both launchers share `kv_cache`, all performance settings and the same command-line options. The launcher warns and ignores legacy `main_type`, `mtp_type` and `capacity_tokens` keys under `mia`. Rebuild the binary for each model you use after updating.
 
 Use `NEFON_CONFIG` to select another config file. Run one server at a time on the shared GPU. The shared default trim profile is text-only and needs at least 23,578 MiB of free VRAM with GaaD enabled. Loading the BF16 n-gram table into RAM requires about 38 GiB in addition to other allocations.
 
@@ -62,8 +62,8 @@ Use `NEFON_CONFIG` to select another config file. Run one server at a time on th
   "vram": {                         # Control GPU memory allocation and buffer reuse. The trim switches depend on the compatibility rules below.
     "arena_mib": 0,                 # GPU memory pool size. 0 selects automatic sizing, positive values specify MiB. KVarN and auto MTP require 0.
     "trim_lazy": 1,                 # 1 omits bookkeeping buffers for lazy blocks that the current exact prefix path does not use.
-    "share_mtp_rotor": 1,           # 1 lets the main model and MTP share temporary KVarN rotation storage to avoid a second allocation.
-    "relocate_replay": 1,           # 1 places the state replay buffer inside existing scratch memory. Requires qsa.q_f16_direct.
+    "share_mtp_rotor": 1,           # 1 lets the main model and MTP share temporary KVarN rotation storage when both caches use KVarN. INT8 disables sharing.
+    "relocate_replay": 1,           # 1 places the state replay buffer inside existing scratch memory. A KVarN main cache requires qsa.q_f16_direct.
     "canaries": 0                   # 1 checks guard regions for memory corruption. Requires active trim. Use 0 for timing because checks synchronize the GPU.
   },
   "mtp": {                          # Multi-token prediction (MTP) drafts several tokens for the main model to verify.
@@ -104,7 +104,7 @@ Use `NEFON_CONFIG` to select another config file. Run one server at a time on th
     "fused_indexer": 1,             # 1 fuses dot products, ReLU and reduction on eligible AMD prefills to reduce index scoring scratch space.
     "idx_reg_f16": 1,               # 1 uses FP16 registers for block scoring on eligible groups of up to 8 rows.
     "kvarn_uint4": 1,               # 1 uses uint4 vector loads for scales in K4V2 split attention. KV quantization precision stays unchanged.
-    "q_f16_direct": 1,              # 1 reads pre-rotated queries directly in FP16. 0 also disables replay buffer relocation.
+    "q_f16_direct": 1,              # 1 reads pre-rotated queries directly in FP16. With a KVarN main cache, 0 also disables replay buffer relocation.
     "union8_group": 0,              # 1 groups selected blocks by the subset of the eight queries that use each block.
     "sp8q": 1,                      # 1 groups eight queries to reuse KV blocks on eligible sparse attention paths.
     "vskip_eps": 0                  # 0 keeps all value computations. A positive threshold can skip low-contribution value blocks and change the output.
@@ -147,14 +147,27 @@ When a reasoning budget applies and the output limit exceeds 256, the engine adj
 - **To reuse more of previous prompts**, adjust the total system RAM with `prefix_cache.ram_gib` and the split between KV data and recurrent state with `kv_percent`. The GPU context limit stays unchanged.
 - **In the test system’s startup log**, 8 GiB at 67 allocates about 5.33 GiB to KV and 2.67 GiB to state. The actual allocation holds 384 KV chunks of 2,048 tokens each and 44 recurrent checkpoints. Chunks can come from many requests, so their sum does not describe the context limit of one request.
 
+### KV formats and performance options
+
+Set both `kv_cache.main_type` and `kv_cache.mtp_type` to `"kvarn-k4v4"` for K4V4, or to `"int8"` for INT8. Both `--mtp-format` and `--preset k4v4` change only the MTP format.
+
+| Same format for main and MTP | Default performance mask | Default trim mask | GaaD | Both caches at 262,144 tokens |
+|---|---|---|---|---|
+| K4V2 | 1111 | 111 | ON | 1,343 MiB |
+| K4V4 | 1111 | 111 | ON | 1,695 MiB |
+| INT8 | 1111 | 101 | ON | 3,168 MiB |
+
+These are engine allocation estimates. Weights and scratch space consume additional memory. For MACaQ with INT8 on a 24 GB card, setting both token limits to 131,072 reduces the cache requirement to about 1,584 MiB. Startup fails if the requested capacity cannot fit. If either cache uses INT8, the launcher clears the second trim bit because there is no pair of rotation buffers to share.
+
 ### How profiles affect launch settings
 
 | Condition | Launcher behavior |
 |---|---|
-| Default performance profile | `opt_mask=1111`, `trim_mask=111`, GaaD on, default port 8080 |
-| One launch with `--preset safe` | Sets the performance mask to 0000 and disables GaaD. The default trim mask stays at 111. |
-| Any trim prerequisite missing | Trim requires main K4V2, MTP KVarN or auto, 262,144 tokens, a 2,048-token prefill chunk and an 8 GiB RAM cache. Otherwise the launcher clears trim and GaaD. Conflicting explicit trim or guard checks cause a startup error. |
-| `qsa.q_f16_direct=0` | Changes the default trim mask from 111 to 110 and disables GaaD. |
+| Default performance profile | Uses the masks and GaaD settings above on port 8080. |
+| One launch with `--preset safe` | Sets the performance mask to 0000 and disables GaaD. Keeps the trim mask for the selected formats. |
+| Any trim prerequisite missing | Trim requires MTP, automatic VRAM sizing, 256–262,144 tokens, a 2,048-token prefill chunk and an 8 GiB RAM cache. Otherwise the launcher clears trim and GaaD. Conflicting explicit masks cause a startup error. |
+| `qsa.q_f16_direct=0` | Disables replay relocation and GaaD for KVarN main caches. Has no effect on INT8 main caches. |
+| Any performance or applicable trim bit disabled, or canaries enabled | Disables GaaD. |
 | Model, preset or cache change | The port stays the same. Startup stops if the port is already in use. |
 
 Performance mask order is `mtp.prompt_seed_only`, `mtp.accepted_refresh`, `mtp.exact_draft_top1`, `moe.prefill_shared_aux`. Trim mask order is `vram.trim_lazy`, `vram.share_mtp_rotor`, `vram.relocate_replay`. Trim mode supports text only.

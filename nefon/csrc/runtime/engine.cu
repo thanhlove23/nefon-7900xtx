@@ -54,10 +54,10 @@ bool w4_mtp_option(const char* name) {
 #endif
 }
 
-bool w4_mtp_k4v2(const Qwen4ModelWeights& w, const QsaPagedKvCache& main_kv) {
+// Seed/refresh use the native MTP cache writers. Top-1 only reads logits.
+bool w4_mtp_head_supported(const Qwen4ModelWeights& w) {
     return w.lm_head.bits == 8 && w.lm_head.in_features == ModelConfig::HIDDEN_SIZE &&
-           w.lm_head.out_features == ModelConfig::VOCAB_SIZE &&
-           main_kv.kvarn_mode == kvarn::KVarNMode::K4V2;
+           w.lm_head.out_features == ModelConfig::VOCAB_SIZE;
 }
 
 // Disk entries are shared only by the same model inputs and execution mode.
@@ -1191,11 +1191,11 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
 #endif
     // All auto candidates are packed. Reject incompatible persistent storage before
     // touching any legacy INT8 spill path, regardless of which candidate fits later.
-    if (mtp_packed_requested &&
+    if ((mtp_packed_requested || trim_.any()) &&
         (!cfg_.load_mtp || cfg_.min_vram || cfg_.load_photon || cfg_.photon_mode_b || cfg_.alloc_tier2_cold_kv ||
          cfg_.load_dfly2 || cfg_.load_dflash2 || !cfg_.prefix_ring_file.empty() || !cfg_.prefix_spill_dir.empty() ||
          cfg_.session_resume)) {
-        throw std::invalid_argument("packed MTP KV requires native MTP/whole-resident KV and RAM-only prefix ring; no alternate drafter, session resume, or disk spill");
+        throw std::invalid_argument("packed MTP KV or trim requires native MTP/whole-resident KV and RAM-only prefix ring; no alternate drafter, session resume, or disk spill");
     }
     if (kv_mode != kvarn::KVarNMode::OFF) {
         if (cfg_.min_vram) {
@@ -1229,15 +1229,18 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     cudaDeviceProp scratch_prop{};
     HF_CUDA_CHECK(cudaGetDeviceProperties(&scratch_prop, cfg_.device_id));
     compact_scratch = std::strncmp(scratch_prop.gcnArchName, "gfx1100", 7) == 0 &&
-        kv_mode == kvarn::KVarNMode::K4V2 && cfg_.max_prefill_chunk == 2048 &&
+        (kv_mode == kvarn::KVarNMode::K4V2 || trim_.any()) && cfg_.max_prefill_chunk == 2048 &&
         !cfg_.load_photon && !cfg_.photon_mode_b && !cfg_.load_dfly2 && !cfg_.load_dflash2 &&
         cfg_.max_batch_slots == 1 && !cfg_.min_vram;
 #endif
-    if (trim_.any() && (!compact_scratch || !mtp_packed_requested || !cfg_.alloc_prefix_ring ||
-        cfg_.prefix_ring_gib!=8 || cfg_.arena_context_tokens!=262144 || cfg_.vram_kv_cap_override!=262144 ||
-        !cfg_.mtp_kv_cap_explicit || cfg_.mtp_kv_cap!=262144 ||
-        (trim_.tape && !w5_trim::flag(std::getenv("NEFON_QSA_Q_F16_DIRECT")))))
-        throw std::invalid_argument("W5 trim expects RDNA3/body K4V2/packed native MTP, actual 262144, PP2048, one slot, RAM ring8GiB and direct F16 Q for replay");
+    const bool body_packed = kv_mode != kvarn::KVarNMode::OFF;
+    if (trim_.rotor && (!body_packed || !mtp_packed_requested))
+        throw std::invalid_argument("shared rotor requires KVarN for both main and MTP KV");
+    if (trim_.any() && (!compact_scratch || !cfg_.alloc_prefix_ring || cfg_.vram_arena_mib ||
+        cfg_.prefix_ring_gib!=8 || !w5_trim::linked_capacity(cfg_.arena_context_tokens,
+            cfg_.vram_kv_cap_override, cfg_.mtp_kv_cap_explicit ? cfg_.mtp_kv_cap : 0) ||
+        (trim_.tape && body_packed && !w5_trim::flag(std::getenv("NEFON_QSA_Q_F16_DIRECT")))))
+        throw std::invalid_argument("W5 trim requires gfx1100, automatic arena, matching 256..262144 context and KV caps, PP2048, one slot, RAM ring 8 GiB and direct F16 Q for KVarN replay");
     const size_t desired_scratch_bytes = compact_scratch ? kCompactScratchBytes : (cfg_.max_prefill_chunk > 1024)
         ? (cfg_.min_vram ? (720ULL << 20) : (768ULL << 20))
         : (cfg_.min_vram ? (432ULL << 20) : (480ULL << 20));
@@ -1675,12 +1678,17 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                              avail.safe_free_bytes,largest,avail.fresh_segment_budget_bytes,avail.largest_owned_tail_bytes,
                              avail.reserve_bytes,before);
             if (trim_.any()) {
+                const size_t target_pages = (static_cast<size_t>(request) + mtp_link::page_tokens - 1) / mtp_link::page_tokens;
                 std::fprintf(stderr,"[W5 VRAM pre-KV] mask=%d%d%d chosen=%s pages=%zu target_pool_bytes=%zu fixed_physical=%zu fixed_logical=%zu bytes_request=%zu\n",
                              int(trim_.lazy),int(trim_.rotor),int(trim_.tape),mtp_link::name(c.format),c.allocation.pages,
-                             mtp_link::joint_bytes(kv_link_format(kv_mode),c.format,1024,layout),before,used_before,c.allocation.total_bytes);
-                if (avail.reserve_bytes!=(384ull<<20) || c.allocation.pages!=1024 ||
-                    c.allocation.total_tokens!=262144 || c.allocation.resident_tokens!=262144)
-                    throw std::runtime_error("W5 trim exact KV/384 MiB reserve gate failed before allocation");
+                             mtp_link::joint_bytes(kv_link_format(kv_mode),c.format,target_pages,layout),before,used_before,c.allocation.total_bytes);
+                if (avail.reserve_bytes!=(384ull<<20))
+                    throw std::runtime_error("W5 trim requires a 384 MiB VRAM reserve");
+                if (c.allocation.pages!=target_pages || c.allocation.total_tokens!=request ||
+                    c.allocation.resident_tokens!=request)
+                    throw std::runtime_error("W5 trim requested " + std::to_string(request) +
+                        " tokens but the protected KV budget fits " + std::to_string(c.allocation.resident_tokens) +
+                        ". Reduce kv_cache.capacity_tokens or use a smaller KV format.");
             }
             if (cfg_.mtp_kv_cap_explicit && cfg_.mtp_kv_cap!=c.allocation.resident_tokens)
                 throw std::invalid_argument("--mtp-kv-cap must match final resident main KV capacity ("+
@@ -2811,7 +2819,6 @@ const float* HyperFoldEngine::forward_tokens(
             // is before fork, and join is before reduce and ring capture.
             if (shared_prefill_aux && mac_prefill_aux::engine_supported(
                     true, chunk, cfg_.max_prefill_chunk, max_batch_slots_,
-                    kv_.kvarn_mode == kvarn::KVarNMode::K4V2,
                     hooks || qsa_probe_hooks || dflash2_.loaded() || photon_.loaded ||
                         tier2_kv_.enabled || host_dma_.has_visual_embedding_override())) {
                 const bool used = launch_mac_prefill_shared_aux(
@@ -2889,7 +2896,7 @@ const float* HyperFoldEngine::forward_tokens(
                 const int feed_n = std::min(chunk - 1, mtp_kv_.token_limit() - mtp_kv_.seq_len);
                 static const bool seed_opt = w4_mtp_option("NEFON_MTP_QSA_SEED_ONLY");
                 const bool seed = seed_opt && !hooks && !tier2_kv_.enabled && !photon_.loaded &&
-                                  !has_dflash2() && !has_dfly2() && w4_mtp_k4v2(weights_, kv_);
+                                  !has_dflash2() && !has_dfly2() && w4_mtp_head_supported(weights_);
                 launch_mtp_prefill_chunk(
                     d_streams_, tokens + offset + 1, feed_n, mtp_kv_.seq_len,
                     weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_,
@@ -6000,7 +6007,7 @@ void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse, int sl_mode)
     static const bool top1_opt = w4_mtp_option("NEFON_MAC_DRAFT_TOP1_EXACT");
     const bool top1 = top1_opt && sl_on && draft_k <= 3 && mtp_margin_threshold_ == 0.f &&
                       !tier2_kv_.enabled && !photon_.loaded && !has_dflash2() && !has_dfly2() &&
-                      w4_mtp_k4v2(weights_, kv_);
+                      w4_mtp_head_supported(weights_);
     uint8_t top1_steps=0;
 
     for (int k = 0; k < draft_k; ++k) {
@@ -6258,7 +6265,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
         static const bool refresh_opt = w4_mtp_option("NEFON_MAC_MTP_ACCEPTED_SEED_ONLY");
         const bool refresh = refresh_opt && actual_draft_k >= 1 && actual_draft_k <= 3 &&
                              !tier2_kv_.enabled && !photon_.loaded && !has_dflash2() && !has_dfly2() &&
-                             w4_mtp_k4v2(weights_, kv_);
+                             w4_mtp_head_supported(weights_);
         launch_mtp_prefill_chunk(
             d_verify_streams_, verify_tokens + 1, refresh_n, mtp_base_pos + 1,
             weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_,

@@ -74,10 +74,27 @@ with tempfile.TemporaryDirectory() as tmp:
     check({'server.port':8123},['--port 8123'],opts=['--preset','auto'])
     check(expected=['--port 8080'],opts=['--preset','auto','--port','8080'])
     check({'server.max_batch':2},invalid=True)
-    check({'kv_cache.capacity_tokens':131072},['--mtp-kv-cap 131072','--vram-kv-cap 131072','--max-context 131072','trim_mask=000','--port 8080'])
-    check({'kv_cache.main_type':'int8','kv_cache.mtp_type':'int8'},['--kv-cache int8','--mtp-kv-cache int8','trim_mask=000'])
-    check({'kv_cache.mtp_type':'kvarn-k4v4'},['mtp=kvarn-k4v4','--port 8080'])
-    check({'kv_cache.mtp_type':'auto'},['mtp=auto'])
+    check({'kv_cache.capacity_tokens':131072},['--mtp-kv-cap 131072','--vram-kv-cap 131072','--max-context 131072','trim_mask=111','gaad=on','--port 8080'])
+    for body in ('kvarn-k4v2','kvarn-k4v4','int8'):
+        for mtp in ('kvarn-k4v2','kvarn-k4v4','int8','auto'):
+            config={'kv_cache.main_type':body,'kv_cache.mtp_type':mtp}
+            trim='101' if 'int8' in (body,mtp) else '111'
+            expect=['--kv-cache '+body,'--mtp-kv-cache '+mtp,'trim_mask='+trim,
+                    'NEFON_W5_SHARE_MTP_ROTOR='+trim[1],'NEFON_GAAD_LITE=1',
+                    'opt_mask=1111','--port 8080','--mtp-kv-cap 262144']
+            same_settings(check(config,expect),check(config,expect,mia=True))
+            check(config,['gaad=off','opt_mask=0000'],opts=['--preset','safe'])
+            check(config,['gaad=off'],opts=['--vram-canaries'])
+            if trim=='101':
+                check(config,opts=['--vram-trim-mask','111'],invalid=True)
+    both_int8={'kv_cache.main_type':'int8','kv_cache.mtp_type':'int8'}
+    check({**both_int8,'kv_cache.max_context':131072,'qsa.q_f16_direct':0},
+          ['--max-context 131072','trim_mask=101','gaad=on'])
+    check({**both_int8,'vram.arena_mib':23000},['trim_mask=000','gaad=off'])
+    check({'kv_cache.capacity_tokens':262145,'kv_cache.max_context':262145},
+          ['trim_mask=000','gaad=off'])
+    check(opts=['--mtp-format','int8'],expected=['trim_mask=101','gaad=on'])
+    check(opts=['--preset','k4v4'],expected=['--mtp-kv-cache kvarn-k4v4','gaad=on'])
     check({'prefix_cache.ram_gib':4,'prefix_cache.kv_percent':75},['--prefix-ring-gib 4 --prefix-kv-pct 75'])
     check({'prefix_cache.enabled':0},['--no-prefix-ring','trim_mask=000'])
     out=check({'mtp.enabled':0,'server.max_batch':2},['--max-batch 2','mtp=off','trim_mask=000'])

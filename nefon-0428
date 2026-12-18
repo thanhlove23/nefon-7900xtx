@@ -7,8 +7,8 @@ usage() {
     cat <<'EOF'
 nefon-0428 [--print-profile | --start] [--preset performance|safe|auto|k4v4|experimental] [--opt-mask 1111] [--port N] [--gaad on|off]
 nefon-0428 --version
-Diagnostic options: --vram-trim-mask LRS [--vram-canaries] [--mtp-format kvarn-k4v2|kvarn-k4v4]
-LRS toggles lazy omission/shared rotor/replay relocation (each 0 or 1); default 111.
+Diagnostic options: --vram-trim-mask LRS [--vram-canaries] [--mtp-format int8|kvarn-k4v2|kvarn-k4v4]
+LRS toggles lazy omission/shared rotor/replay relocation (each 0 or 1); default 111, or 101 with INT8.
 The four optimization bits are prompt seed, accepted refresh, draft Top-1, and MoE shared AUX.
 Canaries synchronize device operations: correctness receipts only, never timing; normally OFF.
 Short GaaD K=5 defaults ON for standard performance, OFF otherwise. --gaad off preserves the baseline sampling path.
@@ -54,7 +54,7 @@ while (($#)); do
             case $1 in
                 --opt-mask) [[ $2 =~ ^[01]{4}$ ]] || die 'option mask must be four bits'; opt_override=$2 ;;
                 --vram-trim-mask) [[ $2 =~ ^[01]{3}$ ]] || die 'VRAM trim mask must be three bits'; trim_mask=$2 ;;
-                --mtp-format) case $2 in kvarn-k4v2|kvarn-k4v4) mtp_override=$2 ;; *) die 'expected a packed MTP format' ;; esac ;;
+                --mtp-format) case $2 in int8|kvarn-k4v2|kvarn-k4v4) mtp_override=$2 ;; *) die 'expected int8 or a packed MTP format' ;; esac ;;
             esac
             shift 2 ;;
         --preset|--port)
@@ -119,7 +119,7 @@ owners=$(ls -A /sys/class/kfd/kfd/proc) || die 'cannot read KFD ownership'
 bound=$(ss -H -ltn "sport = :$port") || die 'cannot check listener'
 [[ -z $bound ]] || die "port $port in use; no changes made"
 if [[ $gaad == on ]]; then
-# Five settled startup samples; preserve the established trim-111 V2 gate.
+# Five settled startup samples; preserve the established VRAM floor.
 free_samples=()
 for i in {1..5}; do
     read -r used < "$gpu/mem_info_vram_used"
@@ -133,7 +133,7 @@ for free in "${free_samples[@]}"; do
     if ((free > max_free)); then max_free=$free; fi
 done
 ((min_free >= 23578*1048576 && max_free - min_free <= 4*1048576)) ||
-    die 'VRAM not settled above the trim-111 23578 MiB launch gate'
+    die 'VRAM not settled above the 23578 MiB launch gate'
 [[ -z $(ls -A /sys/class/kfd/kfd/proc) && -z $(ss -H -ltn "sport = :$port") ]] ||
     die 'GPU or test listener changed during admission'
 fi

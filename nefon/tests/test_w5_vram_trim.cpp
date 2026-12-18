@@ -10,17 +10,28 @@ int main() {
     constexpr int n=262144;
     constexpr size_t p=1024;
     static_assert(kv::body_lazy_bytes==3277056);
-    for (F f : {F::K4V2,F::K4V4}) {
-        const auto original=kv::joint_bytes(F::K4V2,f,p);
-        for (bool lazy:{false,true}) for (bool share:{false,true}) {
-            const kv::Layout l{!lazy,!share};
-            const size_t b=kv::joint_bytes(F::K4V2,f,p,l);
-            assert(original-b==size_t(lazy)*3277056u+size_t(share)*4194304u);
-            const auto c=kv::choose(kv::name(f),F::K4V2,n,n,0,b,{},l);
-            assert(c.allocation.pages==p && c.allocation.layout.body_lazy_metadata==!lazy);
-            assert(c.allocation.layout.mtp_private_rotor==!share);
-            assert(c.allocation.main_bytes+c.allocation.mtp_bytes==b);
-            assert(kv::choose(kv::name(f),F::K4V2,n,n,0,b-1,{},l).allocation.pages==p-1);
+    static_assert(w::linked_capacity(262144,262144,262144));
+    static_assert(w::linked_capacity(131072,131072,131072));
+    static_assert(!w::linked_capacity(262145,262145,262145));
+    static_assert(!w::linked_capacity(255,255,255));
+    static_assert(!w::linked_capacity(262144,131072,262144));
+    static_assert(!w::linked_capacity(262144,262144,0));
+    for (F body : {F::Int8,F::K4V2,F::K4V4}) for (F f : {F::Int8,F::K4V2,F::K4V4}) {
+        for (int cap : {256,131072,150001,262144}) {
+            const size_t pages=(cap+kv::page_tokens-1)/kv::page_tokens;
+            const auto original=kv::joint_bytes(body,f,pages);
+            for (bool lazy:{false,true}) for (bool share:{false,true}) {
+                if (share && (!kv::packed(body) || !kv::packed(f))) continue;
+                const kv::Layout layout{!lazy,!share};
+                const size_t bytes=kv::joint_bytes(body,f,pages,layout);
+                assert(original-bytes==size_t(lazy)*3277056u+size_t(share)*4194304u);
+                const auto c=kv::choose(kv::name(f),body,cap,cap,0,bytes,{},layout);
+                assert(c.allocation.pages==pages && c.allocation.layout.body_lazy_metadata==!lazy);
+                assert(c.allocation.resident_tokens==cap && c.allocation.total_tokens==cap);
+                assert(c.allocation.layout.mtp_private_rotor==!share);
+                assert(c.allocation.main_bytes+c.allocation.mtp_bytes==bytes);
+                if (pages>1) assert(kv::choose(kv::name(f),body,cap,cap,0,bytes-1,{},layout).allocation.pages==pages-1);
+            }
         }
     }
     const kv::Layout l{false,false};

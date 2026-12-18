@@ -16,9 +16,8 @@ inline constexpr bool rows_supported(int rows) {
 }
 
 inline constexpr bool engine_supported(bool opt_in, int rows, int chunk_cap, int slots,
-                                       bool k4v2, bool incompatible) {
-    return opt_in && rows_supported(rows) && chunk_cap == 2048 && slots == 1 &&
-           k4v2 && !incompatible;
+                                       bool incompatible) {
+    return opt_in && rows_supported(rows) && chunk_cap == 2048 && slots == 1 && !incompatible;
 }
 
 inline constexpr bool routed_widths(int gate, int up, int down, bool mcg) {
