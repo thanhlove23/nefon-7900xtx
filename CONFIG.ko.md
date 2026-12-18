@@ -14,28 +14,25 @@ Mia는 `./nefon-0428-mia`, MACaQ는 `./nefon-0428`으로 실행합니다. 두 �
 
 | 실행기 | 모델 폴더 | 기본 캐시와 문맥 | 기본 주소 |
 |---|---|---|---|
-| `./nefon-0428-mia` | `mia.path` | K4V4 / K4V4, 262,144토큰 | `127.0.0.1:8080` |
+| `./nefon-0428-mia` | `mia.path` | K4V2 / K4V2, 262,144토큰 | `127.0.0.1:8080` |
 | `./nefon-0428` | `model.path` | K4V2 / K4V2, 262,144토큰 | `127.0.0.1:8080` |
 
-Mia 실행기는 MCG 빌드를 선택하고 `mia` 그룹에서 이름과 캐시 설정을 읽습니다. Mia는 safe 모드로 실행하며 MACaQ와 같은 `server.port`를 사용합니다. MACaQ용 성능 마스크와 VRAM 절약, GaaD를 끄고 나머지 공통 설정은 유지합니다. 두 모델 모두 본체와 MTP에 각각 262,144토큰을 요청합니다. 실제 할당량은 서버 시작 후 `/health`에서 확인하세요. 기존 설정 파일에 `mia`가 없으면 아래 그룹을 추가하세요.
+두 실행기는 모델 경로, API 모델 ID, 코드북 빌드만 다릅니다. `mia`에는 `path`와 `id`만 둡니다. 두 모델이 `kv_cache`와 모든 성능 옵션, 명령행 옵션을 공유합니다. 기존 `mia`에 남아 있는 `main_type`, `mtp_type`, `capacity_tokens`는 경고 후 무시합니다. Mia를 업데이트할 때는 MCG 바이너리도 다시 빌드하세요.
 
-설정 사본은 `NEFON_CONFIG`로 지정합니다. 두 실행기가 같은 GPU를 사용하므로 한 번에 하나만 실행하세요. MACaQ의 기본 절약 프로필은 가용 VRAM 23,578MiB 이상이 필요한 텍스트 전용 구성입니다. BF16 n-gram 테이블을 RAM에 올리면 약 38GiB가 추가로 필요합니다.
+설정 사본은 `NEFON_CONFIG`로 지정합니다. 두 실행기가 같은 GPU를 사용하므로 한 번에 하나만 실행하세요. 두 모델의 기본 절약 프로필은 가용 VRAM 23,578MiB 이상이 필요한 텍스트 전용 구성입니다. BF16 n-gram 테이블을 RAM에 올리면 약 38GiB가 추가로 필요합니다.
 
 ## config.json 전체 항목
 
 ```text
 {
   "preset": "performance",          # performance는 아래 최적화 값을 사용합니다. safe는 Seed·Refresh·Top-1·공유 전문가 AUX와 GaaD를 끕니다.
-  "model": {                        # 서버가 읽을 모델과 클라이언트에 표시할 이름을 설정합니다.
+  "model": {                        # MACaQ의 모델 경로와 API 이름을 설정합니다.
     "path": "/path/to/models/Qwen4-35B-A3B-MACaQ-R-EXL3",  # 호환 모델의 절대 경로입니다. config.json, tiktoken.model과 가중치 파일이 있는 폴더를 지정합니다.
     "id": "qwen4-35b-a3b-macaq-r-exl3"  # API 요청에 쓰는 모델 이름입니다. 이름만 바꿔도 불러오는 가중치는 그대로입니다.
   },
-  "mia": {                          # Mia 전용 MCG 설정입니다. MACaQ 실행 시에는 사용하지 않습니다.
+  "mia": {                          # Mia의 모델 경로와 API 이름을 설정합니다.
     "path": "/path/to/models/Qwen4-35B-A3B-EXL3-24GB",  # Mia 가중치와 tiktoken.model이 있는 폴더의 절대 경로입니다.
-    "id": "qwen4-35b-a3b-exl3-24gb",  # Mia 서버가 API에 표시할 모델 이름입니다.
-    "main_type": "kvarn-k4v4",      # Mia 본체의 KV 형식입니다. int8, kvarn-k4v2 또는 kvarn-k4v4를 선택합니다.
-    "mtp_type": "kvarn-k4v4",       # Mia MTP 캐시 형식입니다. 본체와 같은 세 형식에 auto도 지원합니다.
-    "capacity_tokens": 262144       # Mia 전용 문맥과 캐시별 토큰 용량입니다. 최소 256이며 VRAM이 부족하면 낮추세요.
+    "id": "qwen4-35b-a3b-exl3-24gb"   # Mia 서버가 API에 표시할 모델 이름입니다.
   },
   "server": {                       # 서버 접속 주소, 동시 처리 수, 요청 한 건의 출력과 추론 한도를 정합니다.
     "host": "127.0.0.1",            # 이 실행기는 127.0.0.1만 허용합니다. 같은 컴퓨터에서만 바로 접속할 수 있습니다.
@@ -146,7 +143,7 @@ OpenAI 호환 요청에서 `think_budget_from_effort`를 `1`로 바꾸고 요청
 
 ### 캐시 크기를 바꿀 때
 
-- **문맥 길이 변경** — Mia는 `mia.capacity_tokens`를 사용합니다. MACaQ는 `kv_cache.capacity_tokens`와 `kv_cache.max_context` 중 작은 값을 사용합니다.
+- **문맥 길이 변경** — 두 모델 모두 `kv_cache.capacity_tokens`와 `kv_cache.max_context` 중 작은 값을 사용합니다.
 - **이전 요청을 더 많이 재사용하려면** `prefix_cache.ram_gib`로 시스템 RAM 총량을, `kv_percent`로 KV 데이터와 순환 상태의 비율을 조절합니다. 이 설정으로 GPU의 문맥 한도가 늘어나지는 않습니다.
 - **검증 환경의 기동 로그**에서 8GiB와 67은 KV 약 5.33GiB, 상태 약 2.67GiB를 배정했습니다. 실제 슬롯은 2,048토큰짜리 KV 청크 384개와 상태 복원 지점 44개입니다. 여러 요청의 블록을 보관하는 공간이므로 청크 합계를 한 요청의 문맥 길이로 해석하면 안 됩니다.
 

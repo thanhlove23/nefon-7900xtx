@@ -1,4 +1,4 @@
-// Host-side policy and enqueue lifetime for opt-in native MACaQ prefill.
+// Host-side policy and enqueue lifetime for opt-in native MACaQ and Mia prefill.
 #pragma once
 
 #include <cstddef>
@@ -22,12 +22,13 @@ inline constexpr bool engine_supported(bool opt_in, int rows, int chunk_cap, int
 }
 
 inline constexpr bool routed_widths(int gate, int up, int down, bool mcg) {
-    return !mcg && (gate == 4 || gate == 5) && up == gate && (down == 5 || down == 6);
+    if (mcg) return gate == 4 && up == 4 && down == 4;
+    return (gate == 4 || gate == 5) && up == gate && (down == 5 || down == 6);
 }
 
-inline constexpr bool shared_width(int in, int out, int bits, bool mcg,
+inline constexpr bool shared_width(int in, int out, int bits, bool mcg, bool routed_mcg,
                                    int wanted_in, int wanted_out) {
-    return !mcg && bits == 8 && in == wanted_in && out == wanted_out;
+    return mcg == routed_mcg && bits == 8 && in == wanted_in && out == wanted_out;
 }
 
 inline constexpr bool streams_supported(bool available, bool distinct,

@@ -6,10 +6,7 @@
   },
   "mia": {
     "path": "/path/to/models/Qwen4-35B-A3B-EXL3-24GB",
-    "id": "qwen4-35b-a3b-exl3-24gb",
-    "main_type": "kvarn-k4v4",
-    "mtp_type": "kvarn-k4v4",
-    "capacity_tokens": 262144
+    "id": "qwen4-35b-a3b-exl3-24gb"
   },
   "server": {
     "host": "127.0.0.1",

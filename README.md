@@ -71,7 +71,7 @@ In the repository’s `config.json`, set the path for your model to the **absolu
 | Mia | `mia.path` | `./nefon-0428-mia --print-profile` | `./nefon-0428-mia` |
 | MACaQ | `model.path` | `./nefon-0428 --print-profile` | `./nefon-0428` |
 
-Both models default to a 262,144-token context and `http://127.0.0.1:8080`. Change `server.port` in `config.json` to set the shared port. Stop the running server before switching models. `--print-profile` displays the effective settings without starting a server. See the [field-by-field guide](CONFIG.md) for cache formats, capacities, ports and performance switches.
+Both launchers share all cache and performance settings. Defaults are `performance`, K4V2 for both main and MTP caches, `opt_mask=1111`, `trim_mask=111` and GaaD on. Both models default to a 262,144-token context and `http://127.0.0.1:8080`. Change `server.port` in `config.json` to set the shared port. Stop the running server before switching models. `--print-profile` displays the effective settings without starting a server. See the [field-by-field guide](CONFIG.md) for cache formats, capacities, ports and performance switches.
 
 ## Credits
 

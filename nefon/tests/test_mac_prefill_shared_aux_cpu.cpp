@@ -102,9 +102,12 @@ int main() {
           bounded_linear_limit(1535, 900ull << 20) == (640ull << 20), "actual allocator capacity");
     check(routed_widths(4,4,6,false) && routed_widths(5,5,5,false) &&
           !routed_widths(3,3,4,false) && !routed_widths(4,5,6,false) &&
-          !routed_widths(4,4,6,true), "no MCG, unmatched native widths");
-    check(shared_width(2048,512,8,false,2048,512) && !shared_width(2048,512,6,false,2048,512) &&
-          !shared_width(512,2048,8,true,512,2048), "exact MAC shared geometry");
+          !routed_widths(4,4,6,true) && routed_widths(4,4,4,true) &&
+          !routed_widths(4,4,4,false) && !routed_widths(3,3,3,true), "native routed widths");
+    check(shared_width(2048,512,8,false,false,2048,512) && !shared_width(2048,512,6,false,false,2048,512) &&
+          shared_width(512,2048,8,true,true,512,2048) &&
+          !shared_width(512,2048,8,true,false,512,2048) &&
+          !shared_width(512,2048,8,true,true,2048,512), "shared geometry and codebook");
     check(streams_supported(true, true, true, true) && !streams_supported(false, true, true, true) &&
           !streams_supported(true, false, true, true) && !streams_supported(true, true, false, true) &&
           !streams_supported(true, true, true, false), "main/aux capture and handle guards");

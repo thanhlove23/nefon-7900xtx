@@ -32,25 +32,39 @@ with tempfile.TemporaryDirectory() as tmp:
     assert signature(check(legacy=True)) == signature(a)
     check(mia=True, legacy=True, invalid=True)
     profile = check(mia=True, expected=['build-mia/nefon-serve', 'codebook=MCG',
-        'opt_mask=0000', 'trim_mask=000', 'gaad=off', '--port 8080',
-        '--model-id qwen4-35b-a3b-exl3-24gb', '--kv-cache kvarn-k4v4',
-        '--mtp-kv-cache kvarn-k4v4', '--mtp-kv-cap 262144',
+        'opt_mask=1111', 'trim_mask=111', 'gaad=on', '--port 8080',
+        '--model-id qwen4-35b-a3b-exl3-24gb', '--kv-cache kvarn-k4v2',
+        '--mtp-kv-cache kvarn-k4v2', '--mtp-kv-cap 262144',
         '--max-context 262144', '--vram-kv-cap 262144'])
-    assert 'NEFON_GAAD_LITE=1' not in profile
     assert 'MACaQ-R' not in profile
-    custom = {'mia.path':'/models/Mia with spaces', 'mia.capacity_tokens':65536,
-              'mia.main_type':'int8', 'mia.mtp_type':'int8', 'mia.id':'mia-test'}
-    out = check(custom, ['--max-context 65536', '--vram-kv-cap 65536', '--mtp-kv-cap 65536',
-                         '--kv-cache int8','--mtp-kv-cache int8','--model-id mia-test'], mia=True)
+    def same_settings(mac, mia):
+        mac_env, mac_args = signature(mac)
+        mia_env, mia_args = signature(mia)
+        for flag in ('--model', '--model-id'):
+            i = mac_args.index(flag) + 1
+            assert mac_args[i] != mia_args[i]
+            mia_args[i] = mac_args[i]
+        assert mac_env == mia_env and mac_args == mia_args
+    same_settings(a, profile)
+    custom = {'mia.path':'/models/Mia with spaces', 'mia.id':'mia-test'}
+    out = check(custom, ['--model-id mia-test'], mia=True)
     assert signature(out)[1][1] == custom['mia.path']
     assert signature(check(custom)) == signature(a)
+    old = {'mia.capacity_tokens':131072, 'mia.main_type':'kvarn-k4v4', 'mia.mtp_type':'kvarn-k4v4'}
+    assert signature(check(old, mia=True)) == signature(profile)
+    for changes in ({'kv_cache.capacity_tokens':65536}, {'kv_cache.max_context':32768},
+                    {'kv_cache.main_type':'int8','kv_cache.mtp_type':'int8'},
+                    {'mtp.enabled':0,'prefix_cache.tail_cache':1}, {'gaad.max_k':3}):
+        same_settings(check(changes), check(changes, mia=True))
     check(mia=True,opts=['--port','8080'],expected=['--port 8080'])
     check({'server.port':8123},mia=True,expected=['--port 8123'])
     check({'server.port':8123},mia=True,opts=['--port','8080'],expected=['--port 8080'])
     check(mia=True,opts=['--port','65536'],invalid=True)
-    for opts in (['--preset','performance'],['--gaad','on'],['--opt-mask','1111']):
-        check(mia=True,opts=opts,invalid=True)
-    for changes in ({'mia.path':'relative'},{'mia.capacity_tokens':True},{'mia.main_type':'auto'}):
+    for opts in (['--preset','performance'],['--preset','safe'],['--gaad','on'],['--gaad','off'],
+                 ['--opt-mask','0110'],['--vram-trim-mask','110'],['--vram-canaries'],
+                 ['--mtp-format','kvarn-k4v4']):
+        same_settings(check(opts=opts), check(mia=True,opts=opts))
+    for changes in ({'mia.path':'relative'},{'mia.typo':1},{'mia.id':''}):
         check(changes,mia=True,invalid=True)
     check(expected=['gaad=off','opt_mask=0000'],opts=['--preset','safe'])
     check(expected=['gaad=off','opt_mask=1111'],opts=['--gaad','off'])
@@ -82,5 +96,6 @@ with tempfile.TemporaryDirectory() as tmp:
         for key,val in fields.items():
             if val not in (0,1) or key in ('device','max_batch','arena_mib','tail_cache'): continue
             out=check({group+'.'+key:1-val})
+            same_settings(out, check({group+'.'+key:1-val}, mia=True))
             assert signature(out)!=signature(a),(group,key)
 print(count,'checks passed')

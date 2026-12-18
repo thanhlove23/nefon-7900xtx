@@ -44,7 +44,7 @@ namespace {
 constexpr size_t kCompactScratchBytes = 560ULL << 20;
 
 bool w4_mtp_option(const char* name) {
-#if defined(NEFON_HIP_WMMA_GFX1100) && !defined(NEFON_MCG)
+#if defined(NEFON_HIP_WMMA_GFX1100)
     return w4_mtp::enabled(std::getenv(name)) &&
            !std::getenv("HF_DIAG_PRINT_TOPK") && !std::getenv("HF_DIAG_PROFILE_DECODE") &&
            !std::getenv("HF_DIAG_PROFILE_PREFILL");
@@ -54,7 +54,7 @@ bool w4_mtp_option(const char* name) {
 #endif
 }
 
-bool w4_mtp_mac_k4v2(const Qwen4ModelWeights& w, const QsaPagedKvCache& main_kv) {
+bool w4_mtp_k4v2(const Qwen4ModelWeights& w, const QsaPagedKvCache& main_kv) {
     return w.lm_head.bits == 8 && w.lm_head.in_features == ModelConfig::HIDDEN_SIZE &&
            w.lm_head.out_features == ModelConfig::VOCAB_SIZE &&
            main_kv.kvarn_mode == kvarn::KVarNMode::K4V2;
@@ -2804,7 +2804,7 @@ const float* HyperFoldEngine::forward_tokens(
             prof_end(t_hc_ms);
 
             prof_begin();
-#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX1100) && !defined(NEFON_MCG)
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX1100)
             static const bool shared_prefill_aux =
                 mac_prefill_aux::enabled(std::getenv("NEFON_MAC_PREFILL_SHARED_AUX"));
             // Prefix restore/capture enqueues on stream_compute_. The producer
@@ -2889,7 +2889,7 @@ const float* HyperFoldEngine::forward_tokens(
                 const int feed_n = std::min(chunk - 1, mtp_kv_.token_limit() - mtp_kv_.seq_len);
                 static const bool seed_opt = w4_mtp_option("NEFON_MTP_QSA_SEED_ONLY");
                 const bool seed = seed_opt && !hooks && !tier2_kv_.enabled && !photon_.loaded &&
-                                  !has_dflash2() && !has_dfly2() && w4_mtp_mac_k4v2(weights_, kv_);
+                                  !has_dflash2() && !has_dfly2() && w4_mtp_k4v2(weights_, kv_);
                 launch_mtp_prefill_chunk(
                     d_streams_, tokens + offset + 1, feed_n, mtp_kv_.seq_len,
                     weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_,
@@ -6000,7 +6000,7 @@ void HyperFoldEngine::capture_mtp_graph(int draft_k, int is_sparse, int sl_mode)
     static const bool top1_opt = w4_mtp_option("NEFON_MAC_DRAFT_TOP1_EXACT");
     const bool top1 = top1_opt && sl_on && draft_k <= 3 && mtp_margin_threshold_ == 0.f &&
                       !tier2_kv_.enabled && !photon_.loaded && !has_dflash2() && !has_dfly2() &&
-                      w4_mtp_mac_k4v2(weights_, kv_);
+                      w4_mtp_k4v2(weights_, kv_);
     uint8_t top1_steps=0;
 
     for (int k = 0; k < draft_k; ++k) {
@@ -6258,7 +6258,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
         static const bool refresh_opt = w4_mtp_option("NEFON_MAC_MTP_ACCEPTED_SEED_ONLY");
         const bool refresh = refresh_opt && actual_draft_k >= 1 && actual_draft_k <= 3 &&
                              !tier2_kv_.enabled && !photon_.loaded && !has_dflash2() && !has_dfly2() &&
-                             w4_mtp_mac_k4v2(weights_, kv_);
+                             w4_mtp_k4v2(weights_, kv_);
         launch_mtp_prefill_chunk(
             d_verify_streams_, verify_tokens + 1, refresh_n, mtp_base_pos + 1,
             weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_,

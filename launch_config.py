@@ -52,15 +52,21 @@ except (ValueError, OSError) as exc:
 formats = ("int8","kvarn-k4v2","kvarn-k4v4")
 mia = None
 if isinstance(cfg, dict) and "mia" in cfg:
-    mia = group("mia", path=str, id=str, main_type=formats, mtp_type=(*formats,"auto"),
-                capacity_tokens=range(256,2**31-256))
+    # Older launchers stored independent KV overrides here. Never let them
+    # shadow the shared cache settings, even when loading an older file.
+    if isinstance(cfg["mia"], dict):
+        old_keys = {"main_type", "mtp_type", "capacity_tokens"} & cfg["mia"].keys()
+        if old_keys:
+            note("obsolete mia cache keys ignored. Use kv_cache for both models.")
+            for key in old_keys:
+                del cfg["mia"][key]
+    mia = group("mia", path=str, id=str)
     if not Path(mia["path"]).is_absolute():
         fail("mia.path must be an absolute model directory")
     del cfg["mia"]
 check_keys(cfg, "preset model server kv_cache prefix_cache vram mtp gaad ngram prefill moe qsa hc gdn", "config")
 if cfg["preset"] not in ("performance", "safe"):
     fail("preset must be performance or safe")
-preset_arg = preset
 preset = preset or cfg["preset"]
 if preset not in ("performance","safe","auto","experimental","k4v4"):
     fail("invalid preset")
@@ -89,15 +95,7 @@ gdn = group("gdn","bypass_scatter fused_conv_norm")
 if is_mia:
     if mia is None:
         fail("missing mia section in config.json")
-    if preset_arg or mask_arg or trim_arg or mtp_arg or int(probe) or gaad_arg != "auto":
-        fail("Mia uses the safe MCG profile. Set cache options in config.json under mia.")
-    preset = "safe"
     model = mia
-    kv.update({k: mia[k] for k in ("main_type", "mtp_type", "capacity_tokens")})
-    kv["max_context"] = mia["capacity_tokens"]
-    vram.update(trim_lazy=0, share_mtp_rotor=0, relocate_replay=0, canaries=0)
-    if prefix["tail_cache"]:
-        fail("disable prefix_cache.tail_cache for Mia")
 
 port = port_arg or str(server["port"])
 if not port.isascii() or not port.isdigit() or port.startswith("0") or len(port)>5 or int(port)>65535:

@@ -100,6 +100,7 @@ Exl3Linear load_exl3_linear(const SafetensorsLoader& loader, StaticGpuArena& are
     w.out_features = out_f;
 
     require_codebook(loader, prefix);
+    w.is_mcg = loader.has_tensor(prefix + ".mcg");
     const std::string tkey = prefix + ".trellis";
     const auto& tinfo = loader.get_info(tkey);
     w.bits = exl3_trellis_bits(tinfo.shape, tinfo.nbytes, in_f, out_f);
@@ -288,6 +289,8 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
     moe.shared_down = load_exl3_linear(loader, arena, prefix + ".shared_expert.down_proj",
                                        ModelConfig::SHARED_INTERMEDIATE, ModelConfig::HIDDEN_SIZE, stream);
 
+    // require_codebook checks every routed and shared projection against this build.
+    moe.is_mcg = moe.shared_gate.is_mcg;
     constexpr int E = ModelConfig::NUM_EXPERTS;
     constexpr size_t H  = ModelConfig::HIDDEN_SIZE;              // 2048
     constexpr size_t I  = ModelConfig::MOE_INTERMEDIATE;         // 512

@@ -2903,16 +2903,16 @@ static bool launch_moe_prefill_impl(
     const int max_tasks   = ModelConfig::NUM_EXPERTS + (total_pairs + task_tile_m - 1) / task_tile_m;
 
     bool overlap = false;
-#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX1100) && !defined(NEFON_MCG)
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX1100)
     const bool handles = scratch && work_bytes && stream && aux && fork && join;
     const bool distinct = stream != aux && fork != join;
     const auto no_cublas = [] {
         const char* value = std::getenv("HF_EXL3_CUBLAS");
         return !value || std::atoi(value) == 0;
     };
-    const auto native_shared = [](const Exl3Linear& w, int in, int out) {
+    const auto native_shared = [&moe](const Exl3Linear& w, int in, int out) {
         return w.trellis && w.suh && w.svh &&
-            mac_prefill_aux::shared_width(w.in_features, w.out_features, w.bits, w.is_mcg, in, out);
+            mac_prefill_aux::shared_width(w.in_features, w.out_features, w.bits, w.is_mcg, moe.is_mcg, in, out);
     };
     if (handles && distinct && mac_prefill_aux::rows_supported(M) &&
         no_cublas() &&
