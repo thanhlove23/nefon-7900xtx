@@ -6,12 +6,12 @@ if(NEFON_USE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES "gfx1150" CACHE STRING "AMD HIP target architectures")
     endif()
-    project(nefon VERSION 0.4.17 LANGUAGES C CXX HIP)
+    project(nefon VERSION 0.4.28 LANGUAGES C CXX HIP)
 else()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 86)
     endif()
-    project(nefon VERSION 0.4.17 LANGUAGES C CXX CUDA)
+    project(nefon VERSION 0.4.28 LANGUAGES C CXX CUDA)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -212,6 +212,21 @@ if(BUILD_TESTING)
     target_link_libraries(test_tool_call_params PRIVATE nefon_core)
     add_test(NAME tool_call_params COMMAND test_tool_call_params)
 
+    # The GaaD contract and real Qwen XML parsers run without nefon_core or weights.
+    add_executable(test_gaad_lite tests/test_gaad_lite.cpp
+        csrc/tokenizer/qwen4_chat_encoder.cpp csrc/tokenizer/qwen4_tokenizer.cpp)
+    target_include_directories(test_gaad_lite PRIVATE ${NEFON_INCLUDE_DIRS})
+    target_link_libraries(test_gaad_lite PRIVATE ${PCRE2_LIBRARIES})
+    add_test(NAME gaad_lite COMMAND test_gaad_lite)
+    if(NEFON_USE_HIP)
+        add_executable(test_verify_graph_cpu tests/test_verify_graph_cpu.cpp)
+        target_include_directories(test_verify_graph_cpu PRIVATE
+            ${NEFON_HIP_COMPAT_DIR} ${NEFON_INCLUDE_DIRS} ${hip_INCLUDE_DIRS})
+        target_compile_definitions(test_verify_graph_cpu PRIVATE __HIP_PLATFORM_AMD__=1)
+        target_compile_options(test_verify_graph_cpu PRIVATE -UNDEBUG)
+        add_test(NAME verify_graph_cpu COMMAND test_verify_graph_cpu)
+    endif()
+
     add_executable(test_prefix_disk_spill tests/test_prefix_disk_spill.cpp)
     target_link_libraries(test_prefix_disk_spill PRIVATE nefon_core)
     add_test(NAME prefix_disk_spill COMMAND test_prefix_disk_spill)
@@ -241,6 +256,10 @@ if(BUILD_TESTING)
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
+        if(NEFON_USE_HIP AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_test(NAME launcher_0428 COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_0428_config.py)
+        endif()
         add_test(NAME no_fork_or_shell
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_no_fork_or_shell.py
                          ${CMAKE_CURRENT_SOURCE_DIR}/csrc ${CMAKE_CURRENT_SOURCE_DIR}/include)

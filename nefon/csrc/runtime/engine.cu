@@ -4,6 +4,7 @@
 #include "photon_prefix_layout.hpp"
 #include "prefix_ring_cache.cuh"
 #include "session_policy.hpp"
+#include "verify_graph.cuh"
 #include "w4_feature_receipt.hpp"
 #if defined(NEFON_USE_HIP)
 #include "hip_uma_guard.hpp"
@@ -1807,22 +1808,10 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
             }
         }
         if (dflash2_.loaded()) {
-            static const int tree_max_m_init = []() {
-                const char* en = std::getenv("HF_DFLASH2_TREE");
-                if (en && std::atoi(en) == 0) return 8;
-                const char* s = std::getenv("HF_DFLASH2_TREE_MAX_M");
-#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
-                int v = s ? std::atoi(s) : 10;
-                return std::max(8, std::min(v, DualSlotRecurrentState::MAX_VERIFY_TOK));
-#else
-                return 8;
-#endif
-            }();
-            const int ver_m = std::max(2, std::min(cfg_.dfly2_draft_k + 1, 8));
-            const int precap_m = std::max(ver_m, tree_max_m_init);
+            // Wider packet graphs are useful only for actual Branch B requests.
             for (int s = 0; s < 2; ++s) {
                 for (int sp = 0; sp < 2; ++sp) {
-                    for (int m = 2; m <= precap_m; ++m) {
+                    for (int m = 2; m <= verify_graph::max_linear_m; ++m) {
                         capture_verify_graph(s, m, sp);
                     }
                 }
@@ -1965,15 +1954,19 @@ void HyperFoldEngine::capture_batch_graph(int B, int is_sparse) {
 
 void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
     auto trim_scratch = trim_scope(TrimVerify);
-    if (graph_ver_exec_[slot][M][is_sparse] != nullptr) return;
-    const int saved_committed = state_.committed;
-    const int saved_working   = state_.working;
-    state_.committed = slot;
-    state_.working   = 1 - slot;
+    auto& exec = graph_ver_exec_[slot][M][is_sparse];
+    if (exec) return;
+    verify_graph::capture(exec, stream_compute_, state_, slot, [&] { enqueue_verify_packet(M, is_sparse); });
+    if (exec && trim_.probe) {
+        std::fprintf(stderr, "[W5 VRAM capture] phase=verify_capture pp=%zu prefix=%zu m1=%zu mtp=%zu verify=%zu\n",
+                     trim_peaks_[TrimPP], trim_peaks_[TrimPrefix], trim_peaks_[TrimM1],
+                     trim_peaks_[TrimMtp], trim_peaks_[TrimVerify]);
+    }
+}
 
-    cudaGraph_t graph = nullptr;
-    HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
-
+// Reuse the recorded operations on fallback. Linear prefetch would lose the
+// fork-specific n-grams and d_branch_b_idx for a tree verification.
+void HyperFoldEngine::enqueue_verify_packet(int M, int is_sparse) {
     launch_expand_streams_bf16_to_f32(d_ver_pkt_->embed, d_streams_, M, stream_compute_);
 
     const float* pend_y = nullptr;
@@ -2045,14 +2038,6 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
                                   cudaMemcpyDeviceToDevice, stream_compute_));
     launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, M, stream_compute_);
     apply_foreign_logit_penalty(d_logits_, M);
-
-    HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
-    HF_CUDA_CHECK(cudaGraphInstantiate(&graph_ver_exec_[slot][M][is_sparse], graph, nullptr, nullptr, 0));
-    HF_CUDA_CHECK(cudaGraphDestroy(graph));
-
-    if (trim_.probe) std::fprintf(stderr,"[W5 VRAM capture] phase=verify_capture pp=%zu prefix=%zu m1=%zu mtp=%zu verify=%zu\n",trim_peaks_[TrimPP],trim_peaks_[TrimPrefix],trim_peaks_[TrimM1],trim_peaks_[TrimMtp],trim_peaks_[TrimVerify]);
-    state_.committed = saved_committed;
-    state_.working   = saved_working;
 }
 
 void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
@@ -5760,7 +5745,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
     hist[1] = state_.ple_last_ids[1];
     for (int i = 0; i < M; ++i) hist[2 + i] = tokens[i];
 
-    // ULTRA-FAST STATIC CUDA/HIP GRAPH PATH FOR M=1..16 SPECULATIVE VERIFY (eliminates ~1,000 eager launches!)
+    // Reserve persistent graphs for hot linear widths and tree verification.
     static const bool diag_prof_dec = (std::getenv("HF_DIAG_PROFILE_DECODE") != nullptr);
     static int diag_prof_ver_cnt = 0;
     const bool do_prof_ver = diag_prof_dec && (diag_prof_ver_cnt == 2 || (diag_prof_ver_cnt == 3 && past_len >= 4096));
@@ -5774,7 +5759,8 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         if (ld <= fork_d) return tokens[ld];
         return tokens[branch_b + (ld - fork_d - 1)];
     };
-    if (!do_prof_ver && use_m1_cuda_graph_ && host_dma_.has_disjoint_heads() &&
+    if (!do_prof_ver && use_m1_cuda_graph_ && verify_graph::eligible(M, branch_b_idx) &&
+        host_dma_.has_disjoint_heads() &&
         kv_.seq_len + M <= ver_graph_limit) {
         for (int i = 0; i < M; ++i) {
             if (branch_b > 0 && i >= branch_b) {
@@ -5796,15 +5782,16 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
 
         const int slot = state_.committed;
         const int is_sparse = ((past_len + M - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
-        if (graph_ver_exec_[slot][M][is_sparse] == nullptr) {
-            capture_verify_graph(slot, M, is_sparse);
-        }
+        auto& exec = graph_ver_exec_[slot][M][is_sparse];
+        if (!exec) capture_verify_graph(slot, M, is_sparse);
         HF_CUDA_CHECK(cudaMemcpyAsync(
             d_ver_pkt_, h_ver_pkt_, sizeof(VerifyInputPacket), cudaMemcpyHostToDevice, stream_compute_));
-        HF_CUDA_CHECK(cudaGraphLaunch(graph_ver_exec_[slot][M][is_sparse], stream_compute_));
-        if (trim_.probe && !(trim_verify_seen_&1u)) {
-            check_trim_canaries("verify_graph_executed",M,past_len);
-            trim_verify_seen_|=1u;
+        const bool launched = verify_graph::launch_or_eager(exec, stream_compute_,
+            [&] { enqueue_verify_packet(M, is_sparse); });
+        const unsigned seen = launched ? 1u : 4u; // 2 is the separate linear eager path
+        if (trim_.probe && !(trim_verify_seen_ & seen)) {
+            check_trim_canaries(launched ? "verify_graph_executed" : "verify_packet_eager_executed", M, past_len);
+            trim_verify_seen_ |= seen;
         }
         return d_logits_;
     }
@@ -6062,7 +6049,8 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     int64_t pending_token,
     int draft_k,
     const SamplingParams& params,
-    uint64_t step_counter
+    uint64_t step_counter,
+    SpeculativeStops stops
 ) {
     auto trim_scratch = trim_scope(TrimMtp);
     if (!weights_.mtp.loaded) {
@@ -6239,6 +6227,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     res.num_emitted = res.num_accepted_drafts + 1;
 
     // 4. Commit (num_accepted_drafts + 1) tokens via 0 ns swap or ~18 us parallel replay!
+    stops.truncate_before_commit(res);
     commit_speculative(verify_tokens, res.num_emitted, M);
     // Refresh MTP KV slots [mtp_base_pos + 1 .. mtp_base_pos + num_emitted - 1] with exact
     // target backbone streams (slot mtp_base_pos already used exact d_prev_streams_ on k=0).
@@ -6291,7 +6280,8 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dfly2(
     const SamplingParams& params,
     uint64_t step_counter,
     double* out_draft_ms,
-    double* out_verify_ms
+    double* out_verify_ms,
+    SpeculativeStops stops
 ) {
     if (!dfly2_.loaded) {
         throw std::runtime_error("decode_step_speculative_dfly2 requires cfg.load_dfly2 = true");
@@ -6368,6 +6358,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dfly2(
     res.num_emitted = res.num_accepted_drafts + 1;
 
     // 4. Dual-slot commit (0 ns pointer swap on full accept, ~370 us exact parallel replay on partial!)
+    stops.truncate_before_commit(res);
     commit_speculative(verify_tokens, res.num_emitted, M);
 
     // 5. LazyPHOTON On-Demand Decode-Time Exact KV Materialization (zero cost unless attention shifts onto un-refreshed spans!)
@@ -6401,7 +6392,8 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
     const SamplingParams& params,
     uint64_t step_counter,
     double* out_draft_ms,
-    double* out_verify_ms
+    double* out_verify_ms,
+    SpeculativeStops stops
 ) {
     if (!dflash2_.loaded()) {
         throw std::runtime_error("decode_step_speculative_dflash2: DFlash-2 drafter not loaded");
@@ -6719,6 +6711,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
         }
     }
 
+    stops.truncate_before_commit(res);
     commit_speculative(verify_tokens, res.num_emitted, M);
 
     if (lazy_active_) {
@@ -6750,7 +6743,8 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
     const int64_t* draft_tokens,
     int draft_k,
     const SamplingParams& params,
-    uint64_t step_counter
+    uint64_t step_counter,
+    SpeculativeStops stops
 ) {
     auto trim_scratch = trim_scope(TrimMtp);
     const int avail_toks = total_context_capacity() - kv_.seq_len;
@@ -6794,6 +6788,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
     res.num_emitted = res.num_accepted_drafts + 1;
 
+    stops.truncate_before_commit(res);
     commit_speculative(verify_tokens, res.num_emitted, M);
 
     if (weights_.mtp.loaded && mtp_prev_valid_ && mtp_kv_.seq_len == mtp_base_pos + 1 && res.num_emitted >= 2 && mtp_base_pos + 1 < mtp_kv_.token_limit()) {
@@ -6802,7 +6797,10 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
             d_verify_streams_, verify_tokens + 1, refresh_n, mtp_base_pos + 1,
             weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
         mtp_kv_.seq_len = std::min(mtp_kv_.token_limit(), mtp_base_pos + res.num_emitted);
-    } else if (weights_.mtp.loaded && mtp_origin_ + mtp_kv_.seq_len != kv_.seq_len - 1) {
+    }
+    // External K is bounded by the target context. A shortened MTP refresh
+    // at its physical limit must not leave a stale pair for the next request.
+    if (weights_.mtp.loaded && mtp_origin_ + mtp_kv_.seq_len != kv_.seq_len - 1) {
         // A missing boundary pair (or a full cache) cannot be treated as valid KV.
         mtp_kv_.reset();
         mtp_origin_ = kv_.seq_len - 1;

@@ -1067,7 +1067,8 @@ void launch_speculative_verify_248k(
     constexpr int V = ModelConfig::VOCAB_SIZE;
     constexpr int NB = 128;
     const int B = K + 1;
-    ScratchBumpAllocator sb(d_scratch, 16ULL << 20);
+    // B=16 sampling reserves 17,427,456 bytes including fb_probs even on the sparse fast path.
+    ScratchBumpAllocator sb(d_scratch, 32ULL << 20);
 
     if (params.temperature <= 1e-5f) {
         auto* bvals  = sb.alloc_typed<float>(static_cast<size_t>(B) * NB);

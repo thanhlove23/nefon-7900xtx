@@ -1,8 +1,18 @@
-# Nefon — RX 7900 XTX (`v0.4.17`)
+# Nefon — RX 7900 XTX (`v0.4.28`)
 
 **언어**: [English](README.md) | **한국어**
 
 [catonooka/nefon](https://github.com/catonooka/nefon) 포크로 AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)를 대상으로 합니다. [MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3)와 [Mia AI (Mia-AiLab) EXL3 24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB)를 지원합니다. 두 모델은 코드북이 달라 각각 빌드해야 합니다.
+
+## v0.4.28 변경 사항
+
+**[63개 설정 설명서](CONFIG.ko.md) · [채택·기각·보류 근거](docs/v0.4.28.md) · [GitHub 릴리스](https://github.com/thanhlove23/nefon-7900xtx/releases/tag/v0.4.28)**
+
+이 포크는 0.4.17 기반에 [#49](https://github.com/catonooka/nefon/pull/49)의 짧은 GaaD-lite와 [#60](https://github.com/catonooka/nefon/pull/60)의 샘플러·HIP 검증 그래프 수정을 적용했습니다. 본체가 XML 도구 초안을 최대 5토큰까지 검증합니다. 샘플러 작업 공간 상한은 32MiB로 늘었고 그래프 메모리 할당에 실패하면 일반 실행으로 복귀합니다.
+
+한국어 단일 지정 도구를 호출하는 17,360토큰 입력에서 프리픽스를 재사용했을 때 전체 응답 시간 중앙값은 greedy **892 → 778ms**, 온도 0.6 **1,156 → 906ms**였습니다. 조건별 5회 측정했습니다. 일반 요청의 토큰은 25/25, 지정 도구명과 인자는 10/10 일치했습니다. 샘플링 시 내부 추론은 달라질 수 있고 두 번째 도구 호출 누락은 아직 해결되지 않았습니다.
+
+실측으로 제외한 5개 변경과 호환성·검증 부족으로 보류한 변경을 [판정표](docs/v0.4.28.md)에 구분했습니다. 예를 들어 NanoSpec은 17K warm에서 22.4% 느려졌고, STATETIER INT8은 상태 슬롯을 44개에서 160개로 늘렸지만 출력 형식 지시를 놓쳤습니다.
 
 ## 주요 개선
 
@@ -69,13 +79,27 @@ unset NEFON_KV_CACHE
 
 실행 후 `http://127.0.0.1:8080/health`와 `/api/stats`에서 상태를 확인하세요. API는 `/v1/chat/completions`와 `/v1/messages`에서 사용할 수 있습니다. 엔진 상세 내용은 [nefon/README.md](nefon/README.md)를 참고하세요.
 
+### nefon-0428
+
+위 MACaQ 빌드 후 Linux에서 Bash, Python 3, `flock`, `ss`를 사용합니다. 단일 RX 7900 XTX와 기본 ROCm 경로 `/opt/rocm`을 기준으로 합니다. 다른 ROCm 설치 경로는 `ROCM_PATH`로 지정합니다. 저장소 루트의 [config.json](config.json)을 복사하고 `model.path`를 실제 모델 폴더의 절대 경로로 지정하세요.
+
+```bash
+cp -n config.json config.local.json
+# config.local.json에서 model.path를 수정하세요.
+export NEFON_CONFIG="$PWD/config.local.json"
+./nefon-0428 --print-profile
+./nefon-0428
+```
+
+기본 포트는 8080입니다. 실행기는 GPU 사용 여부와 여유 VRAM을 확인합니다. 기본 GaaD 프로필은 가용 VRAM 23,578MiB 이상을 요구합니다. 아래 262K 프로필의 모델·RAM 조건도 확인하세요. `./nefon-0428 --gaad off`는 GaaD만 끄고 `./nefon-0428 --preset safe`는 기존 성능 옵션 네 개도 끕니다. 실험 조합은 포트 18764로 전환됩니다.
+
 ### MACaQ 262K
 
-v0.4.17의 텍스트 전용 설정입니다. 위와 같이 MACaQ를 빌드하고 `MODEL_DIR`을 지정한 뒤 8080 포트가 비어 있을 때 아래 명령으로 실행하세요. 원본 BF16 PLE와 RAM 프리픽스 링이 필요합니다. 본체와 MTP 모두 262,144토큰을 확보하지 못하면 기동을 중단합니다. 이 설정에서는 이미지 입력, MRoPE, 디스크 프리픽스 저장을 지원하지 않습니다.
+v0.4.28의 텍스트 전용 설정을 엔진에 직접 전달하는 예시입니다. 위와 같이 MACaQ를 빌드하고 `MODEL_DIR`을 지정한 뒤 8080 포트가 비어 있을 때 아래 명령으로 실행하세요. 원본 BF16 PLE와 RAM 프리픽스 링이 필요합니다. 본체와 MTP 모두 262,144토큰을 확보하지 못하면 기동을 중단합니다. 이 설정에서는 이미지 입력, MRoPE, 디스크 프리픽스 저장을 지원하지 않습니다.
 
 현재 `main`의 gfx1100 빌드에서 `--mtp`를 켜면 MTP 캐시는 기본적으로 `kvarn-k4v2`를 사용합니다. 자동 VRAM 할당과 RAM 전용 프리픽스가 필요합니다. `--min-vram`, Tier 2, 디스크 저장 등 호환되지 않는 모드에서는 기존 INT8을 유지합니다. 이전 동작을 지정하려면 `--mtp-kv-cache int8`을 사용하세요. 공개 태그 `v0.4.17`의 기본값은 INT8이므로 아래 예제는 형식을 직접 지정합니다. 실험 옵션 `--mtp-kv-cache auto`는 전체 용량을 확보할 수 있으면 K4V4를 우선하고, 부족하면 K4V2를 선택합니다. 기동 후 `/health`에서 `mtp_kv_cache`, `mtp_kv_resident_tokens`, `effective_max_context`를 확인하세요.
 
-**아래 262K 명령은 네 가지 성능 옵션을 모두 켭니다.** 엔진에서 직접 실행하면 기본값은 모두 꺼짐입니다. 각 환경변수에서 `1`은 켜기, `0`은 끄기입니다. 예를 들어 공유 전문가 병렬화만 끄려면 아래에서 `NEFON_MAC_PREFILL_SHARED_AUX=0`으로 바꿔 서버를 다시 시작하세요. 기존 셸에서 먼저 export해도 아래 명령의 값이 우선합니다. 네 옵션을 모두 켠 장문 시험 한 건에서 프리픽스 재사용 여부에 따라 답이 달라졌고, 후속 비교에서는 재현되지 않았습니다.
+**아래 262K 명령은 기존 성능 옵션 네 개와 짧은 GaaD를 켭니다.** 엔진에서 직접 실행하면 기본값은 모두 꺼짐입니다. 각 환경변수에서 `1`은 켜기, `0`은 끄기입니다. 예를 들어 공유 전문가 병렬화만 끄려면 아래에서 `NEFON_MAC_PREFILL_SHARED_AUX=0`으로 바꿔 서버를 다시 시작하세요. 기존 셸에서 먼저 export해도 아래 명령의 값이 우선합니다. 네 옵션을 모두 켠 장문 시험 한 건에서 프리픽스 재사용 여부에 따라 답이 달라졌고, 후속 비교에서는 재현되지 않았습니다.
 
 | 환경변수 | 켰을 때 동작 | 실측 효과 |
 |---|---|---|
@@ -84,7 +108,7 @@ v0.4.17의 텍스트 전용 설정입니다. 위와 같이 MACaQ를 빌드하고
 | ③ `NEFON_MAC_DRAFT_TOP1_EXACT` | 점수 차가 필요 없는 초안 탐색에서 동점 처리 순서를 유지하며 1위만 찾습니다. | 디코드 한국어 약 +5.0%, 영어 +2.0%, 코딩 +1.5% (131K) |
 | ④ `NEFON_MAC_PREFILL_SHARED_AUX` | 프리필 중 공유 전문가와 라우팅된 전문가를 별도 GPU 스트림에서 병렬로 실행합니다. | 장문 프리필 단독 +2.47%, ①②③에 추가 시 +2.1% (262K) |
 
-#### RX 7900 XTX 성능 비교
+#### RX 7900 XTX 성능 비교 (기존 네 옵션, GaaD 미사용)
 
 장문 입력이 많으면 ①과 ④, 한국어 생성이 많으면 ③부터 시험해 보세요. 원하는 옵션은 `1`, 나머지는 `0`으로 설정합니다. 위의 개별 개선율은 서로 다른 시험 결과라 더할 수 없습니다. 아래 표는 조합별 실측값입니다. 속도 단위는 토큰/초이며 첫 토큰 대기 시간은 짧을수록 좋습니다.
 
@@ -99,7 +123,7 @@ v0.4.17의 텍스트 전용 설정입니다. 위와 같이 MACaQ를 빌드하고
 
 출시 전 262K 비교에서는 MACaQ-R EXL3, 본체·MTP K4V2, 적응형 K3, 청크 2,048, lookup OFF를 유지했습니다. 8문항을 조합마다 두 번씩, 프리픽스 적중 없이 총 64회 요청했습니다. 262,144는 확보한 용량이며 실제 입력은 141~20,801토큰입니다. 속도는 합산 토큰 수를 합산 시간으로 나눴고, 첫 토큰 시간은 서버 측 중앙값입니다. 8문항 중 7개는 조합 간 출력이 같았고 장문 1개는 달랐습니다. 작은 차이는 반복 편차일 수 있습니다. 별도 131K 단독 시험은 5문항을 설정별로 두 번씩 측정했습니다.
 
-#### 네 옵션을 모두 켜고 실행하기
+#### 네 옵션과 짧은 GaaD로 실행하기
 
 ```bash
 (
@@ -113,6 +137,7 @@ v0.4.17의 텍스트 전용 설정입니다. 위와 같이 MACaQ를 빌드하고
   export NEFON_MAC_MTP_ACCEPTED_SEED_ONLY=1
   export NEFON_MAC_DRAFT_TOP1_EXACT=1
   export NEFON_MAC_PREFILL_SHARED_AUX=1
+  export NEFON_GAAD_LITE=1 NEFON_GAAD_MAX_K=5 NEFON_GAAD_TRACE=0
   ./nefon/build/nefon-serve \
     --model "$MODEL_DIR" --model-id qwen4-35b-a3b-macaq-r-exl3 \
     --host 127.0.0.1 --port 8080 --max-batch 1 \

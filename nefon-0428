@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Local RX 7900 XTX profiles. No daemon is installed; the bare command is a manual start.
+set -euo pipefail
+
+die() { printf 'nefon-0428: %s\n' "$*" >&2; exit 64; }
+usage() {
+    cat <<'EOF'
+nefon-0428 [--print-profile | --start] [--preset performance|safe|auto|k4v4|experimental] [--opt-mask 1111] [--port N] [--gaad on|off]
+nefon-0428 --version
+Isolated tests only (non-8080): --vram-trim-mask LRS [--vram-canaries] [--mtp-format kvarn-k4v2|kvarn-k4v4]
+LRS toggles lazy omission/shared rotor/replay relocation (each 0 or 1); default 111.
+The four optimization bits are prompt seed, accepted refresh, draft Top-1, and MoE shared AUX.
+Canaries synchronize device operations: correctness receipts only, never timing; normally OFF.
+Short GaaD K=5 defaults ON for standard performance, OFF otherwise. --gaad off preserves the baseline sampling path.
+Defaults come from config.json beside the launcher or NEFON_CONFIG. CLI overrides apply once. --print-profile never starts anything.
+performance: read grouped model, cache, generation and kernel settings from config.json.
+safe: disable the four performance optimizations and GaaD.
+auto/k4v4/experimental: override MTP format on isolated port 18764.
+The main KV and MTP share one resident token capacity. Trim is text-only.
+EOF
+}
+
+entry=$(realpath -e -- "${BASH_SOURCE[0]}") || die 'cannot resolve launcher path'
+root=$(dirname -- "$entry")
+app="$root/nefon/build/nefon-serve"
+gaad=auto
+preset= port= action=start action_set=0
+trim_mask= mtp_override= opt_override= canaries=0
+while (($#)); do
+    case $1 in
+        --help|-h) usage; exit 0 ;;
+        --version)
+            (($# == 1 && action_set == 0)) || die '--version is a standalone action'
+            printf 'nefon-0428 (v0.4.28, RX 7900 XTX)\n'; exit 0 ;;
+        --print-profile|--start)
+            ((action_set == 0)) || die 'choose one action'
+            action=${1#--}; action_set=1; shift ;;
+        --gaad)
+            (($# >= 2)) && [[ $2 == on || $2 == off ]] || die 'expected --gaad on|off'
+            gaad=$2; shift 2 ;;
+        --vram-canaries) canaries=1; shift ;;
+        --opt-mask|--vram-trim-mask|--mtp-format)
+            (($# >= 2)) || die "$1 requires a value"
+            case $1 in
+                --opt-mask) [[ $2 =~ ^[01]{4}$ ]] || die 'option mask must be four bits'; opt_override=$2 ;;
+                --vram-trim-mask) [[ $2 =~ ^[01]{3}$ ]] || die 'VRAM trim mask must be three bits'; trim_mask=$2 ;;
+                --mtp-format) case $2 in kvarn-k4v2|kvarn-k4v4) mtp_override=$2 ;; *) die 'expected a packed MTP format' ;; esac ;;
+            esac
+            shift 2 ;;
+        --preset|--port)
+            (($# >= 2)) || die "$1 requires a value"
+            if [[ $1 == --preset ]]; then preset=$2; else port=$2; fi
+            shift 2 ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+config="${NEFON_CONFIG:-$root/config.json}"
+settings=$(python3 -I "$root/launch_config.py" "$config" "$preset" "$port" "$gaad" \
+    "$opt_override" "$trim_mask" "$mtp_override" "$canaries") || exit 64
+# One validated value per line. Never evaluate model paths as shell code.
+mapfile -t values <<< "$settings"
+preset=${values[0]} port=${values[1]} gaad=${values[2]} mask=${values[3]}
+trim_mask=${values[4]} mtp=${values[5]} canaries=${values[6]}
+tokens=${values[7]} count=${values[8]}
+envs=("${values[@]:9:count}")
+args=("${values[@]:9+count}")
+model=${args[1]}
+warn='NOTICE: one previous all-ON warm replay diverged at generated token 49 (231 vs 207, both EOS). One later matched pair did not reproduce it. Use --preset safe to disable all four optimizations.'
+format_warn='FORMAT EXPERIMENT: K4V4 narrowed a prohibition in one blinded Korean case. An earlier all-ON warm run also diverged at token 49; this is not evidence against the four-OFF warm path. Prefer explicit K4V2 for exact constraints.'
+rocm=${ROCM_PATH:-/opt/rocm}
+runtime_dir="$root/nefon/build/runtime"
+lock=${NEFON_GPU_LOCK:-${XDG_RUNTIME_DIR:-$runtime_dir}/nefon-7900xtx.lock}
+if [[ $action != start ]]; then
+    printf 'config=%s\n' "$config"
+    printf 'version=0.4.28 gaad=%s\n' "$gaad"
+    printf 'nefon-0428 v0.4.28: preset=%s mtp=%s trim_mask=%s opt_mask=%s device_canaries=%s\n' "$preset" "$mtp" "$trim_mask" "$mask" "$canaries"
+    printf 'context_tokens=%s kv_capacity_tokens=%s\n' "$tokens" "$tokens"
+    printf 'listen=127.0.0.1:%s gpu_lease=%s runtime_tmp=%s\n' "$port" "$lock" "$runtime_dir"
+    if [[ $trim_mask != 000 ]]; then printf '%s\n' 'input_support=text-only with trim; image/MRoPE are not supported'; fi
+    if [[ $mtp == auto || $mtp == kvarn-k4v4 ]]; then printf '%s\n' "$format_warn"; fi
+    if [[ $mask != 0000 ]]; then printf '%s\n' "$warn"; fi
+    printf '%s\n' "${envs[@]}"
+    printf '%q ' "$app" "${args[@]}"; printf '\n'
+    exit 0
+fi
+
+[[ -x $app && ! -L $app ]] || die 'build nefon/build/nefon-serve first'
+[[ -d $model && -r $model/config.json && -r $model/tiktoken.model ]] || die "invalid model.path: $model"
+umask 077
+mkdir -p -- "$runtime_dir"
+[[ -d $runtime_dir && ! -L $runtime_dir && -O $runtime_dir ]] || die 'invalid runtime directory'
+[[ ! -L $lock && ( ! -e $lock || ( -f $lock && -O $lock ) ) ]] || die 'invalid GPU lock'
+exec 9>>"$lock"
+flock -n 9 || die 'GPU lease busy'
+[[ ! -L $lock && $lock -ef /proc/self/fd/9 ]] || die 'GPU lease inode changed'
+# PCI addresses vary. Reject ambiguous boards instead of polling the wrong one.
+boards=()
+for gpu in /sys/class/drm/card[0-9]*/device; do
+    [[ -r $gpu/vendor && -r $gpu/device && -r $gpu/mem_info_vram_total &&
+       $(<"$gpu/vendor") == 0x1002 && $(<"$gpu/device") == 0x744c &&
+       $(<"$gpu/mem_info_vram_total") == 25753026560 ]] || continue
+    boards+=("$gpu")
+done
+((${#boards[@]} == 1)) || die 'expected a single RX 7900 XTX 24 GiB board'
+gpu=${boards[0]}
+owners=$(ls -A /sys/class/kfd/kfd/proc) || die 'cannot read KFD ownership'
+[[ -z $owners ]] || die 'existing KFD process; no changes made'
+bound=$(ss -H -ltn "sport = :$port") || die 'cannot check listener'
+[[ -z $bound ]] || die "port $port in use; no changes made"
+if [[ $gaad == on ]]; then
+# Five settled startup samples; preserve the established trim-111 V2 gate.
+free_samples=()
+for i in {1..5}; do
+    read -r used < "$gpu/mem_info_vram_used"
+    [[ $used =~ ^[0-9]+$ ]] || die 'invalid VRAM sample'
+    free_samples+=("$((25753026560-used))")
+    sleep .20
+done
+min_free=${free_samples[0]}; max_free=$min_free
+for free in "${free_samples[@]}"; do
+    if ((free < min_free)); then min_free=$free; fi
+    if ((free > max_free)); then max_free=$free; fi
+done
+((min_free >= 23578*1048576 && max_free - min_free <= 4*1048576)) ||
+    die 'VRAM not settled above the trim-111 23578 MiB launch gate'
+[[ -z $(ls -A /sys/class/kfd/kfd/proc) && -z $(ss -H -ltn "sport = :$port") ]] ||
+    die 'GPU or test listener changed during admission'
+fi
+[[ -d $rocm/lib ]] || die 'installed ROCm runtime is missing'
+libs="$rocm/lib:$rocm/lib64:$rocm/profiler/lib:$rocm/profiler/lib64:$rocm/opencl/lib:$rocm/hip/lib:$rocm/opencl/lib64:$rocm/hip/lib64"
+if [[ $mask != 0000 ]]; then printf '%s\n' "$warn" >&2; fi
+if [[ $mtp == auto || $mtp == kvarn-k4v4 ]]; then printf '%s\n' "$format_warn" >&2; fi
+if [[ $trim_mask != 000 ]]; then printf '%s\n' 'nefon-0428: text-only profile; do not send image/MRoPE input.' >&2; fi
+exec env -i PATH=/usr/bin:/bin LANG=C.UTF-8 TMPDIR="$runtime_dir" LD_LIBRARY_PATH="$libs" "${envs[@]}" "$app" "${args[@]}"

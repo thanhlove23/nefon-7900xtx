@@ -1,6 +1,7 @@
 #include "http_server.hpp"
 #include "server_helpers.hpp"
 #include "think_budget.hpp"
+#include "gaad_lite_request.hpp"
 #include "w4_feature_receipt.hpp"
 #ifndef NEFON_VERSION
 #define NEFON_VERSION "dev"
@@ -179,63 +180,6 @@ struct ThinkBudget {
             for (int64_t t : *extra_after) {
                 if (!emit(t)) return false;
             }
-        }
-        pending = eng.sample_token_gpu(sp, step_ctr++);
-        return emit(pending);
-    }
-};
-
-// Forces `<tool_call>\n<function=...>` right after `</think>` when tool_choice is required/named
-// and thinking is active. While waiting for `</think>`, speculative decoding is paused so `</think>`
-// always lands as a single uncommitted `pending` token.
-struct ToolChoiceForce {
-    bool waiting_close = false;
-    bool triggered = false;
-    int64_t close_id = 0;
-    std::vector<int64_t> tokens;
-
-    static ToolChoiceForce make(bool start_in_think,
-                                const std::vector<int64_t>& forced_ids,
-                                const Qwen4Tokenizer& tok) {
-        ToolChoiceForce f;
-        if (start_in_think && !forced_ids.empty()) {
-            f.waiting_close = true;
-            f.close_id = tok.think_close_id();
-            f.tokens = forced_ids;
-        }
-        return f;
-    }
-
-    bool active() const { return waiting_close; }
-    bool due() const { return triggered; }
-
-    void observe(int64_t tok_id) {
-        if (waiting_close && tok_id == close_id) {
-            waiting_close = false;
-            triggered = true;
-        }
-    }
-
-    const std::vector<int64_t>* consume_for_think_close() {
-        if (!waiting_close) return nullptr;
-        waiting_close = false;
-        triggered = false;
-        return &tokens;
-    }
-
-    template <class Emit>
-    bool inject(HyperFoldEngine& eng, int64_t& pending, const SamplingParams& sp, uint64_t& step_ctr,
-                int max_ctx, Emit&& emit) {
-        triggered = false;
-        if (tokens.empty()) return true;
-        std::vector<int64_t> seq;
-        seq.reserve(tokens.size() + 1);
-        seq.push_back(pending);
-        seq.insert(seq.end(), tokens.begin(), tokens.end());
-        if (eng.seq_len() + static_cast<int>(seq.size()) + 1 > max_ctx) return true;
-        eng.forward_tokens(seq.data(), static_cast<int>(seq.size()), true);
-        for (int64_t t : tokens) {
-            if (!emit(t)) return false;
         }
         pending = eng.sample_token_gpu(sp, step_ctr++);
         return emit(pending);
@@ -1615,6 +1559,8 @@ void OpenAiHttpServer::run() {
 
                 auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                 auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
+                auto gaad = GaaDRequest::make(tok_, tools, tool_choice, !stops.empty(), false,
+                                              prefill_forced_tool ? std::string_view(forced_tool_text) : std::string_view{});
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
                 std::string acc_reasoning, acc_content, acc_raw;
@@ -1642,6 +1588,7 @@ void OpenAiHttpServer::run() {
                     std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                     acc_raw += piece;
                     auto [dr, dc] = splitter.feed(piece);
+                    gaad.feed(dc);
                     acc_reasoning += dr;
                     acc_content += dc;
                     size_t cut = std::string::npos;
@@ -1659,7 +1606,8 @@ void OpenAiHttpServer::run() {
                 uint64_t step_ctr = 1;
                 int64_t pending = first_id;
                 if (cont && force_tool.due()) {
-                    cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token);
+                    cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token,
+                                             gaad.enabled() ? max_tokens - out_tokens : -1);
                 }
 
                 // Self-tuning DFly2 adaptive controller: active across ALL temperatures (Prose, Vietnamese,
@@ -1677,17 +1625,16 @@ void OpenAiHttpServer::run() {
                     const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
                         ? (max_ctx - engine_.seq_len() - 1)
                         : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
-                    const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
-                    if (can_spec) {
-                        const int k_req = std::min(spec.cur_k, spec_room);
-                        auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
+                    SpeculativeAcceptResult r{};
+                    if (gaad.try_step(engine_, pending, max_ctx, spec_room, max_tokens - out_tokens,
+                                      think, force_tool, spec, sp, step_ctr, r)) {
                         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                         const bool had_oh = engine_.consume_step_overhead();
                         for (int j = 0; j < r.num_emitted && cont; ++j) {
                             cont = emit_token(r.emitted_tokens[j]);
                         }
                         pending = r.emitted_tokens[r.num_emitted - 1];
-                        spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
+                        gaad.observe(spec, r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                     } else {
                         engine_.forward_tokens(&pending, 1, true);
                         pending = engine_.sample_token_gpu(sp, step_ctr++);
@@ -1697,7 +1644,8 @@ void OpenAiHttpServer::run() {
                         spec.observe_m1(step_ms, had_oh);
                     }
                     if (cont && force_tool.due()) {
-                        cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token);
+                        cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token,
+                                                 gaad.enabled() ? max_tokens - out_tokens : -1);
                     }
                     if (cont && think.due()) {
                         cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token,
@@ -2026,6 +1974,8 @@ void OpenAiHttpServer::run() {
                     ToolCallStreamParser tc_parser(tdefs, call_prefix, tdefs.is_array() && !tdefs.empty(), max_tools_cap);
                     auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                     auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
+                    auto gaad = GaaDRequest::make(tok_, tdefs, tool_choice, !stop_list.empty(), !allow_parallel,
+                                                  prefill_forced_tool ? std::string_view(forced_tool_text) : std::string_view{});
                     ThinkSplit splitter(start_in_think);
                     Utf8StreamDecoder utf8;
                     std::string finish_reason = "length";
@@ -2148,6 +2098,7 @@ void OpenAiHttpServer::run() {
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         if (!piece.empty()) {
                             auto [dr, dc] = splitter.feed(piece);
+                            gaad.feed(dc);
                             if (!dr.empty()) {
                                 queue_sse({
                                     {"id", req_id}, {"object", "chat.completion.chunk"},
@@ -2183,7 +2134,8 @@ void OpenAiHttpServer::run() {
                     uint64_t step_ctr = 1;
                     int64_t pending = first_id;
                     if (cont && force_tool.due()) {
-                        cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok);
+                        cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok,
+                                                 gaad.enabled() ? max_tokens - out_tokens : -1);
                         flush_sse();
                     }
 
@@ -2200,10 +2152,9 @@ void OpenAiHttpServer::run() {
                         const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
                             ? (max_ctx - engine_.seq_len() - 1)
                             : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
-                        const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
-                        if (can_spec) {
-                            const int k_req = std::min(spec.cur_k, spec_room);
-                            auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
+                        SpeculativeAcceptResult r{};
+                        if (gaad.try_step(engine_, pending, max_ctx, spec_room, max_tokens - out_tokens,
+                                          think, force_tool, spec, sp, step_ctr, r)) {
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             const bool had_oh = engine_.consume_step_overhead();
                             for (int j = 0; j < r.num_emitted && cont; ++j) {
@@ -2216,7 +2167,7 @@ void OpenAiHttpServer::run() {
                                 if (r.actual_lookup_k>0) w4_lookup_ms+=step_ms;
                             }
                             pending = r.emitted_tokens[r.num_emitted - 1];
-                            spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
+                            gaad.observe(spec, r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                         } else {
                             engine_.forward_tokens(&pending, 1, true);
                             pending = engine_.sample_token_gpu(sp, step_ctr++);
@@ -2228,7 +2179,8 @@ void OpenAiHttpServer::run() {
                             spec.observe_m1(step_ms, had_oh);
                         }
                         if (cont && force_tool.due()) {
-                            cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok);
+                            cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok,
+                                                     gaad.enabled() ? max_tokens - out_tokens : -1);
                             flush_sse();
                         }
                         if (cont && think.due()) {
@@ -2519,6 +2471,8 @@ void OpenAiHttpServer::run() {
 
                 auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                 auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
+                auto gaad = GaaDRequest::make(tok_, tools, tool_choice, !stops.empty(), false,
+                                              prefill_forced_tool ? std::string_view(forced_tool_text) : std::string_view{});
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
                 std::string acc_reasoning, acc_content, acc_raw;
@@ -2546,6 +2500,7 @@ void OpenAiHttpServer::run() {
                     }
                     std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                     auto [dr, dc] = splitter.feed(piece);
+                    gaad.feed(dc);
                     acc_reasoning += dr;
                     acc_content += dc;
                     size_t cut = std::string::npos;
@@ -2563,7 +2518,8 @@ void OpenAiHttpServer::run() {
                 uint64_t step_ctr = 1;
                 int64_t pending = first_id;
                 if (cont && force_tool.due()) {
-                    cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token);
+                    cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token,
+                                             gaad.enabled() ? max_tokens - out_tokens : -1);
                 }
 
                 AdaptiveSpecController spec;
@@ -2576,15 +2532,14 @@ void OpenAiHttpServer::run() {
                     const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
                         ? (max_ctx - engine_.seq_len() - 1)
                         : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
-                    const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
-                    if (can_spec) {
-                        const int k_req = std::min(spec.cur_k, spec_room);
-                        auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
+                    SpeculativeAcceptResult r{};
+                    if (gaad.try_step(engine_, pending, max_ctx, spec_room, max_tokens - out_tokens,
+                                      think, force_tool, spec, sp, step_ctr, r)) {
                         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                         const bool had_oh = engine_.consume_step_overhead();
                         for (int j = 0; j < r.num_emitted && cont; ++j) cont = emit_token(r.emitted_tokens[j]);
                         pending = r.emitted_tokens[r.num_emitted - 1];
-                        spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
+                        gaad.observe(spec, r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                     } else {
                         engine_.forward_tokens(&pending, 1, true);
                         pending = engine_.sample_token_gpu(sp, step_ctr++);
@@ -2594,7 +2549,8 @@ void OpenAiHttpServer::run() {
                         spec.observe_m1(step_ms, had_oh);
                     }
                     if (cont && force_tool.due()) {
-                        cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token);
+                        cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token,
+                                                 gaad.enabled() ? max_tokens - out_tokens : -1);
                     }
                     if (cont && think.due()) {
                         cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token,
@@ -2712,6 +2668,8 @@ void OpenAiHttpServer::run() {
 
                     auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                     auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
+                    auto gaad = GaaDRequest::make(tok_, tdefs, tool_choice, !stop_list.empty(), !allow_parallel,
+                                                  prefill_forced_tool ? std::string_view(forced_tool_text) : std::string_view{});
                     ThinkSplit splitter(start_in_think);
                     Utf8StreamDecoder utf8;
                     std::string stop_reason = "max_tokens";
@@ -2890,6 +2848,7 @@ void OpenAiHttpServer::run() {
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         if (!piece.empty()) {
                             auto [dr, dc] = splitter.feed(piece);
+                            gaad.feed(dc);
                             if (!dr.empty()) emit_think_delta(dr);
                             if (!dc.empty()) {
                                 std::string safe_dc = dc;
@@ -2916,7 +2875,8 @@ void OpenAiHttpServer::run() {
                     uint64_t step_ctr = 1;
                     int64_t pending = first_id;
                     if (cont && force_tool.due()) {
-                        cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok);
+                        cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok,
+                                                 gaad.enabled() ? max_tokens - out_tokens : -1);
                         flush_ev();
                     }
 
@@ -2930,16 +2890,15 @@ void OpenAiHttpServer::run() {
                         const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2())
                             ? (max_ctx - engine_.seq_len() - 1)
                             : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
-                        const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
-                        if (can_spec) {
-                            const int k_req = std::min(spec.cur_k, spec_room);
-                            auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
+                        SpeculativeAcceptResult r{};
+                        if (gaad.try_step(engine_, pending, max_ctx, spec_room, max_tokens - out_tokens,
+                                          think, force_tool, spec, sp, step_ctr, r)) {
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             const bool had_oh = engine_.consume_step_overhead();
                             for (int j = 0; j < r.num_emitted && cont; ++j) cont = emit_sse_tok(r.emitted_tokens[j]);
                             flush_ev();
                             pending = r.emitted_tokens[r.num_emitted - 1];
-                            spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
+                            gaad.observe(spec, r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                         } else {
                             engine_.forward_tokens(&pending, 1, true);
                             pending = engine_.sample_token_gpu(sp, step_ctr++);
@@ -2950,7 +2909,8 @@ void OpenAiHttpServer::run() {
                             spec.observe_m1(step_ms, had_oh);
                         }
                         if (cont && force_tool.due()) {
-                            cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok);
+                            cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok,
+                                                     gaad.enabled() ? max_tokens - out_tokens : -1);
                             flush_ev();
                         }
                         if (cont && think.due()) {

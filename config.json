@@ -1,0 +1,91 @@
+{
+  "preset": "performance",
+  "model": {
+    "path": "/path/to/models/Qwen4-35B-A3B-MACaQ-R-EXL3",
+    "id": "qwen4-35b-a3b-macaq-r-exl3"
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "device": 0,
+    "max_batch": 1,
+    "default_max_tokens": 4096,
+    "cap_max_tokens": 32768,
+    "think_budget": -1,
+    "think_budget_from_effort": 0
+  },
+  "kv_cache": {
+    "main_type": "kvarn-k4v2",
+    "mtp_type": "kvarn-k4v2",
+    "capacity_tokens": 262144,
+    "max_context": 262144,
+    "upstream_wmma": 0
+  },
+  "prefix_cache": {
+    "enabled": 1,
+    "ram_gib": 8,
+    "kv_percent": 67,
+    "async_dma": 1,
+    "vram_skip": 0,
+    "tail_cache": 0
+  },
+  "vram": {
+    "arena_mib": 0,
+    "trim_lazy": 1,
+    "share_mtp_rotor": 1,
+    "relocate_replay": 1,
+    "canaries": 0
+  },
+  "mtp": {
+    "enabled": 1,
+    "draft_k": 3,
+    "shortlist": 1,
+    "ko_max_blocks": 448,
+    "ko_full_vocab": 0,
+    "margin": 0,
+    "prompt_seed_only": 1,
+    "accepted_refresh": 1,
+    "exact_draft_top1": 1,
+    "fused_norm_wht": 1
+  },
+  "gaad": {
+    "enabled": 1,
+    "max_k": 5
+  },
+  "ngram": {
+    "draft": 0,
+    "mmap": 0
+  },
+  "prefill": {
+    "chunk_tokens": 2048,
+    "exl3_hip_db": 128,
+    "exl3_cublas": 0
+  },
+  "moe": {
+    "prefill_shared_aux": 1,
+    "dual_stream": 1,
+    "router_wht": 1,
+    "routed_first": 1,
+    "fused_gather": 1,
+    "tile_m": 64
+  },
+  "qsa": {
+    "fused_idx_pf": 1,
+    "fused_indexer": 1,
+    "idx_reg_f16": 1,
+    "kvarn_uint4": 1,
+    "q_f16_direct": 1,
+    "union8_group": 0,
+    "sp8q": 1,
+    "vskip_eps": 0
+  },
+  "hc": {
+    "fp16": 1,
+    "fused_epilogue": 1,
+    "rms4_singlepass": 1
+  },
+  "gdn": {
+    "bypass_scatter": 1,
+    "fused_conv_norm": 1
+  }
+}

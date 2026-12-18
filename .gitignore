@@ -5,3 +5,6 @@ nefon/build-*/
 *.hfd
 *.hfp
 *.bin
+
+/config.local.json
+/models/

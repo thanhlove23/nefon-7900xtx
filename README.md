@@ -1,8 +1,18 @@
-# Nefon — RX 7900 XTX (`v0.4.17`)
+# Nefon — RX 7900 XTX (`v0.4.28`)
 
 **Language**: **English** | [한국어](README.ko.md)
 
 This fork of [catonooka/nefon](https://github.com/catonooka/nefon) targets AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB). It supports [MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3) and [Mia AI (Mia-AiLab) EXL3 24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB). The models use different codebooks and need separate builds.
+
+## What's new in v0.4.28
+
+**[All 63 settings](CONFIG.md) · [Adoption decisions and benchmarks](docs/v0.4.28.md#english) · [GitHub release](https://github.com/thanhlove23/nefon-7900xtx/releases/tag/v0.4.28)**
+
+This fork builds on 0.4.17 with short GaaD-lite drafts from [#49](https://github.com/catonooka/nefon/pull/49) and the sampler and HIP graph changes from [#60](https://github.com/catonooka/nefon/pull/60). The model verifies up to five draft tokens of tool-call XML. The sampler scratch limit rises to 32 MiB and verification falls back to eager execution on graph allocation failure.
+
+On a warm 17,360-token Korean prompt requesting one named tool, median end-to-end latency fell from **892 to 778 ms** for greedy decoding and **1,156 to 906 ms** at temperature 0.6, with five runs per condition. Ordinary requests matched 25/25 by token ID. The named tool and arguments matched 10/10. Sampled reasoning may diverge, and the existing second-tool omission remains.
+
+The [decision tables](docs/v0.4.28.md#english) separate five measured exclusions from deferred and inapplicable changes. For example, NanoSpec slowed warm 17K decoding by 22.4%. STATETIER INT8 increased state slots from 44 to 160 but missed a required formatting detail.
 
 ## Highlights
 
@@ -69,13 +79,27 @@ Each example uses an automatically sized VRAM arena, an 8 GiB host prefix ring a
 
 Check `http://127.0.0.1:8080/health` and `/api/stats` after launch. The APIs are available at `/v1/chat/completions` and `/v1/messages`. See [nefon/README.md](nefon/README.md) for engine details.
 
+### nefon-0428
+
+After the MACaQ build above, the launcher requires Linux, Bash, Python 3, `flock` and `ss`. It targets one RX 7900 XTX and uses ROCm at `/opt/rocm` unless you set `ROCM_PATH`. Copy [config.json](config.json) in the repository root and set `model.path` to the absolute model directory.
+
+```bash
+cp -n config.json config.local.json
+# Edit model.path in config.local.json.
+export NEFON_CONFIG="$PWD/config.local.json"
+./nefon-0428 --print-profile
+./nefon-0428
+```
+
+The default port is 8080. The launcher checks for GPU users and requires at least 23,578 MiB of free VRAM for the default GaaD profile. Check the model and RAM requirements for the 262K profile below. Use `./nefon-0428 --gaad off` to disable only GaaD or `./nefon-0428 --preset safe` to disable the four existing performance options as well. Experimental combinations use port 18764.
+
 ### MACaQ 262K
 
-For the optional v0.4.17 text-only profile, build MACaQ as above, set `MODEL_DIR` and use this launch command with port 8080 free. It requires the original BF16 PLE, a RAM prefix ring and enough VRAM for 262,144 tokens in both caches. Startup fails if capacity falls short. Image inputs, MRoPE and disk prefix spill are unsupported in this profile.
+To run the v0.4.28 text-only profile directly, build MACaQ as above, set `MODEL_DIR` and use this launch command with port 8080 free. It requires the original BF16 PLE, a RAM prefix ring and enough VRAM for 262,144 tokens in both caches. Startup fails if capacity falls short. Image inputs, MRoPE and disk prefix spill are unsupported in this profile.
 
 On current `main`, the gfx1100 build defaults to `kvarn-k4v2` with native `--mtp`, automatic VRAM sizing and RAM-only prefix caching. Incompatible modes such as `--min-vram`, Tier 2 and persistent prefix storage retain INT8. Use `--mtp-kv-cache int8` to select the previous behavior. The published `v0.4.17` tag defaults to INT8, so the command below explicitly sets both caches to K4V2. Experimental `--mtp-kv-cache auto` prefers K4V4 when it fits, then K4V2. Check `mtp_kv_cache`, `mtp_kv_resident_tokens` and `effective_max_context` at `/health` after startup.
 
-**The 262K command below enables all four performance options.** The engine leaves them off when unset. Set each variable to `1` to enable or `0` to disable, then restart the server. For example, change only `NEFON_MAC_PREFILL_SHARED_AUX=0` in the block to disable parallel shared-expert prefill. The block overrides previous shell exports. With all four enabled, one long prompt produced different outputs with and without prefix reuse. A later comparison did not reproduce the difference.
+**The 262K command below enables the four existing performance options and short GaaD.** The engine leaves them off when unset. Set each variable to `1` to enable or `0` to disable, then restart the server. For example, change only `NEFON_MAC_PREFILL_SHARED_AUX=0` in the block to disable parallel shared-expert prefill. The block overrides previous shell exports. With all four enabled, one long prompt produced different outputs with and without prefix reuse. A later comparison did not reproduce the difference.
 
 | Environment variable | Effect when enabled | Measured effect |
 |---|---|---|
@@ -84,7 +108,7 @@ On current `main`, the gfx1100 build defaults to `kvarn-k4v2` with native `--mtp
 | ③ `NEFON_MAC_DRAFT_TOP1_EXACT` | Select the best draft token with the original tie order when no margin is needed. | Decode +5.0% Korean, +2.0% English, +1.5% code (131K, approximate) |
 | ④ `NEFON_MAC_PREFILL_SHARED_AUX` | Run shared and routed experts on separate GPU streams during eligible prefill work. | Long prefill +2.47% alone, +2.1% on top of ①②③ (262K) |
 
-#### RX 7900 XTX measurements
+#### RX 7900 XTX measurements (four existing options, GaaD off)
 
 For long prompts, start with ① and ④. For Korean generation, try ③ first. Use `1` for the options you choose and `0` for the others. The individual results above come from separate tests and cannot be added together. The table below shows measured combinations. Rates are in tokens/s. Lower time to first token is better.
 
@@ -99,7 +123,7 @@ For long prompts, start with ① and ④. For Korean generation, try ③ first. 
 
 The pre-release 262K comparison used MACaQ-R EXL3, K4V2 for both caches, adaptive K3, 2,048-token chunks and lookup off. Each configuration ran twice on eight prompts with no prefix hits (64 requests). Capacity was 262,144 tokens. Actual inputs ranged from 141 to 20,801 tokens. Rates use total tokens divided by total time. First-token times are server medians. Output matched across configurations on seven of eight prompts. One long response changed. Small differences may reflect run-to-run variation. The separate 131K test used five prompts twice per setting.
 
-#### Launch with all four options
+#### Launch with all four options and short GaaD
 
 ```bash
 (
@@ -113,6 +137,7 @@ The pre-release 262K comparison used MACaQ-R EXL3, K4V2 for both caches, adaptiv
   export NEFON_MAC_MTP_ACCEPTED_SEED_ONLY=1
   export NEFON_MAC_DRAFT_TOP1_EXACT=1
   export NEFON_MAC_PREFILL_SHARED_AUX=1
+  export NEFON_GAAD_LITE=1 NEFON_GAAD_MAX_K=5 NEFON_GAAD_TRACE=0
   ./nefon/build/nefon-serve \
     --model "$MODEL_DIR" --model-id qwen4-35b-a3b-macaq-r-exl3 \
     --host 127.0.0.1 --port 8080 --max-batch 1 \

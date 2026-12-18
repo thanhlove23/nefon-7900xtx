@@ -50,7 +50,7 @@ void launch_speculative_verify_248k(
     int K,
     const SamplingParams& params,
     uint64_t step_counter,
-    void* d_scratch,                  // >= 16 MiB
+    void* d_scratch,                  // provide 32 MiB for K <= 15 (reused work scratch)
     int32_t* d_out_num_accepted,      // [1] GPU output: a in 0..K
     int64_t* d_out_emitted_tokens,    // [K + 1] GPU output: accepted drafts + bonus/correction token
     cudaStream_t stream,

@@ -19,6 +19,7 @@
 #include "sampler_248k.cuh"
 #include "dfly2_drafter.cuh"
 #include "qwen4_dflash2.cuh"
+#include "gaad_verify.hpp"
 #include "photon_adapter.cuh"
 
 namespace hf {
@@ -186,7 +187,8 @@ public:
         int64_t pending_token,
         int draft_k,
         const SamplingParams& params,
-        uint64_t step_counter
+        uint64_t step_counter,
+        SpeculativeStops stops = {}
     );
 
     // End-to-end mathematically lossless speculative decode step using our 130 MiB
@@ -198,7 +200,8 @@ public:
         const SamplingParams& params,
         uint64_t step_counter,
         double* out_draft_ms = nullptr,
-        double* out_verify_ms = nullptr
+        double* out_verify_ms = nullptr,
+        SpeculativeStops stops = {}
     );
 
     SpeculativeAcceptResult decode_step_speculative_dflash2(
@@ -207,7 +210,8 @@ public:
         const SamplingParams& params,
         uint64_t step_counter,
         double* out_draft_ms = nullptr,
-        double* out_verify_ms = nullptr
+        double* out_verify_ms = nullptr,
+        SpeculativeStops stops = {}
     );
 
     SpeculativeAcceptResult decode_step_speculative_external(
@@ -215,7 +219,8 @@ public:
         const int64_t* draft_tokens,
         int draft_k,
         const SamplingParams& params,
-        uint64_t step_counter
+        uint64_t step_counter,
+        SpeculativeStops stops = {}
     );
 
     bool has_dfly2() const { return dfly2_.loaded; }
@@ -250,22 +255,23 @@ public:
         int64_t pending_token,
         int draft_k,
         const SamplingParams& params,
-        uint64_t step_counter
+        uint64_t step_counter,
+        SpeculativeStops stops = {}
     ) {
         if (dflash2_.loaded()) {
-            return decode_step_speculative_dflash2(pending_token, draft_k, params, step_counter);
+            return decode_step_speculative_dflash2(pending_token, draft_k, params, step_counter, nullptr, nullptr, stops);
         }
         int64_t lookup_draft[4] = {};
         const int max_lk = std::min({4, std::max(draft_k, 2),
                                      std::max(0, total_context_capacity() - kv_.seq_len - 1)});
         const int lk = (max_lk >= 2 && cfg_.ngram_draft) ? lookup_ngram_draft(pending_token, max_lk, lookup_draft) : 0;
         if (lk >= 2 && (!weights_.mtp.loaded || dfly2_.loaded || lk <= mtp_remaining_slots() - 1)) {
-            return decode_step_speculative_external(pending_token, lookup_draft, lk, params, step_counter);
+            return decode_step_speculative_external(pending_token, lookup_draft, lk, params, step_counter, stops);
         }
         if (dfly2_.loaded) {
-            return decode_step_speculative_dfly2(pending_token, draft_k, params, step_counter);
+            return decode_step_speculative_dfly2(pending_token, draft_k, params, step_counter, nullptr, nullptr, stops);
         }
-        return decode_step_speculative_mtp(pending_token, draft_k, params, step_counter);
+        return decode_step_speculative_mtp(pending_token, draft_k, params, step_counter, stops);
     }
     int  dfly2_draft_k() const { return cfg_.dfly2_draft_k; }
     size_t vram_dfly2_mib() const { return dfly2_.total_vram_bytes >> 20; }
@@ -508,6 +514,7 @@ private:
 
     void capture_m1_graph(int slot, int is_sparse);
     void capture_verify_graph(int slot, int M, int is_sparse);
+    void enqueue_verify_packet(int M, int is_sparse);
     void capture_batch_graph(int B, int is_sparse);
     void destroy_m1_graphs();
 
