@@ -69,7 +69,7 @@ cmake --build nefon/build --target nefon-serve -j"$(nproc)"
 | Mia | `mia.path` | `./nefon-0428-mia --print-profile` | `./nefon-0428-mia` |
 | MACaQ | `model.path` | `./nefon-0428 --print-profile` | `./nefon-0428` |
 
-두 실행기는 설정 파일과 GPU 잠금을 공유합니다. 모델을 바꿀 때는 실행 중인 서버를 먼저 종료하세요. `--print-profile`은 서버를 띄우지 않고 적용할 설정을 표시합니다. 캐시 종류, 용량, 포트, 성능 옵션은 [항목별 해설](CONFIG.ko.md)에서 확인하세요.
+두 모델 모두 기본 주소 `http://127.0.0.1:8080`을 사용합니다. 공통 포트는 `config.json`의 `server.port`에서 변경합니다. 모델을 바꿀 때는 실행 중인 서버를 먼저 종료하세요. `--print-profile`은 서버를 띄우지 않고 적용할 설정을 표시합니다. 캐시 종류, 용량, 포트, 성능 옵션은 [항목별 해설](CONFIG.ko.md)에서 확인하세요.
 
 <a id="macaq-262k"></a>
 

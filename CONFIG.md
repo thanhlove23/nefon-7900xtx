@@ -14,10 +14,10 @@ This is an annotated copy of the `config.json` beside the launcher. **Keep `#` c
 
 | Launcher | Model directory | Default caches and context | Default address |
 |---|---|---|---|
-| `./nefon-0428-mia` | `mia.path` | K4V4 / K4V4, 131,072 tokens | `127.0.0.1:18764` |
+| `./nefon-0428-mia` | `mia.path` | K4V4 / K4V4, 131,072 tokens | `127.0.0.1:8080` |
 | `./nefon-0428` | `model.path` | K4V2 / K4V2, 262,144 tokens | `127.0.0.1:8080` |
 
-The Mia launcher selects the MCG build and takes its model name and cache settings from `mia`. It uses the safe profile on port 18764 only. It disables the MACaQ performance mask, VRAM trim and GaaD, and inherits other shared settings. The initial request is 131,072 tokens. Check the actual allocation at `/health` after startup. For older configs, add the `mia` group shown below.
+The Mia launcher selects the MCG build and takes its model name and cache settings from `mia`. It runs the safe profile and shares `server.port` with MACaQ. It disables the MACaQ performance mask, VRAM trim and GaaD, and inherits other shared settings. The initial request is 131,072 tokens. Check the actual allocation at `/health` after startup. For older configs, add the `mia` group shown below.
 
 Use `NEFON_CONFIG` to select another config file. Run one server at a time on the shared GPU. The default MACaQ trim profile is text-only and needs at least 23,578 MiB of free VRAM with GaaD enabled. Loading the BF16 n-gram table into RAM requires about 38 GiB in addition to other allocations.
 
@@ -39,7 +39,7 @@ Use `NEFON_CONFIG` to select another config file. Run one server at a time on th
   },
   "server": {                       # Set the listening address, concurrency and per-request output and reasoning limits.
     "host": "127.0.0.1",            # This launcher accepts only 127.0.0.1. Only local clients can connect directly.
-    "port": 8080,                   # Listening port from 1 to 65535. Experimental combinations use port 18764.
+    "port": 8080,                   # Shared port for both models, from 1 to 65535. --port overrides it for one launch.
     "device": 0,                    # GPU index. This launcher accepts only device 0 for the local RX 7900 XTX.
     "max_batch": 1,                 # Concurrent request slots, from 1 to 8. Linked MTP requires exactly 1.
     "default_max_tokens": 4096,     # Output limit when the request omits one. Reasoning, the answer and tool calls all count.
@@ -150,7 +150,7 @@ When a reasoning budget applies and the output limit exceeds 256, the engine adj
 - **To reuse more of previous prompts**, adjust the total system RAM with `prefix_cache.ram_gib` and the split between KV data and recurrent state with `kv_percent`. The GPU context limit stays unchanged.
 - **In the test system’s startup log**, 8 GiB at 67 allocates about 5.33 GiB to KV and 2.67 GiB to state. The actual allocation holds 384 KV chunks of 2,048 tokens each and 44 recurrent checkpoints. Chunks can come from many requests, so their sum does not describe the context limit of one request.
 
-### When the port or settings change at launch
+### How profiles affect launch settings
 
 | Condition | Launcher behavior |
 |---|---|
@@ -158,7 +158,7 @@ When a reasoning budget applies and the output limit exceeds 256, the engine adj
 | One launch with `--preset safe` | Sets the performance mask to 0000 and disables GaaD. The default trim mask stays at 111. |
 | Any trim prerequisite missing | Trim requires main K4V2, MTP KVarN or auto, 262,144 tokens, a 2,048-token prefill chunk and an 8 GiB RAM cache. Otherwise the launcher clears trim and GaaD. Conflicting explicit trim or guard checks cause a startup error. |
 | `qsa.q_f16_direct=0` | Changes the default trim mask from 111 to 110 and disables GaaD. |
-| Performance mask differs from the preset, trim differs from 111, either cache differs from K4V2, MTP is off or guard checks are on | Uses experimental port 18764. Forcing another port on the command line causes a startup error. |
+| Model, preset or cache change | The port stays the same. Startup stops if the port is already in use. |
 
 Performance mask order is `mtp.prompt_seed_only`, `mtp.accepted_refresh`, `mtp.exact_draft_top1`, `moe.prefill_shared_aux`. Trim mask order is `vram.trim_lazy`, `vram.share_mtp_rotor`, `vram.relocate_replay`. Trim mode supports text only.
 

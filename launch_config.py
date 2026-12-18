@@ -134,14 +134,6 @@ if trim!=effective:
     trim=effective
 if canary and trim=="000":
     fail("canaries require active trim")
-isolated = (preset not in ("performance","safe") or mask!=standard or trim!="111" or canary
-            or trim_arg or mtp_arg or mtp!="kvarn-k4v2" or body!="kvarn-k4v2")
-if isolated:
-    if port_arg and port!="18764":
-        fail("experimental overrides require port 18764")
-    if port!="18764" and not is_mia:
-        note("experimental profile uses 127.0.0.1:18764")
-    port="18764"
 gaad = gaad_arg if gaad_arg!="auto" else ("on" if g["enabled"] else "off")
 if preset!="performance" or mask!="1111" or trim!="111" or mtp!="kvarn-k4v2" or canary:
     if gaad_arg=="on":

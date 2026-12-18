@@ -7,7 +7,7 @@ usage() {
     cat <<'EOF'
 nefon-0428 [--print-profile | --start] [--preset performance|safe|auto|k4v4|experimental] [--opt-mask 1111] [--port N] [--gaad on|off]
 nefon-0428 --version
-Isolated tests only (non-8080): --vram-trim-mask LRS [--vram-canaries] [--mtp-format kvarn-k4v2|kvarn-k4v4]
+Diagnostic options: --vram-trim-mask LRS [--vram-canaries] [--mtp-format kvarn-k4v2|kvarn-k4v4]
 LRS toggles lazy omission/shared rotor/replay relocation (each 0 or 1); default 111.
 The four optimization bits are prompt seed, accepted refresh, draft Top-1, and MoE shared AUX.
 Canaries synchronize device operations: correctness receipts only, never timing; normally OFF.
@@ -15,7 +15,7 @@ Short GaaD K=5 defaults ON for standard performance, OFF otherwise. --gaad off p
 Defaults come from config.json beside the launcher or NEFON_CONFIG. CLI overrides apply once. --print-profile never starts anything.
 performance: read grouped model, cache, generation and kernel settings from config.json.
 safe: disable the four performance optimizations and GaaD.
-auto/k4v4/experimental: override MTP format on isolated port 18764.
+auto/k4v4/experimental: override MTP format. Both launchers use server.port (default 8080) unless --port is set.
 The main KV and MTP share one resident token capacity. Trim is text-only.
 EOF
 }
@@ -37,8 +37,8 @@ while (($#)); do
     case $1 in
         --help|-h)
             if [[ $variant == mia ]]; then
-                echo 'nefon-0428-mia [--print-profile | --start | --version] [--port 18764]'
-                echo 'Mia MCG uses the mia section of config.json and the shared GPU lock.'
+                echo 'nefon-0428-mia [--print-profile | --start | --version] [--port N]'
+                echo 'Mia MCG uses server.port (default 8080) and the shared GPU lock.'
             else
                 usage
             fi
