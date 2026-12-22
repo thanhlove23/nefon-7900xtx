@@ -188,7 +188,8 @@ public:
         int draft_k,
         const SamplingParams& params,
         uint64_t step_counter,
-        SpeculativeStops stops = {}
+        SpeculativeStops stops = {},
+        const std::function<int(int64_t*, int)>& filter_greedy = {}
     );
 
     // End-to-end mathematically lossless speculative decode step using our 130 MiB

@@ -3,23 +3,13 @@
 #include "http_server.hpp"
 #include "serve_cli.hpp"
 
-#include <csignal>
+#include "shutdown_watcher.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <unistd.h>
 
 using namespace hf;
-
-static OpenAiHttpServer* g_server = nullptr;
-static volatile sig_atomic_t g_signal_count = 0;
-static void on_signal(int sig) {
-    g_signal_count = g_signal_count + 1;
-    if (g_signal_count >= 2) {
-        _exit(128 + sig);
-    }
-    if (g_server) g_server->stop();
-}
 
 int main(int argc, char** argv) {
     ServeCliOptions opt;
@@ -59,10 +49,7 @@ int main(int argc, char** argv) {
         opt.scfg.model_dir = opt.model_dir;  // enables the vision tower for multimodal requests
         opt.scfg.vision_fallback_dir = opt.ecfg.ple_dir;
         OpenAiHttpServer server(engine, tok, opt.scfg);
-        g_server = &server;
-        std::signal(SIGPIPE, SIG_IGN);
-        std::signal(SIGINT, on_signal);
-        std::signal(SIGTERM, on_signal);
+        install_shutdown_handlers();
         server.run();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[FATAL] %s\n", e.what());

@@ -6,12 +6,12 @@ if(NEFON_USE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES "gfx1150" CACHE STRING "AMD HIP target architectures")
     endif()
-    project(nefon VERSION 0.4.28 LANGUAGES C CXX HIP)
+    project(nefon VERSION 0.5.7 LANGUAGES C CXX HIP)
 else()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 86)
     endif()
-    project(nefon VERSION 0.4.28 LANGUAGES C CXX CUDA)
+    project(nefon VERSION 0.5.7 LANGUAGES C CXX CUDA)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -91,6 +91,7 @@ set(NEFON_HOST_SOURCES
       csrc/multimodal/video_ingest.cpp
       csrc/multimodal/vision_tower.cpp
     csrc/server/http_server.cpp
+    csrc/spec_decode/constrained_grammar.cpp
 )
 
 set(NEFON_CORE_SOURCES ${NEFON_GPU_SOURCES} ${NEFON_HOST_SOURCES})
@@ -200,6 +201,20 @@ if(BUILD_TESTING)
     add_executable(test_mixed_widths tests/test_mixed_widths.cpp)
     target_include_directories(test_mixed_widths PRIVATE include)
     add_test(NAME mixed_widths COMMAND test_mixed_widths)
+
+    add_executable(test_poly_constrained_grammar tests/test_poly_constrained_grammar.cpp)
+    target_link_libraries(test_poly_constrained_grammar PRIVATE nefon_core)
+    add_test(NAME poly_constrained_grammar COMMAND test_poly_constrained_grammar)
+
+    add_executable(test_constrained_server tests/test_constrained_server.cpp)
+    target_link_libraries(test_constrained_server PRIVATE nefon_core)
+    add_test(NAME constrained_server COMMAND test_constrained_server)
+    set_tests_properties(constrained_server PROPERTIES ENVIRONMENT "NEFON_CONSTRAINED_GRAMMAR=1;NEFON_TOOL_GRAMMAR=1")
+
+    add_executable(test_shutdown_watcher tests/test_shutdown_watcher.cpp)
+    target_include_directories(test_shutdown_watcher PRIVATE include)
+    target_link_libraries(test_shutdown_watcher PRIVATE Threads::Threads)
+    add_test(NAME shutdown_watcher COMMAND test_shutdown_watcher)
 
     # Streaming UTF-8 decoder (CPU).
     add_executable(test_utf8_stream tests/test_utf8_stream.cpp)

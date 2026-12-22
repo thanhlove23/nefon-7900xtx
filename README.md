@@ -1,8 +1,17 @@
-# Nefon — RX 7900 XTX (`v0.4.28`)
+# Nefon — RX 7900 XTX (`v0.5.7`)
 
 **Language**: **English** | [한국어](README.ko.md)
 
 This fork of [catonooka/nefon](https://github.com/catonooka/nefon) targets AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB). It supports [MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3) and [Mia AI (Mia-AiLab) EXL3 24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB). The models use different codebooks and need separate builds.
+
+## [What's new in v0.5.7](https://github.com/thanhlove23/nefon-7900xtx/releases/tag/v0.5.7)
+
+MACaQ-R with MTP reached **163.26 tokens/s** vs 129.54 with model-provided sampling (+26.0%). At the new settings, enabling MTP improved throughput by **40.32%**. These are [sampling and MTP comparisons](docs/v0.5.7.md), not a version-to-version speedup.
+
+- MACaQ now defaults to `temperature=0.7`, `top_p=0.8`, `top_k=20`. Mia keeps `0.6 / 0.95 / 64`. Explicit request values win. Launcher names are unchanged.
+- OpenAI and Anthropic endpoints support `response_format` with `json_object` or a subset of `json_schema`. Validate output independently, especially unsupported constraints and truncated responses. Use `NEFON_TOOL_GRAMMAR=1` for forced XML tool calls or `NEFON_CONSTRAINED_GRAMMAR=0` to disable grammar masking.
+- Constrained requests turn off thinking, batching, GaaD and speculative decoding by default. Experimental `NEFON_CONSTRAINED_MTP=1` allows native MTP only at `temperature=0` without custom stops. It has not been GPU-validated.
+- Improved UTF-8 response serialization and SIGINT/SIGTERM shutdown handling.
 
 ## What's new in v0.4.28
 

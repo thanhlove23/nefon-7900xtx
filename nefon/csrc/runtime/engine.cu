@@ -6057,8 +6057,11 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     int draft_k,
     const SamplingParams& params,
     uint64_t step_counter,
-    SpeculativeStops stops
+    SpeculativeStops stops,
+    const std::function<int(int64_t*, int)>& filter_greedy
 ) {
+    if (filter_greedy && params.temperature != 0.f)
+        throw std::invalid_argument("MTP grammar filter requires greedy decoding");
     auto trim_scratch = trim_scope(TrimMtp);
     if (!weights_.mtp.loaded) {
         throw std::runtime_error("decode_step_speculative_mtp requires cfg.load_mtp = true");
@@ -6235,6 +6238,15 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
 
     // 4. Commit (num_accepted_drafts + 1) tokens via 0 ns swap or ~18 us parallel replay!
     stops.truncate_before_commit(res);
+    if (filter_greedy) {
+        // Only the last emitted token is pending; never commit a rejected draft.
+        const int kept = filter_greedy(res.emitted_tokens, res.num_emitted);
+        if (kept < 1 || kept > res.num_emitted ||
+            !std::equal(res.emitted_tokens, res.emitted_tokens + kept - 1, verify_tokens + 1))
+            throw std::runtime_error("invalid filtered MTP prefix");
+        res.num_emitted = kept;
+        res.num_accepted_drafts = kept - 1;
+    }
     commit_speculative(verify_tokens, res.num_emitted, M);
     // Refresh MTP KV slots [mtp_base_pos + 1 .. mtp_base_pos + num_emitted - 1] with exact
     // target backbone streams (slot mtp_base_pos already used exact d_prev_streams_ on k=0).

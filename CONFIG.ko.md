@@ -1,6 +1,6 @@
 # Nefon 0428 설정 설명서
 
-**v0.4.28** · RX 7900 XTX · [English](CONFIG.md) · [실행용 config.json](config.json)
+**v0.5.7** · RX 7900 XTX · [English](CONFIG.md) · [실행용 config.json](config.json)
 
 Mia는 `./nefon-0428-mia`, MACaQ는 `./nefon-0428`으로 실행합니다. 두 실행기는 같은 `config.json`을 사용합니다.
 

@@ -1,6 +1,6 @@
 # Nefon 0428 configuration guide
 
-**v0.4.28** · RX 7900 XTX · [한국어](CONFIG.ko.md) · [Runtime config.json](config.json)
+**v0.5.7** · RX 7900 XTX · [한국어](CONFIG.ko.md) · [Runtime config.json](config.json)
 
 Run Mia with `./nefon-0428-mia` and MACaQ with `./nefon-0428`. Both launchers use the same `config.json`.
 

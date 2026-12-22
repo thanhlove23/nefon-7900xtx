@@ -1,4 +1,4 @@
-"""Validate the 0.4.28 profile and emit argv entries, never shell source."""
+"""Validate the launcher profile and emit argv entries, never shell source."""
 import json
 import math
 import sys

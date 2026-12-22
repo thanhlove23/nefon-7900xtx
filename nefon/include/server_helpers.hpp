@@ -9,6 +9,28 @@
 
 namespace hf {
 
+struct RequestSampling {
+#ifdef NEFON_MCG
+    float temperature = 0.6f, top_p = 0.95f;
+    int top_k = 64;
+#else
+    float temperature = 0.7f, top_p = 0.8f;
+    int top_k = 20;
+#endif
+};
+
+inline RequestSampling parse_request_sampling(const nlohmann::json& body) {
+    RequestSampling s;
+    if (auto it = body.find("temperature"); it != body.end() && it->is_number()) s.temperature = it->get<float>();
+    if (auto it = body.find("top_p"); it != body.end() && it->is_number()) s.top_p = it->get<float>();
+    if (auto it = body.find("top_k"); it != body.end() && it->is_number_integer()) s.top_k = it->get<int>();
+    return s;
+}
+
+inline std::string dump_response(const nlohmann::json& value) {
+    return value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 inline std::string response_id(const char* prefix, uint64_t start, uint64_t pid, uint64_t seq) {
     return std::string(prefix) + std::to_string(start) + "-" + std::to_string(pid) + "-" + std::to_string(seq);
 }

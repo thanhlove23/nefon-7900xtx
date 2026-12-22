@@ -40,8 +40,8 @@ while (($#)); do
             exit 0 ;;
         --version)
             (($# == 1 && action_set == 0)) || die '--version is a standalone action'
-            if [[ $variant == mia ]]; then echo 'nefon-0428-mia (v0.4.28, MCG)'; exit 0; fi
-            printf 'nefon-0428 (v0.4.28, RX 7900 XTX)\n'; exit 0 ;;
+            if [[ $variant == mia ]]; then echo 'nefon-0428-mia (v0.5.7, MCG)'; exit 0; fi
+            printf 'nefon-0428 (v0.5.7, RX 7900 XTX)\n'; exit 0 ;;
         --print-profile|--start)
             ((action_set == 0)) || die 'choose one action'
             action=${1#--}; action_set=1; shift ;;
@@ -73,6 +73,11 @@ preset=${values[0]} port=${values[1]} gaad=${values[2]} mask=${values[3]}
 trim_mask=${values[4]} mtp=${values[5]} canaries=${values[6]}
 tokens=${values[7]} count=${values[8]}
 envs=("${values[@]:9:count}")
+for flag in NEFON_CONSTRAINED_GRAMMAR NEFON_TOOL_GRAMMAR NEFON_CONSTRAINED_MTP; do
+    [[ -v $flag ]] || continue
+    [[ ${!flag} == 0 || ${!flag} == 1 ]] || die "$flag must be 0 or 1"
+    envs+=("$flag=${!flag}")
+done
 args=("${values[@]:9+count}")
 model=${args[1]}
 warn='NOTICE: one previous all-ON warm replay diverged at generated token 49 (231 vs 207, both EOS). One later matched pair did not reproduce it. Use --preset safe to disable all four optimizations.'
@@ -83,8 +88,8 @@ lock=${NEFON_GPU_LOCK:-${XDG_RUNTIME_DIR:-$runtime_dir}/nefon-7900xtx.lock}
 if [[ $action != start ]]; then
     if [[ $variant == mia ]]; then echo 'launcher=nefon-0428-mia codebook=MCG'; fi
     printf 'config=%s\n' "$config"
-    printf 'version=0.4.28 gaad=%s\n' "$gaad"
-    printf 'nefon-0428 v0.4.28: preset=%s mtp=%s trim_mask=%s opt_mask=%s device_canaries=%s\n' "$preset" "$mtp" "$trim_mask" "$mask" "$canaries"
+    printf 'version=0.5.7 gaad=%s\n' "$gaad"
+    printf 'nefon-0428 v0.5.7: preset=%s mtp=%s trim_mask=%s opt_mask=%s device_canaries=%s\n' "$preset" "$mtp" "$trim_mask" "$mask" "$canaries"
     printf 'context_tokens=%s kv_capacity_tokens=%s\n' "$tokens" "$tokens"
     printf 'listen=127.0.0.1:%s gpu_lease=%s runtime_tmp=%s\n' "$port" "$lock" "$runtime_dir"
     if [[ $trim_mask != 000 ]]; then printf '%s\n' 'input_support=text-only with trim; image/MRoPE are not supported'; fi

@@ -416,8 +416,8 @@ th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
           <textarea id="sys-prompt" placeholder="Optional system prompt..."></textarea>
         </div>
         <div class="settings-grid">
-          <div class="field"><label>Temperature</label><input id="opt-temp" type="number" step="0.05" min="0" max="2" value="0.6"></div>
-          <div class="field"><label>Top-P</label><input id="opt-topp" type="number" step="0.05" min="0.05" max="1" value="0.95"></div>
+          <div class="field"><label>Temperature</label><input id="opt-temp" type="number" step="0.05" min="0" max="2" placeholder="Server default"></div>
+          <div class="field"><label>Top-P</label><input id="opt-topp" type="number" step="0.05" min="0.05" max="1" placeholder="Server default"></div>
           <div class="field"><label>Max Tokens</label><input id="opt-max" type="number" step="128" min="16" max="32768" value="4096"></div>
           <div class="field">
             <label>Reasoning Effort</label>
@@ -1178,8 +1178,8 @@ async function sendMessage(){
         model: modelId || 'default',
         messages: msgsPayload,
         stream: true,
-        temperature: parseFloat(document.getElementById('opt-temp').value) || 0,
-        top_p: parseFloat(document.getElementById('opt-topp').value) || 0.95,
+        temperature: document.getElementById('opt-temp').valueAsNumber,
+        top_p: document.getElementById('opt-topp').valueAsNumber,
         max_tokens: parseInt(document.getElementById('opt-max').value, 10) || 4096
       };
       if(allowToolsThisRound){

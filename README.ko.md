@@ -1,8 +1,14 @@
-# Nefon — RX 7900 XTX (`v0.4.28`)
+# Nefon — RX 7900 XTX (`v0.5.7`)
 
 **언어**: [English](README.md) | **한국어**
 
 [catonooka/nefon](https://github.com/catonooka/nefon) 포크로 AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)를 대상으로 합니다. [MACaQ-R-EXL3](https://huggingface.co/janghaneul/Qwen4-35B-A3B-MACaQ-R-EXL3)와 [Mia AI (Mia-AiLab) EXL3 24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB)를 지원합니다. 두 모델은 코드북이 달라 각각 빌드해야 합니다.
+
+## [v0.5.7 변경 사항](https://github.com/thanhlove23/nefon-7900xtx/releases/tag/v0.5.7)
+
+MACaQ-R에서 MTP를 켜고 모델 제공 설정과 새 서버 기본값을 비교한 결과, 종합 디코딩 속도는 **129.54 → 163.26 tokens/s (+26.0%)**였습니다. 새 설정에서 MTP OFF 대비 ON은 **+40.32%**입니다. [작업별 성능표 및 측정 조건](docs/v0.5.7.md)
+
+Qwen4용 [샘플링 기본값](#샘플링-기본값)과 JSON·도구 호출 문법 제약을 추가하고 UTF-8 응답과 종료 처리를 개선했습니다. 실행기 이름은 `nefon-0428`과 `nefon-0428-mia`를 유지합니다.
 
 ## v0.4.28 변경 사항
 
@@ -20,6 +26,19 @@ MACaQ에서 한국어 단일 지정 도구를 호출하는 17,360토큰 입력�
 - gfx1100에서 KVarN K4V4·K4V2 캐시, MTP 추측 디코딩, 프리픽스 캐시 복원을 지원합니다.
 - VRAM arena 자동 크기 조절, OpenAI 채팅 및 Anthropic Messages API를 지원합니다.
 - 한국어 문맥에 맞춰 MTP 후보를 선택합니다.
+
+## 샘플링 기본값
+
+OpenAI와 Anthropic API에서 생략한 항목은 `temperature / top_p / top_k` 순으로 MACaQ는 `0.7 / 0.8 / 20`, Mia는 `0.6 / 0.95 / 64`를 사용합니다. 웹 UI에서 비워 둔 항목도 같습니다. 요청에서 직접 지정한 값(예: `temperature=0`)은 우선 적용됩니다.
+
+## 출력 형식 제약 (Qwen4 백포트)
+
+`/v1/chat/completions`와 `/v1/messages`의 일반 응답 및 스트리밍에서 `response_format`을 지정합니다. 예: `{"response_format":{"type":"json_object"}}` 또는 `{"response_format":{"type":"json_schema","json_schema":{"name":"result","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}}`.
+
+- `NEFON_TOOL_GRAMMAR=1 ./nefon-0428`은 `tool_choice`로 호출을 강제한 경우에만 XML 문법을 사용합니다. 자동 도구 선택은 그대로입니다. JSON 제약과 강제 도구 호출을 동시에 요청하면 400을 반환합니다.
+- 제약 요청은 기본적으로 thinking, MTP, GaaD, 배치를 끕니다. `NEFON_CONSTRAINED_GRAMMAR=0`으로 모든 제약을 끕니다. 환경변수는 Mia에도 동일하게 적용됩니다.
+- 실험 옵션 `NEFON_CONSTRAINED_MTP=1`은 `temperature=0`이고 `stop`/`stop_sequences`를 지정하지 않은 제약 요청에서 네이티브 MTP를 허용합니다. GPU 검증 결과 중 문법에 맞는 부분만 사용하며 첫 토큰부터 어긋나면 CPU에서 마스크를 적용해 다시 선택합니다. 출력 한도에 도달하면 JSON이 잘릴 수 있습니다.
+- [업스트림 #76](https://github.com/catonooka/nefon/pull/76)의 부분 지원입니다. 중첩은 12단계, 객체별 속성·문자열 enum·도구·도구별 인자는 각각 최대 64개입니다. 문자열 길이는 바이트 기반이며 숫자 범위 등 미지원 조건은 별도 검증하세요. 출력 한도나 stop으로 잘린 응답은 불완전할 수 있습니다.
 
 ## 빠른 시작
 

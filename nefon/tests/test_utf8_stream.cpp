@@ -7,6 +7,7 @@
 // usage: test_utf8_stream        Exit code: 0 = passed, 1 = failed.
 
 #include "tokenizer.hpp"
+#include "server_helpers.hpp"
 
 #include <cstdio>
 #include <string>
@@ -26,6 +27,24 @@ void check(bool cond, const char* what) {
 
 int main() {
     std::printf("== utf8 stream ==\n");
+    {
+        using nlohmann::json;
+        const std::string broken = "한글🙂\xed\x95";
+        const std::string repaired = "한글🙂\xef\xbf\xbd";
+        check(json::parse(dump_response({{"content", broken}}))["content"] == repaired,
+              "JSON preserves Korean and emoji, replacing only the truncated tail");
+        const auto sse = dump_response({{"delta", {{"content", broken}}}});
+        check(json::parse(sse)["delta"]["content"] == repaired, "SSE delta stays valid JSON");
+        const auto tool = dump_response({{"function", {{"arguments", broken}}}});
+        check(json::parse(tool)["function"]["arguments"] == repaired, "tool arguments stay serializable");
+    }
+    {
+        Utf8StreamDecoder d;
+        auto text = d.push("\xed\x95");
+        text += d.push("\x9c글");
+        text += d.flush();
+        check(text == "한글", "Korean split across tokens is preserved without replacement");
+    }
     {
         Utf8StreamDecoder d;
         const std::string a = d.push("H");

@@ -1046,6 +1046,19 @@ void test_web_ui_telemetry() {
 
 int main() {
     {
+        const auto defaults = parse_request_sampling(json::object());
+#ifdef NEFON_MCG
+        check(defaults.temperature == 0.6f && defaults.top_p == 0.95f && defaults.top_k == 64, "Mia defaults");
+#else
+        check(defaults.temperature == 0.7f && defaults.top_p == 0.8f && defaults.top_k == 20, "MACaQ defaults");
+#endif
+        const auto partial = parse_request_sampling({{"temperature", 0}, {"top_p", nullptr}});
+        check(partial.temperature == 0 && partial.top_p == defaults.top_p && partial.top_k == defaults.top_k,
+              "explicit greedy and missing or null fields");
+        const auto custom = parse_request_sampling({{"temperature", 1}, {"top_p", 0.9}, {"top_k", 0}});
+        check(custom.temperature == 1 && custom.top_p == 0.9f && custom.top_k == 0, "client sampling overrides");
+    }
+    {
         const auto openai_a = response_id("chatcmpl-hf-", 1700000000, 42, 1);
         const auto openai_b = response_id("chatcmpl-hf-", 1700000000, 42, 2);
         const auto anthropic = response_id("msg_hf_", 1700000000, 42, 1);
